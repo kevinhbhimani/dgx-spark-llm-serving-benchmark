@@ -58,9 +58,9 @@ offline/build_bundle.sh --emulated [--include-models] [OUTPUT_DIR]
 
 `--emulated` requires an x86_64 Docker host and `TARGET_PLATFORM=linux/arm64`.
 It also requires a Docker client with `docker image inspect --platform` and
-daemon API 1.49 or later. Emulated builds explicitly inspect the target
-platform's image ID and architecture. Unqualified inspection can return empty
-metadata when only the foreign platform is stored. See
+daemon API 1.49 or later. Emulated builds explicitly inspect the base image's
+ID and architecture for the target platform. Unqualified inspection can return
+empty metadata when only the foreign platform is stored. See
 [Docker image inspection](https://docs.docker.com/reference/cli/docker/image/inspect/)
 and the [containerd inspection fix](https://github.com/moby/moby/pull/54040).
 The Docker daemon's architecture determines the build mode, including when a
@@ -81,10 +81,10 @@ ARM64 support fails with an error. Emulated installation can take longer than
 native installation, especially when a dependency builds from source.
 
 The Dockerfile imports Ray during the image build. Import failure stops both
-build modes. Native builds also verify the loaded image with `docker run`.
-Emulated builds rely on the Dockerfile check because BuildKit's emulator does
-not enable host `docker run`. Both modes check the base and saved image
-architectures and download client wheels for the target Python and platform.
+build modes. Buildx streams the derived image directly into the compressed
+bundle archive. The builder checks the platform in the archive's image config
+without loading the derived image into Docker. The base image pull and the
+Buildx cache still use storage on the Docker host.
 
 ### Include model weights
 
