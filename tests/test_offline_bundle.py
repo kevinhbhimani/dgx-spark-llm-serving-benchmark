@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ class OfflineBundleTests(unittest.TestCase):
         self._write_command(
             "docker",
             f"#!{sys.executable}\n" + r'''
+import hashlib
 import io
 import json
 import os
@@ -79,17 +81,24 @@ elif arguments[:2] == ["buildx", "build"]:
         raise SystemExit("expected the Docker archive on stdout")
     is_legacy_archive = os.environ.get("LEGACY_IMAGE_ARCHIVE") == "1"
     path_prefix, path_suffix = ("", ".json") if is_legacy_archive else ("blobs/sha256/", "")
-    config_path = path_prefix + "a" * 64 + path_suffix
+    config = json.dumps({"os": "linux", "architecture": os.environ.get("DERIVED_IMAGE_ARCH", "arm64")}).encode()
+    config_digest = hashlib.sha256(config).hexdigest()
+    config_path = path_prefix + config_digest + path_suffix
     manifest_config = config_path
     if os.environ.get("MISSING_IMAGE_CONFIG") == "1":
         manifest_config = path_prefix + "b" * 64 + path_suffix
     members = [
-        (config_path, {"os": "linux", "architecture": os.environ.get("DERIVED_IMAGE_ARCH", "arm64")}),
-        ("manifest.json", [{"Config": manifest_config, "RepoTags": ["synthetic:fixture"], "Layers": []}]),
+        (config_path, config),
+        ("manifest.json", json.dumps([{"Config": manifest_config, "RepoTags": ["synthetic:fixture"], "Layers": []}]).encode()),
     ]
+    if not is_legacy_archive:
+        referenced_digest = "0" * 64 if os.environ.get("MISMATCHED_OCI_CONFIG") == "1" else config_digest
+        manifest = json.dumps({"config": {"digest": "sha256:" + referenced_digest}}).encode()
+        manifest_digest = hashlib.sha256(manifest).hexdigest()
+        index = json.dumps({"manifests": [{"digest": "sha256:" + manifest_digest}]}).encode()
+        members.extend((("blobs/sha256/" + manifest_digest, manifest), ("index.json", index)))
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
-        for name, metadata in reversed(members) if is_legacy_archive else members:
-            contents = json.dumps(metadata).encode("utf-8")
+        for name, contents in reversed(members) if is_legacy_archive else members:
             member = tarfile.TarInfo(name)
             member.size = len(contents)
             archive.addfile(member, io.BytesIO(contents))
@@ -183,6 +192,13 @@ destination = Path(arguments[arguments.index("--dest") + 1])
         self.assertFalse(any(command[0] == "docker" and command[1] in {"load", "run"} for command in commands))
         self.assertTrue(any(command[:3] == ["docker", "buildx", "create"] for command in commands))
         self.assertFalse(any("--use" in command for command in commands))
+        config_digest = "sha256:" + hashlib.sha256(b'{"os": "linux", "architecture": "arm64"}').hexdigest()
+        manifest_digest = "sha256:" + hashlib.sha256(
+            json.dumps({"config": {"digest": config_digest}}).encode()
+        ).hexdigest()
+        bundle_metadata = (self.output_directory / "BUNDLE_INFO").read_text(encoding="utf-8")
+        self.assertIn(f"derived_config_digest={config_digest}\n", bundle_metadata)
+        self.assertIn(f"derived_manifest_digest={manifest_digest}\n", bundle_metadata)
 
     def test_emulated_build_targets_arm_without_host_execution(self: OfflineBundleTests) -> None:
         result = self._run_builder(("--emulated",), {"DOCKER_TEST_PLATFORM": "linux/x86_64"})
@@ -305,6 +321,12 @@ destination = Path(arguments[arguments.index("--dest") + 1])
         self.assertIn("Docker archive is missing an image config", result.stderr)
         self.assertFalse(self.output_directory.exists())
         self.assertEqual(list(self.offline_directory.glob(".offline-bundle.*")), [])
+
+    def test_oci_manifest_referencing_a_different_config_does_not_publish_bundle(self: OfflineBundleTests) -> None:
+        result = self._run_builder(overrides={"MISMATCHED_OCI_CONFIG": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OCI manifest does not identify the image config", result.stderr)
+        self.assertFalse(self.output_directory.exists())
 
     def test_existing_output_is_preserved_before_docker_access(self: OfflineBundleTests) -> None:
         self.output_directory.mkdir()

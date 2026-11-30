@@ -82,8 +82,9 @@ native installation, especially when a dependency builds from source.
 
 The Dockerfile imports Ray during the image build. Import failure stops both
 build modes. Buildx streams the derived image directly into the compressed
-bundle archive. The builder checks the platform in the archive's image config
-without loading the derived image into Docker. The base image pull and the
+bundle archive. The builder checks the platform and records the config digest
+and OCI manifest digest in `BUNDLE_INFO` without loading the derived image into
+Docker. Legacy archives have a config digest only. The base image pull and the
 Buildx cache still use storage on the Docker host.
 
 ### Include model weights
@@ -136,7 +137,8 @@ compression tool named by the image archive (`zstd` or `gzip`). Run the copy of
 ```
 
 The installer checks checksums, host architecture, and Python major and minor
-version. It loads the image, extracts the source to
+version. It loads the image and checks its local Docker ID against the config
+and manifest digests when both are available. It extracts the source to
 `$HOME/dgx-spark-llm-serving-benchmark`, creates `.venv`, installs the
 wheelhouse without an index, and runs `scripts/check_environment.py`. Set
 `SRC_DIR` to choose another source directory. When installing model weights,
@@ -251,9 +253,37 @@ source scripts/connectx_env.sh
 ```
 
 `VLLM_IMAGE` accepts a repository digest or a full local `sha256:` image ID.
-Offline images do not require `RepoDigests`. Every node must use the same image ID. Start Ray with that ID and retain it for the benchmark command. Changing
-the image reference requires restarting Ray on each host and using a fresh
-campaign output directory.
+Compare `printf '%s\n' "$VLLM_IMAGE"` on every node before starting Ray. Start
+every Ray container with the same reference and retain it in the shell that
+runs the benchmark. Changing the reference requires restarting Ray on each
+host and using a fresh campaign output directory.
+
+If the IDs differ, compare the image archive checksum in `SHA256SUMS` on each
+host. Install the same bundle on all hosts if the checksums differ. Verify a
+copied bundle with `(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)`. The
+`derived_image` tag is reused across builds. `base_image_id` identifies the
+parent image.
+
+Docker's classic image store can report the config digest as the image ID. The
+containerd image store can report the OCI manifest digest for the same image.
+When the IDs match those two digests from one bundle, use the same Docker image
+store on every node and load the same archive there. If a local ID matches
+neither digest, load the archive in the Docker context used to run Ray. Check
+the active store with `docker info --format '{{json .DriverStatus}}'` and the
+endpoint with `docker context show`. On an older bundle, run the following from
+the current source checkout to print the archive platform, config digest, and
+manifest digest. For a `.tar.gz` archive, use `gzip -dc` with that filename.
+
+```bash
+zstd -dc "$BUNDLE_DIR/vllm-ray-image.tar.zst" | python3 offline/image_archive_platform.py
+```
+
+If Ray is already running, compare the container's image ID and launch reference
+on every node. A tag change takes effect the next time the container is created.
+
+```bash
+docker container inspect --format '{{.Image}} {{.Config.Image}}' "${VLLM_CONTAINER:-vllm-spark}"
+```
 
 Start one head, then join each worker. Replace the example address with the
 head's reachable IPv4 address.

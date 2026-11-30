@@ -255,9 +255,10 @@ docker buildx build --builder "$BUILDER_NAME" --platform "$TARGET_PLATFORM" \
   "$BUILD_CONTEXT" | "${IMAGE_COMPRESS_COMMAND[@]}" > "$STAGING_DIR/$IMAGE_ARCHIVE"
 rm -rf -- "$BUILD_CONTEXT"
 
-echo "[offline] checking image platform in $IMAGE_ARCHIVE"
-IMAGE_PLATFORM="$("${IMAGE_DECOMPRESS_COMMAND[@]}" "$STAGING_DIR/$IMAGE_ARCHIVE" \
+echo "[offline] checking image identity in $IMAGE_ARCHIVE"
+IMAGE_IDENTITY="$("${IMAGE_DECOMPRESS_COMMAND[@]}" "$STAGING_DIR/$IMAGE_ARCHIVE" \
   | python3 "$BUILD_SOURCE_DIR/offline/image_archive_platform.py")"
+read -r IMAGE_PLATFORM DERIVED_CONFIG_DIGEST DERIVED_MANIFEST_DIGEST <<<"$IMAGE_IDENTITY"
 if [[ "$IMAGE_PLATFORM" != "$TARGET_PLATFORM" ]]; then
   echo "[offline] built image platform is $IMAGE_PLATFORM, expected $TARGET_PLATFORM" >&2
   exit 1
@@ -293,6 +294,8 @@ fi
 cat > "$STAGING_DIR/BUNDLE_INFO" <<EOF
 bundle_format=2
 derived_image=$DERIVED_IMAGE
+derived_config_digest=$DERIVED_CONFIG_DIGEST
+derived_manifest_digest=$DERIVED_MANIFEST_DIGEST
 base_image=$VLLM_IMAGE
 base_image_id=$BASE_IMAGE_ID
 ray_version=$RAY_VERSION

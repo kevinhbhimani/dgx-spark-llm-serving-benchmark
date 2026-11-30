@@ -141,7 +141,9 @@ class ImageIdentityTests(unittest.TestCase):
 
 
 class OfflineImageIdentityTests(unittest.TestCase):
-    def install_bundle(self: OfflineImageIdentityTests, image_id: str) -> subprocess.CompletedProcess[str]:
+    def install_bundle(
+        self: OfflineImageIdentityTests, image_id: str, config_digest: str = "", manifest_digest: str = "",
+    ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory(prefix="offline image tests ") as temporary:
             directory = Path(temporary)
             bundle = directory / "bundle"
@@ -173,7 +175,9 @@ class OfflineImageIdentityTests(unittest.TestCase):
                 "requirements_file=requirements.lock\n"
                 f"requirements_sha256={hashlib.sha256(requirements.read_bytes()).hexdigest()}\n"
                 "image_archive=vllm-ray-image.tar.gz\nsource_archive=dgx-spark-benchmark-src.tar.gz\n"
-                "model_cache_archive=none\nray_version=2.56.1\n",
+                "model_cache_archive=none\nray_version=2.56.1\n"
+                + (f"derived_config_digest={config_digest}\n" if config_digest else "")
+                + (f"derived_manifest_digest={manifest_digest}\n" if manifest_digest else ""),
                 encoding="utf-8",
             )
             checksums = "".join(
@@ -220,6 +224,21 @@ class OfflineImageIdentityTests(unittest.TestCase):
         result = self.install_bundle("sha256:abc")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid local image ID", result.stderr)
+        self.assertNotIn("[offline] extracting source", result.stdout)
+
+    def test_installer_accepts_either_verified_digest(self: OfflineImageIdentityTests) -> None:
+        manifest_digest = "sha256:" + "b" * 64
+        for image_id in (LOCAL_IMAGE_ID, manifest_digest):
+            with self.subTest(image_id=image_id):
+                result = self.install_bundle(image_id, LOCAL_IMAGE_ID, manifest_digest)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f'export VLLM_IMAGE="{image_id}"', result.stdout)
+
+    def test_installer_rejects_a_local_image_outside_the_bundle(self: OfflineImageIdentityTests) -> None:
+        manifest_digest = "sha256:" + "b" * 64
+        result = self.install_bundle("sha256:" + "c" * 64, LOCAL_IMAGE_ID, manifest_digest)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"expected bundle image ID {LOCAL_IMAGE_ID} or {manifest_digest}", result.stderr)
         self.assertNotIn("[offline] extracting source", result.stdout)
 
 
