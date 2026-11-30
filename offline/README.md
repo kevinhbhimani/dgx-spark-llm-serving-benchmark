@@ -16,7 +16,7 @@ weights are excluded unless `--include-models` is set.
 | `install_offline.sh` | Installer for each target node |
 | `BUNDLE_INFO` | Image, Ray, platform, Python, and requirements metadata |
 | `SHA256SUMS` | Checksums for bundle files except `SHA256SUMS` itself |
-| `SOURCE_RELEASE.json` | Source file hashes, modes, symlink targets, source identity, and dependency artifact identities |
+| `SOURCE_RELEASE.json` | Source commit, file hashes, modes, symlink targets, and dependency artifact identities |
 | `source_release.py` | Source update builder, validator, installer, and rollback command |
 | `commit.md` | Build source commit, branch, timestamp, and working-tree status |
 
@@ -44,11 +44,11 @@ The default output directory is `offline/offline-bundle/`. The builder refuses
 to overwrite an existing output path. The target defaults to `linux/arm64`
 and Python 3.12. Set `TARGET_PLATFORM=linux/amd64` for an x86_64 target.
 
-Git-backed builds require clean committed files within the packaged source
-scope. Results, secrets, virtual environments, and bundle outputs are excluded.
-The builder snapshots source before pulling the serving image. Image build
-inputs and the client lock are read from that snapshot. Git-free source trees
-are identified by their file manifest and record an unknown source commit.
+The builder snapshots the working tree before pulling the serving image and
+records the Git commit and working-tree state. Results, secrets, virtual
+environments, and bundle outputs are excluded. Image build inputs and the
+client lock are read from the snapshot. Git-free source trees record an unknown
+source commit.
 
 For an x86_64 Docker host targeting DGX Spark, pass `--emulated`:
 
@@ -147,11 +147,11 @@ set. Set `HF_CACHE` to that path in each node's `.env` before running benchmark
 scripts so the source uses the extracted cache.
 
 New bundles register `.offline-release.json` in the installed source directory.
-The receipt records the source identity, runtime artifact identities, and
-installation time. `.offline-client-environment.json` records the validated
-client environment. Local source additions, edits, moves, and deletions do not
-block registration or verification. Verification lists local differences from
-the recorded release.
+The receipt records the source commit, source identity, runtime artifact
+identities, and installation time. Registration also caches the packaged source
+under `.offline-release-source/` for subsequent patch validation.
+`.offline-client-environment.json` records the validated client environment.
+Verification lists local differences from the recorded release.
 
 The source archive omits `.env` files and Git history. Configure the local
 `HF_CACHE` and any per-host fabric settings after installation. Workers join
@@ -161,12 +161,13 @@ by the Ray head address. See [cluster setup](../docs/cluster-setup.md) and
 ## Source-only updates
 
 Source updates reuse the original image, wheelhouse, virtual environment, and
-model cache. Each update contains a complete source archive and identifies its
-required baseline. Changes to `requirements.txt`, `requirements.lock`,
-`offline/Dockerfile.ray`, `scripts/runtime_defaults.sh`, or
+model cache. The patch archive contains added and changed files. The target
+manifest records deletions by omitting the removed paths. Changes to
+`requirements.txt`, `requirements.lock`, `offline/Dockerfile.ray`, `scripts/runtime_defaults.sh`, or
 `scripts/ray-runtime-constraints.txt` require a runtime rebuild.
 
-On the build host, create an update against the original bundle:
+On the build host, create a patch against the source currently in the bundle.
+`--base` defaults to `offline/offline-bundle/` in the source checkout.
 
 ```bash
 python3 offline/source_release.py build-patch \
@@ -174,12 +175,12 @@ python3 offline/source_release.py build-patch \
   /media/external-drive/source-update
 ```
 
-For a subsequent update, pass the previous source-update directory to `--base`.
-The output path must not exist. The command performs no image build, package
-download, model download, or hardware operation. Source snapshots include
-uncommitted changes and extra files, including backup cluster configurations.
-The generated source metadata records the Git commit and working-tree state.
-Git-free build trees record an unknown commit.
+Pass the previous patch directory to `--base` when building a patch for nodes
+that already applied it. The output path must not exist. The builder compares
+the current source with the baseline file manifest, which includes any
+uncommitted files packaged with that baseline. `PATCH_INFO.json` records the
+base and target Git commits and source hashes. The hashes identify exact source
+releases, including changes made without a new commit.
 
 Copy the update directory to each node. Stop campaigns and serving processes
 before applying updates. Patching an active campaign changes its source
@@ -191,8 +192,10 @@ SRC_DIR="$HOME/dgx-spark-llm-serving-benchmark"
 (cd "$PATCH_DIR" && sha256sum -c SHA256SUMS)
 ```
 
-For an installation made with an older bundle, register its source against
-that original bundle once. This command does not rebuild artifacts:
+For a node without a release receipt, register it against the bundle that
+matches its installed release. Register it against the same bundle if patch
+validation reports unavailable pristine files. Run registration before updating
+that bundle in place.
 
 ```bash
 python3 "$PATCH_DIR/source_release.py" register \
@@ -210,9 +213,9 @@ python3 "$PATCH_DIR/source_release.py" verify --source "$SRC_DIR"
 `check` validates the release receipt, archive contents, dependency inputs,
 file modes, symlinks, and the staged source's client environment. It lists local
 differences and the update's added, changed, and deleted paths without changing
-the installation. Local source differences do not block updates. Updates replace
-paths changed by the release and retain other local files, edits, moves, and
-deletions. A changed release path can replace a local file or directory.
+the installation. Updates replace paths changed by the release and retain other
+local files, edits, moves, and deletions. A changed release path can replace a
+local file or directory.
 `.env*`, results, caches, virtual environments, Git metadata, and `.offline-*`
 installation state remain excluded from source snapshots. Model availability
 and serving behavior remain subject to the benchmark preflights. A changed model
@@ -237,6 +240,19 @@ differ from the recorded release.
 Retained source history contains no wheels, container images, or model weights.
 Recovery refuses to overwrite source edits that match neither recorded release.
 
+### Update the bundle for future installations
+
+Apply the patch to the bundle directory once any older installations that need
+it have registered. Stop any installations using that bundle before applying.
+
+```bash
+python3 "$PATCH_DIR/source_release.py" apply --bundle /media/external-drive/offline-bundle
+```
+
+This refreshes the source archive, commit metadata, and checksums in place.
+Future installations use that source release. Apply the same patch again if a
+bundle update is interrupted.
+
 ## Run Ray and all-reduce
 
 On every node, resolve the installed image ID and set the Ray version using
@@ -252,31 +268,19 @@ cd "$HOME/dgx-spark-llm-serving-benchmark"
 source scripts/connectx_env.sh
 ```
 
-`VLLM_IMAGE` accepts a repository digest or a full local `sha256:` image ID.
-Compare `printf '%s\n' "$VLLM_IMAGE"` on every node before starting Ray. Start
-every Ray container with the same reference and retain it in the shell that
-runs the benchmark. Changing the reference requires restarting Ray on each
-host and using a fresh campaign output directory.
+`VLLM_IMAGE` holds the full local Docker ID used to launch Ray. Docker's classic
+image store can report the config digest. The containerd image store can report
+the OCI manifest digest for the same image. Ray startup records a digest of
+the installed image's platform, ordered filesystem layers, and runtime config.
+The benchmark accepts different local IDs when those digests match. Runtime
+records retain each node's launch ID. Retain the head's local `VLLM_IMAGE` in
+the shell that runs the benchmark.
 
-If the IDs differ, compare the image archive checksum in `SHA256SUMS` on each
-host. Install the same bundle on all hosts if the checksums differ. Verify a
-copied bundle with `(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)`. The
-`derived_image` tag is reused across builds. `base_image_id` identifies the
-parent image.
-
-Docker's classic image store can report the config digest as the image ID. The
-containerd image store can report the OCI manifest digest for the same image.
-When the IDs match those two digests from one bundle, use the same Docker image
-store on every node and load the same archive there. If a local ID matches
-neither digest, load the archive in the Docker context used to run Ray. Check
-the active store with `docker info --format '{{json .DriverStatus}}'` and the
-endpoint with `docker context show`. On an older bundle, run the following from
-the current source checkout to print the archive platform, config digest, and
-manifest digest. For a `.tar.gz` archive, use `gzip -dc` with that filename.
-
-```bash
-zstd -dc "$BUNDLE_DIR/vllm-ray-image.tar.zst" | python3 offline/image_archive_platform.py
-```
+For a mixed-store cluster, restart Ray on each node after updating the source
+to record the image digest. If the benchmark reports different image contents,
+verify the copied bundle with `(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)`
+and load the archive in the Docker context used to run Ray. The `derived_image`
+tag is reused across builds.
 
 If Ray is already running, compare the container's image ID and launch reference
 on every node. A tag change takes effect the next time the container is created.

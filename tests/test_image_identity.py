@@ -19,6 +19,7 @@ from bench.release_contracts import (
     load_serving_policy,
     serving_policy_fingerprint,
 )
+from scripts.ray_image_fingerprint import runtime_fingerprint
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +70,31 @@ def create_serving_policy(image: str) -> dict[str, object]:
 
 
 class ImageIdentityTests(unittest.TestCase):
+    def test_runtime_fingerprint_matches_across_docker_stores(self: ImageIdentityTests) -> None:
+        manifest_digest = "sha256:" + "b" * 64
+        layers = ["sha256:" + "c" * 64, "sha256:" + "d" * 64]
+        classic_image = {
+            "Id": LOCAL_IMAGE_ID, "Os": "linux", "Architecture": "arm64",
+            "RootFS": {"Type": "layers", "Layers": layers},
+            "Config": {"Env": ["EXAMPLE=1"], "Cmd": ["python3"], "Volumes": None, "AttachStdin": False},
+        }
+        containerd_image = {
+            **classic_image,
+            "Id": manifest_digest, "Descriptor": {"Digest": manifest_digest},
+            "Config": {"Cmd": ["python3"], "Env": ["EXAMPLE=1"]},
+        }
+        expected = runtime_fingerprint(classic_image, LOCAL_IMAGE_ID)
+        self.assertEqual(runtime_fingerprint(containerd_image, manifest_digest), expected)
+        with self.assertRaisesRegex(ValueError, "unexpected image ID"):
+            runtime_fingerprint(containerd_image, LOCAL_IMAGE_ID)
+        for change in (
+            {"RootFS": {"Type": "layers", "Layers": layers[::-1]}},
+            {"Config": {"Env": ["EXAMPLE=2"], "Cmd": ["python3"]}},
+            {"Architecture": "amd64"},
+        ):
+            with self.subTest(change=change):
+                self.assertNotEqual(runtime_fingerprint({**containerd_image, **change}, manifest_digest), expected)
+
     def test_policy_loads_immutable_images_and_rejects_mutable_or_malformed_images(
         self: ImageIdentityTests,
     ) -> None:

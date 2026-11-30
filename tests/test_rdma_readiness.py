@@ -661,16 +661,26 @@ class ConnectXPreflightTests(unittest.TestCase):
         self: ConnectXPreflightTests,
     ) -> None:
         self.command("docker", '''case "$*" in
+          'image inspect '*) printf '%s' "$MOCK_IMAGE_INSPECT";;
           'inspect '*) echo true;;
           *'ray status'*) echo 'Active:';;
           'run '*) printf '%s\\n' "$@" > "$CALL_LOG";; esac''')
+        image_id = "sha256:" + "a" * 64
+        layer_id = "sha256:" + "b" * 64
+        image_inspect = (
+            f'{{"Id":"{image_id}","Os":"linux","Architecture":"arm64",'
+            f'"RootFS":{{"Type":"layers","Layers":["{layer_id}"]}},"Config":{{}}}}'
+        )
         result = self.run_script("start_ray.sh", "head", NCCL_IB_DISABLE="1",
-                                 NCCL_NSOCKS_PERTHREAD="4", NCCL_SOCKET_NTHREADS="4")
+                                 NCCL_NSOCKS_PERTHREAD="4", NCCL_SOCKET_NTHREADS="4",
+                                 VLLM_IMAGE=image_id, MOCK_IMAGE_INSPECT=image_inspect)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         args = self.calls.read_text().splitlines()
         self.assertIn("NCCL_NSOCKS_PERTHREAD=4", args)
         self.assertIn("NCCL_SOCKET_NTHREADS=4", args)
         self.assertIn("BENCH_RAY_ROLE=head", args)
+        self.assertIn(f"BENCH_VLLM_IMAGE={image_id}", args)
+        self.assertRegex("\n".join(args), r"BENCH_VLLM_IMAGE_RUNTIME_DIGEST=sha256:[0-9a-f]{64}\n")
 
     def test_separate_heads_have_independent_join_addresses(self) -> None:
         self.command("ip", """

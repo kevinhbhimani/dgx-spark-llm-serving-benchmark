@@ -540,7 +540,7 @@ class ServingPolicyTests(unittest.TestCase):
             loaded_policy, _ = _load_serving_policy(str(path), config)
             self.assertEqual(loaded_policy, policy)
 
-    def test_ray_policy_requires_distinct_nodes_at_the_requested_scale(self) -> None:
+    def test_ray_policy_validates_node_identity_and_image_contents(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             policy = self.make_policy()
             head_ip = "192.0.2.10"
@@ -592,6 +592,20 @@ class ServingPolicyTests(unittest.TestCase):
 
             save_policy()
             self.assertEqual(_load_serving_policy(str(path), config)[0], policy)
+            config_digest = "sha256:" + "a" * 64
+            manifest_digest = "sha256:" + "b" * 64
+            image_runtime_digest = "sha256:" + "c" * 64
+            policy["image"] = config_digest
+            for node in policy["runtime_facts"]:
+                node.update(declared_image=manifest_digest, image_runtime_digest=image_runtime_digest)
+            policy["runtime_facts"][0]["declared_image"] = config_digest
+            save_policy()
+            self.assertEqual(_load_serving_policy(str(path), config)[0], policy)
+            policy["runtime_facts"][3]["image_runtime_digest"] = "sha256:" + "d" * 64
+            save_policy()
+            with self.assertRaisesRegex(RuntimeError, "runtime policy differs"):
+                _load_serving_policy(str(path), config)
+            policy["runtime_facts"][3]["image_runtime_digest"] = image_runtime_digest
             policy["runtime_facts"][3]["node_ip"] = head_ip
             save_policy()
             with self.assertRaisesRegex(RuntimeError, "distinct Ray node_ip"):

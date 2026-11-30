@@ -7,6 +7,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 from typing import TypeAlias
@@ -17,6 +18,7 @@ import ray
 JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject: TypeAlias = dict[str, JsonValue]
 EXPECTED_ARGUMENT_COUNT = 5
+LOCAL_IMAGE_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 RUNTIME_ENV_NAMES = (
     "NCCL_SOCKET_IFNAME",
     "GLOO_SOCKET_IFNAME",
@@ -111,7 +113,7 @@ def facts(expected_ip: str, expected_node_id: str) -> JsonObject:
     shared_runtime_environment: dict[str, str] = {
         name: runtime_environment[name] for name in SHARED_RUNTIME_ENV_NAMES
     }
-    return {
+    row: JsonObject = {
         "node_id": node_id,
         "node_ip": node_ip,
         "hostname": os.environ.get("BENCH_HOSTNAME", platform.node()),
@@ -136,6 +138,10 @@ def facts(expected_ip: str, expected_node_id: str) -> JsonObject:
         "application_graphics_clock_mhz": application_graphics_clock,
         "default_application_graphics_clock_mhz": default_application_graphics_clock,
     }
+    image_runtime_digest = os.environ.get("BENCH_VLLM_IMAGE_RUNTIME_DIGEST")
+    if image_runtime_digest:
+        row["image_runtime_digest"] = image_runtime_digest
+    return row
 
 
 gpu_nodes = [
@@ -167,20 +173,32 @@ references = [
     for node in ordered_nodes
 ]
 try:
-    rows = ray.get(references, timeout=90)
+    rows: list[JsonObject] = ray.get(references, timeout=90)
 except ray.exceptions.GetTimeoutError:
     for reference in references:
         ray.cancel(reference, force=True)
     raise SystemExit("timed out after 90s collecting pinned per-node runtime facts")
 
-for row in rows:
+head_image_runtime_digest = rows[0].get("image_runtime_digest")
+can_compare_image_contents = (
+    LOCAL_IMAGE_ID_PATTERN.fullmatch(expected_image) is not None
+    and isinstance(head_image_runtime_digest, str)
+    and LOCAL_IMAGE_ID_PATTERN.fullmatch(head_image_runtime_digest) is not None
+)
+for index, row in enumerate(rows):
     environment = row["runtime_env"]
     if not isinstance(environment, dict) or environment["NCCL_IB_DISABLE"] != expected_transport:
         raise SystemExit(f"node {row['node_ip']} has unexpected NCCL_IB_DISABLE")
-    if row["declared_image"] != expected_image:
+    declared_image = row["declared_image"]
+    has_matching_image_runtime = (
+        index > 0 and can_compare_image_contents
+        and isinstance(declared_image, str) and LOCAL_IMAGE_ID_PATTERN.fullmatch(declared_image) is not None
+        and row.get("image_runtime_digest") == head_image_runtime_digest
+    )
+    if declared_image != expected_image and not has_matching_image_runtime:
         raise SystemExit(
-            f"node {row['node_ip']} image mismatch: "
-            f"{row['declared_image']!r} != {expected_image!r}"
+            f"node {row['node_ip']} image mismatch: {declared_image!r} != {expected_image!r}. "
+            "Different local IDs require matching image contents recorded at Ray startup."
         )
     if row["declared_ray"] != expected_ray or row["ray"] != expected_ray:
         raise SystemExit(
@@ -189,7 +207,6 @@ for row in rows:
         )
 
 shared_node_facts = (
-    "declared_image",
     "python",
     "ray",
     "vllm",

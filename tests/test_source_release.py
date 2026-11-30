@@ -37,7 +37,10 @@ class SourceReleaseTests(unittest.TestCase):
         (self.source / "obsolete.py").write_text("synthetic = True\n", encoding="utf-8")
         self.bundle = self.root / "original bundle"
         self.bundle.mkdir()
-        source_release.source_snapshot(self.source, self.bundle / source_release.SOURCE_ARCHIVE)
+        metadata = self.root / "commit.md"
+        self.base_commit = "1" * 40
+        metadata.write_text(f"- Commit: {self.base_commit}\n", encoding="utf-8")
+        source_release.source_snapshot(self.source, self.bundle / source_release.SOURCE_ARCHIVE, metadata)
         (self.bundle / "BUNDLE_INFO").write_text("bundle_format=2\n", encoding="utf-8")
         (self.bundle / "vllm-ray-image.tar.gz").write_bytes(b"synthetic image fixture")
         (self.bundle / "wheels").mkdir()
@@ -92,6 +95,63 @@ class SourceReleaseTests(unittest.TestCase):
         self.assertEqual(source_release.installed_files(self.installed), self.baseline.files)
         self.assertFalse((self.installed / "new_script.sh").exists())
 
+    def test_patch_contains_only_changed_contents_and_records_both_commits(self: SourceReleaseTests) -> None:
+        target_commit = "2" * 40
+        with mock.patch.object(source_release, "git_source_metadata", return_value=(target_commit, "modified")):
+            target = self.build_patch()
+        with tarfile.open(self.patch / source_release.SOURCE_ARCHIVE, "r:gz") as archive:
+            self.assertEqual(archive.getnames(), ["commit.md", "config_link", "configs/experiment.yaml", "new_script.sh"])
+        metadata = source_release.read_mapping(self.patch / "PATCH_INFO.json")
+        self.assertEqual(metadata["base_commit"], self.base_commit)
+        self.assertEqual(metadata["target_commit"], target_commit)
+        self.assertIn("requirements.lock", {entry.path for entry in target.files})
+        self.assertNotIn("obsolete.py", {entry.path for entry in target.files})
+
+    def test_bundle_patch_preserves_artifacts_and_becomes_next_baseline(self: SourceReleaseTests) -> None:
+        target = self.build_patch()
+        runtime_files = [self.bundle / name for name in ("BUNDLE_INFO", "vllm-ray-image.tar.gz", "wheels/client.whl")]
+        runtime_stats = [(path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns) for path in runtime_files]
+        applied = subprocess.run(
+            [sys.executable, str(self.patch / "source_release.py"), "apply", "--bundle", str(self.bundle)],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        self.assertEqual(
+            [(path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns) for path in runtime_files], runtime_stats,
+        )
+        verified = subprocess.run(
+            ["sha256sum", "-c", "SHA256SUMS"], cwd=self.bundle, capture_output=True, text=True, check=False, timeout=15,
+        )
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        self.assertEqual(source_release.bundle_release(self.bundle).source_sha256, target.source_sha256)
+        self.assertEqual(source_release.recorded_commit(self.bundle), target.source_commit)
+
+        (self.source / "next.py").write_text("synthetic = 2\n", encoding="utf-8")
+        next_patch = self.root / "next patch"
+        source_release.build_patch(self.source, self.bundle, next_patch)
+        self.assertEqual(source_release.Release.read(next_patch / source_release.RELEASE_FILENAME).previous_source_sha256,
+                         target.source_sha256)
+        with tarfile.open(next_patch / source_release.SOURCE_ARCHIVE, "r:gz") as archive:
+            self.assertEqual(archive.getnames(), ["next.py"])
+
+    def test_interrupted_bundle_patch_can_be_retried(self: SourceReleaseTests) -> None:
+        target = self.build_patch()
+        replace_file = os.replace
+
+        def fail_publish(source: Path, destination: Path) -> None:
+            if destination == self.bundle / source_release.RELEASE_FILENAME:
+                raise OSError("synthetic publication failure")
+            replace_file(source, destination)
+
+        with mock.patch.object(source_release.os, "replace", side_effect=fail_publish):
+            with self.assertRaisesRegex(OSError, "synthetic publication failure"):
+                source_release.apply_bundle(self.bundle, self.patch)
+        with self.assertRaisesRegex(ValueError, "interrupted bundle update"):
+            source_release.bundle_release(self.bundle)
+        source_release.apply_bundle(self.bundle, self.patch)
+        source_release.apply_bundle(self.bundle, self.patch)
+        self.assertEqual(source_release.bundle_release(self.bundle).source_sha256, target.source_sha256)
+
     def test_dependencies_require_a_runtime_rebuild(self: SourceReleaseTests) -> None:
         for name in source_release.DEPENDENCY_PATHS:
             with self.subTest(path=name):
@@ -128,6 +188,11 @@ class SourceReleaseTests(unittest.TestCase):
         (self.installed / "scripts/check_environment.py").rename(self.installed / "check_environment.backup.py")
         (self.installed / "requirements.lock").write_text("synthetic local dependency edit\n", encoding="utf-8")
         (self.installed / "new_script.sh").write_text("synthetic local collision\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "register with the matching bundle"):
+            source_release.apply_update(self.installed, self.patch, True)
+        with mock.patch.object(sys, "argv", ["source_release.py", "register", "--bundle", str(self.bundle),
+                                             "--source", str(self.installed)]):
+            self.assertEqual(source_release.main(), 0)
         before = source_release.installed_files(self.installed)
         receipt = self.installed / source_release.RECEIPT_FILENAME
         original_receipt = receipt.read_bytes()
@@ -190,6 +255,8 @@ class SourceReleaseTests(unittest.TestCase):
         (self.installed / "obsolete.py").unlink()
         (self.installed / "configs/experiment.yaml").write_text("synthetic: local\n", encoding="utf-8")
         (self.installed / "new_script.sh").write_text("synthetic local collision\n", encoding="utf-8")
+        (self.installed / "config_link").mkdir()
+        (self.installed / "config_link/local.txt").write_text("synthetic local source\n", encoding="utf-8")
         before = source_release.installed_files(self.installed)
         original_receipt = (self.installed / source_release.RECEIPT_FILENAME).read_bytes()
         original_write = source_release.write_json

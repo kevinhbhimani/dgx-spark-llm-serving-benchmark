@@ -59,6 +59,7 @@ class ServingPolicyConfig(Protocol):
 # Summaries and policies contain heterogeneous nested JSON objects.
 JSONMapping = Mapping[str, Any]
 IMMUTABLE_IMAGE_PATTERN = re.compile(r"(?:.+@)?sha256:[0-9a-fA-F]{64}")
+LOCAL_IMAGE_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 SERVING_V2_FINGERPRINT_FIELDS = (
     "schema",
     "config",
@@ -170,11 +171,25 @@ def _validate_ray_serving_policy(policy: Mapping[str, object]) -> None:
             raise RuntimeError(f"serving-v4 requires distinct Ray {field} values")
     if runtime[0]["node_ip"] != policy["head_ip"]:
         raise RuntimeError("serving-v4 runtime must begin with the Ray head")
+    if runtime[0].get("declared_image") != policy["image"]:
+        raise RuntimeError("serving-v4 image differs on the Ray head")
+    head_image_runtime_digest = runtime[0].get("image_runtime_digest")
+    can_compare_image_contents = (
+        LOCAL_IMAGE_ID_PATTERN.fullmatch(str(policy["image"])) is not None
+        and isinstance(head_image_runtime_digest, str)
+        and LOCAL_IMAGE_ID_PATTERN.fullmatch(head_image_runtime_digest) is not None
+    )
     for node in runtime:
         environment = node.get("runtime_env")
+        declared_image = node.get("declared_image")
+        has_matching_image = declared_image == policy["image"] or (
+            can_compare_image_contents
+            and isinstance(declared_image, str) and LOCAL_IMAGE_ID_PATTERN.fullmatch(declared_image) is not None
+            and node.get("image_runtime_digest") == head_image_runtime_digest
+        )
         if (
             not isinstance(environment, dict)
-            or node.get("declared_image") != policy["image"]
+            or not has_matching_image
             or node.get("ray") != policy["ray_version"]
             or environment.get("NCCL_IB_DISABLE") != policy["nccl_ib_disable"]
             or environment.get("NCCL_NET_PLUGIN") != policy["nccl_net_plugin"]

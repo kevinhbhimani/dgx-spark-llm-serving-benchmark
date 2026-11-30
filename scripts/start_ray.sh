@@ -156,6 +156,11 @@ if [[ -z "${RAY_NODE_IP:-}" && ( "$ROLE" == "worker" || -n "$CX_IFACE" ) ]]; the
     exit 1
   fi
 fi
+if [[ "$VLLM_IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]] &&
+    image_runtime_digest="$(docker image inspect --format '{{json .}}' "$VLLM_IMAGE" \
+      | python3 "$HERE/ray_image_fingerprint.py" "$VLLM_IMAGE")"; then
+  docker_common+=( -e BENCH_VLLM_IMAGE_RUNTIME_DIGEST="$image_runtime_digest" )
+fi
 docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
 docker run -d "${docker_common[@]}" -e VLLM_HOST_IP="${RAY_NODE_IP:-}" "$VLLM_IMAGE" \
   -lc "$RAY_SETUP"' && umask 0002

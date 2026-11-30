@@ -5,6 +5,11 @@ set -euo pipefail
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$BUNDLE_DIR"
 
+if [[ -e .offline-bundle-update ]]; then
+  echo '[offline] Interrupted bundle update. Apply the same patch again before installing.' >&2
+  exit 1
+fi
+
 command -v docker >/dev/null 2>&1 || { echo "[offline] docker is required" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "[offline] python3 is required" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { echo "[offline] tar is required" >&2; exit 1; }

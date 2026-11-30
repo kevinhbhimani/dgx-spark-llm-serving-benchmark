@@ -25,6 +25,7 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
         *,
         expected_count: int | None = None,
         driver_address: str = "192.0.2.10",
+        image_runtime_digests: tuple[str, ...] = (),
     ) -> str:
         head_address = "192.0.2.10"
         node_addresses = [head_address, *(f"192.0.2.{index}" for index in range(1, len(container_modes)))]
@@ -53,6 +54,7 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
                     "NCCL_SOCKET_IFNAME": f"cx{index}",
                     "GLOO_SOCKET_IFNAME": f"cx{index}",
                     "BENCH_VLLM_IMAGE": images[index],
+                    "BENCH_VLLM_IMAGE_RUNTIME_DIGEST": image_runtime_digests[index] if image_runtime_digests else "",
                     "BENCH_RAY_VERSION": "test-version",
                 }), mock.patch.object(ray.util, "get_node_ip_address", return_value=address):
                     ray.get_runtime_context.return_value.get_node_id.return_value = identifier
@@ -94,6 +96,35 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
             self.collect_runtime(
                 "1", ("1", "1", "1"), image_id, (image_id, image_id, "sha256:" + "b" * 64)
             )
+
+    def test_accepts_different_local_ids_with_matching_image_contents(self) -> None:
+        config_digest = "sha256:" + "a" * 64
+        manifest_digest = "sha256:" + "b" * 64
+        image_runtime_digest = "sha256:" + "c" * 64
+        for head_image, worker_image in ((config_digest, manifest_digest), (manifest_digest, config_digest)):
+            with self.subTest(head_image=head_image):
+                rows: list[dict[str, object]] = json.loads(self.collect_runtime(
+                    "1", ("1", "1"), head_image, (head_image, worker_image),
+                    image_runtime_digests=(image_runtime_digest, image_runtime_digest),
+                ))
+                self.assertEqual([row["declared_image"] for row in rows], [head_image, worker_image])
+                self.assertEqual([row["image_runtime_digest"] for row in rows], [image_runtime_digest] * 2)
+
+    def test_rejects_different_image_contents_or_a_stale_head(self) -> None:
+        config_digest = "sha256:" + "a" * 64
+        manifest_digest = "sha256:" + "b" * 64
+        image_runtime_digest = "sha256:" + "c" * 64
+        for node_images, worker_runtime_digest in (
+            ((config_digest, manifest_digest), "sha256:" + "d" * 64),
+            ((config_digest, manifest_digest), ""),
+            ((manifest_digest, config_digest), image_runtime_digest),
+        ):
+            with self.subTest(node_images=node_images, worker_runtime_digest=worker_runtime_digest), \
+                    self.assertRaisesRegex(SystemExit, "image mismatch"):
+                self.collect_runtime(
+                    "1", ("1", "1"), config_digest, node_images,
+                    image_runtime_digests=(image_runtime_digest, worker_runtime_digest),
+                )
 
     def test_discovers_one_two_and_four_nodes_head_first(self) -> None:
         for node_count in (1, 2, 4):
