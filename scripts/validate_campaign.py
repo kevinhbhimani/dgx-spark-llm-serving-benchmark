@@ -63,6 +63,7 @@ from scripts.contracts.dependency_lock import (
     parse_lock,
 )
 from scripts.contracts.source_policy import skip_git_check
+from bench.parallelism import parallel_node_count, parallel_sizes
 from scripts.cluster_topology import TopologyError, read_topology
 
 
@@ -137,7 +138,7 @@ def _validate_index_observability(
     context = f"index row {row_number}"
     measure_s = positive_float(row.get("measure_s"), f"{context} measure_s")
     if config.require_power_data:
-        expected_nodes = 2 if config.config_label in {"tp2", "pp2"} else 1
+        expected_nodes = parallel_node_count(config.config_label)
         nodes = positive_integer(row.get("power_nodes"), f"{context} power_nodes")
         if nodes != expected_nodes:
             raise CampaignValidationError(
@@ -146,7 +147,7 @@ def _validate_index_observability(
         for field in ("mean_power_w", "mean_power_w_head", "energy_per_token_j", "tokens_per_watt"):
             positive_float(row.get(field), f"{context} {field}")
         power_fields = [("power_samples_head", "power_max_gap_s_head")]
-        if expected_nodes == 2:
+        if expected_nodes > 1:
             positive_float(row.get("mean_power_w_worker"), f"{context} mean_power_w_worker")
             power_fields.append(("power_samples_worker", "power_max_gap_s_worker"))
         allowed_gap = max(5.0, 10.0 * config.power_interval_ms / 1000.0)
@@ -575,7 +576,7 @@ def _validate_serving_policy(
                 f"index row {row_number} has {field}={row.get(field)!r}, "
                 f"expected {expected!r} from its serving policy"
             )
-    parallel = {"single": (1, 1), "tp2": (2, 1), "pp2": (1, 2)}[point.config_label]
+    parallel = parallel_sizes(point.config_label)
     tensor = positive_integer(row.get("tensor_parallel_size"), f"{context} TP")
     pipeline = positive_integer(row.get("pipeline_parallel_size"), f"{context} PP")
     if (tensor, pipeline) != parallel:
@@ -813,7 +814,14 @@ def _expected_allreduce_fingerprint(
         digest = sha256_file(path)
         source_lines.extend(f"{digest}  {path.resolve()}\n".encode())
     source_fingerprint = hashlib.sha256(source_lines).hexdigest()
-    if policy.get("schema") == "serving-v1":
+    if policy.get("schema") == "serving-v4":
+        values = (
+            runtime_fingerprint, source_fingerprint,
+            os.environ.get("ALLREDUCE_PORT", "29517"), str(policy["nccl_ib_disable"]),
+            os.environ.get("ALLREDUCE_MIN_1G_BUSBW_GBPS", "16"),
+            os.environ.get("ALLREDUCE_MAX_8B_LATENCY_S", "0.0001"),
+        )
+    elif policy.get("schema") == "serving-v1":
         values = (
             runtime_fingerprint,
             source_fingerprint,
@@ -1130,7 +1138,9 @@ def verify_campaign(
             output,
         )
         expected_scope = (
-            "single-host" if point.config_label == "single" else "dual-cluster"
+            "single-host" if point.config_label == "single"
+            else "ray-cluster" if serving_policy.get("schema") == "serving-v4"
+            else "dual-cluster"
         )
         if serving_policy.get("runtime_scope") != expected_scope:
             raise CampaignValidationError(
@@ -1143,19 +1153,6 @@ def verify_campaign(
                 f"{context} serving policy power_backend does not match "
                 "experiment.yaml"
             )
-        global_policy_fields = (
-            "image",
-            "dtype",
-            "prefix_caching",
-            "generation_config",
-            "torchinductor_autograd_cache",
-            "ray_version",
-            "connectx_iface",
-            "nccl_ib_disable",
-            "head_ip",
-            "worker_ip",
-            "power_backend",
-        )
         policy_schema = str(serving_policy.get("schema") or "")
         if single_node_only and policy_schema != "serving-v3":
             raise CampaignValidationError(
@@ -1171,6 +1168,12 @@ def verify_campaign(
                 "torchinductor_autograd_cache", "hf_hub_offline", "power_backend",
                 "execution_scope", "execution_sha256", "hostname",
                 "serving_container",
+            )
+        elif policy_schema == "serving-v4":
+            global_policy_fields = (
+                "image", "dtype", "prefix_caching", "generation_config",
+                "torchinductor_autograd_cache", "hf_hub_offline", "ray_version",
+                "nccl_ib_disable", "head_ip", "power_backend",
             )
         else:
             global_policy_fields = (
@@ -1514,7 +1517,7 @@ def verify_campaign(
 
     # Derived from the verified set, not the full plan, so a completed-only run
     # of single-node combos does not demand a dual-node all-reduce artifact.
-    has_dual = any(key[1] in {"tp2", "pp2"} for key in expected)
+    has_dual = any(key[1] != "single" for key in expected)
     valid_allreduce: list[Path] = []
     if has_dual:
         dual_runtime = runtime_fingerprints.get("dual")

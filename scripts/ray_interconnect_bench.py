@@ -42,7 +42,7 @@ ping-pong avg_s/min_s are one-way (round-trip halved) and busbw is the
 one-way size/time.
 
 Usage (inside the container):
-    python3 ray_interconnect_bench.py HEAD_IP WORKER_IP IFACE [PORT]
+    python3 ray_interconnect_bench.py HEAD_IP WORKER_IP [PORT]
 """
 from __future__ import annotations
 import math
@@ -140,7 +140,7 @@ def _worker(
     rank: int,
     world: int,
     head_ip: str,
-    interfaces_by_ip: dict[str, str],
+    expected_ip: str,
     port: int,
     collective: str,
 ) -> tuple[str, list[tuple[int, float, float]], str]:
@@ -149,32 +149,9 @@ def _worker(
     import ray as node_ray
 
     node_ip = node_ray.util.get_node_ip_address()
-    expected_interface = interfaces_by_ip.get(node_ip)
-    if expected_interface is None:
-        raise RuntimeError(f"rank {rank} ran on undeclared Ray node {node_ip}")
-    for variable in ("NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME"):
-        observed_interface = os.environ.get(variable, "")
-        if observed_interface != expected_interface:
-            raise RuntimeError(
-                f"rank {rank} on {node_ip} has {variable}={observed_interface!r}, "
-                f"expected {expected_interface!r}"
-            )
-    # Do NOT force NCCL_IB_DISABLE here: the transport is whatever the Ray
-    # worker was launched with, and overriding it per-process would mislabel
-    # the measurement. Instead, log NCCL's own selection so the CSV reports the
-    # transport it actually used rather than the one the launch environment
-    # requested. NCCL_DEBUG only affects diagnostics, never transport selection,
-    # and is set on this process alone so serving containers keep the default.
-    debug_path = f"/tmp/nccl_transport_rank{rank}_{os.getpid()}.log"
-    os.environ["NCCL_DEBUG"] = "INFO"
-    os.environ["NCCL_DEBUG_SUBSYS"] = "INIT,NET"
-    os.environ["NCCL_DEBUG_FILE"] = debug_path
-    try:
-        os.remove(debug_path)
-    except OSError:
-        pass
-    import torch
-    import torch.distributed as dist
+    if node_ip != expected_ip:
+        raise RuntimeError(f"rank {rank} ran on {node_ip}, expected {expected_ip}")
+
 
     initialized = False
     try:
@@ -251,21 +228,15 @@ def _run(
     collective: str,
     head_ip: str,
     worker_ip: str,
-    head_interface: str,
-    worker_interface: str,
     port: int,
 ) -> tuple[str, list[tuple[int, float, float]]]:
-    interfaces_by_ip = {
-        head_ip: head_interface,
-        worker_ip: worker_interface,
-    }
     remotes = []
     for rank, ip in enumerate([head_ip, worker_ip]):
         fn = ray.remote(
             num_cpus=0, num_gpus=1, resources={f"node:{ip}": 0.001}
         )(_worker)
         remotes.append(
-            fn.remote(rank, 2, head_ip, interfaces_by_ip, port, collective)
+            fn.remote(rank, 2, head_ip, ip, port, collective)
         )
     try:
         all_results = ray.get(remotes, timeout=1800)
@@ -296,14 +267,13 @@ def main() -> int:
             "[microbench] interconnect benchmarking requires dual-node execution\n"
         )
         return 2
-    if not 5 <= len(sys.argv) <= 6:
+    if not 3 <= len(sys.argv) <= 4:
         sys.stderr.write(
-            "usage: ray_interconnect_bench.py HEAD_IP WORKER_IP "
-            "HEAD_IFACES WORKER_IFACES [PORT]\n")
+            "usage: ray_interconnect_bench.py HEAD_IP WORKER_IP [PORT]\n")
         return 2
-    head_ip, worker_ip, head_interface, worker_interface = sys.argv[1:5]
+    head_ip, worker_ip = sys.argv[1:3]
     try:
-        port = int(sys.argv[5]) if len(sys.argv) > 5 else 29518
+        port = int(sys.argv[3]) if len(sys.argv) > 3 else 29518
     except ValueError as exc:
         sys.stderr.write(f"[microbench] invalid PORT: {exc}\n")
         return 2
@@ -316,9 +286,9 @@ def main() -> int:
         node["NodeManagerAddress"] for node in ray.nodes() if node.get("Alive")
     )
     expected = sorted([head_ip, worker_ip])
-    if alive != expected:
+    if head_ip == worker_ip or not set(expected).issubset(alive):
         sys.stderr.write(
-            f"[microbench] expected exactly Ray nodes {expected}, got {alive}\n")
+            f"[microbench] expected Ray GPU pair {expected}, got {alive}\n")
         return 1
 
     probes = []
@@ -348,7 +318,7 @@ def main() -> int:
     transport_seen = None
     for collective in ("allreduce", "sendrecv"):
         transport, results = _run(
-            collective, head_ip, worker_ip, head_interface, worker_interface, port
+            collective, head_ip, worker_ip, port
         )
         transport_seen = transport
         for size, avg, mn in results:

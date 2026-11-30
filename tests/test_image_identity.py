@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+from bench.config import ExperimentConfig
+from bench.release_contracts import (
+    SERVING_V2_FINGERPRINT_FIELDS,
+    load_serving_policy,
+    serving_policy_fingerprint,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL_IMAGE_ID = "sha256:" + "a" * 64
+REPOSITORY_IMAGE_DIGEST = "registry.example/vllm@" + LOCAL_IMAGE_ID
+MODEL_REVISION = "b" * 40
+COMMAND_TIMEOUT_SECONDS = 15
+INVALID_IMAGES = (
+    "offline:latest",
+    "sha256:" + "a" * 12,
+    "sha256:" + "a" * 63,
+    "sha256:" + "a" * 65,
+    "sha256:" + "g" * 64,
+    "@" + LOCAL_IMAGE_ID,
+    LOCAL_IMAGE_ID + "\n",
+)
+
+
+def create_serving_policy(image: str) -> dict[str, object]:
+    runtime_environment = {
+        "NCCL_SOCKET_IFNAME": "cx0", "GLOO_SOCKET_IFNAME": "cx0",
+        "NCCL_IB_DISABLE": "0", "NCCL_IB_HCA": "",
+        "NCCL_IB_GID_INDEX": "", "NCCL_NET_PLUGIN": "",
+    }
+    runtime_facts: dict[str, object] = {
+        "node_id": "head", "node_ip": "192.0.2.1",
+        "topology_sha256": "c" * 64, "expected_interfaces": "cx0",
+        "runtime_env": runtime_environment,
+    }
+    runtime_digest = hashlib.sha256(
+        json.dumps(runtime_facts, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    policy: dict[str, object] = {field: "" for field in SERVING_V2_FINGERPRINT_FIELDS}
+    policy.update({
+        "schema": "serving-v2", "config": "single", "image": image,
+        "model": "example/model", "revision": MODEL_REVISION,
+        "tokenizer": "example/model", "tokenizer_revision": MODEL_REVISION,
+        "head_node_id": "head", "worker_node_id": "worker",
+        "head_ip": "192.0.2.1", "worker_ip": "192.0.2.2",
+        "topology_sha256": "c" * 64, "connectx_iface": "cx0",
+        "head_cx_iface": "cx0", "worker_cx_iface": "mlx0",
+        "nccl_ib_disable": "0", "flashinfer_autotune": "0",
+        "runtime_scope": "single-host", "runtime_facts": runtime_facts,
+        "runtime_facts_sha256": runtime_digest, "cluster_runtime": runtime_digest,
+    })
+    policy["serving_fingerprint"] = serving_policy_fingerprint(policy)
+    return policy
+
+
+class ImageIdentityTests(unittest.TestCase):
+    def test_policy_loads_immutable_images_and_rejects_mutable_or_malformed_images(
+        self: ImageIdentityTests,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            policy_path = Path(temporary) / "serving.json"
+            configuration = ExperimentConfig(
+                require_provenance=True, out_dir=temporary, config_label="single",
+                model="example/model", model_revision=MODEL_REVISION,
+                tokenizer="example/model", tokenizer_revision=MODEL_REVISION,
+            )
+            for image in (LOCAL_IMAGE_ID, REPOSITORY_IMAGE_DIGEST, *INVALID_IMAGES):
+                with self.subTest(image=image):
+                    policy = create_serving_policy(image)
+                    configuration.serving_fingerprint = serving_policy_fingerprint(policy)
+                    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+                    if image in INVALID_IMAGES:
+                        with self.assertRaisesRegex(RuntimeError, "image must be"):
+                            load_serving_policy(str(policy_path), configuration)
+                    else:
+                        loaded_policy, metadata = load_serving_policy(str(policy_path), configuration)
+                        self.assertEqual(loaded_policy, policy)
+                        self.assertIsNotNone(metadata)
+
+    def test_changed_image_id_invalidates_the_serving_fingerprint(self: ImageIdentityTests) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            policy = create_serving_policy(LOCAL_IMAGE_ID)
+            original_fingerprint = serving_policy_fingerprint(policy)
+            policy["image"] = "sha256:" + "d" * 64
+            self.assertNotEqual(serving_policy_fingerprint(policy), original_fingerprint)
+            policy_path = Path(temporary) / "serving.json"
+            policy_path.write_text(json.dumps(policy), encoding="utf-8")
+            configuration = ExperimentConfig(require_provenance=True, out_dir=temporary)
+            with self.assertRaisesRegex(RuntimeError, "reproduce serving_fingerprint"):
+                load_serving_policy(str(policy_path), configuration)
+
+    def test_runner_checks_image_identity_before_configuration_or_docker(
+        self: ImageIdentityTests,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            docker_log = directory / "docker.log"
+            docker = directory / "docker"
+            docker.write_text('#!/bin/sh\nprintf called >> "$DOCKER_LOG"\nexit 99\n', encoding="utf-8")
+            docker.chmod(0o755)
+            missing_configuration = directory / "missing-experiment.yaml"
+            environment = dict(os.environ)
+            environment.update({
+                "ENV_FILE": "/dev/null", "DGX_SPARK_ENV_LOADED": "",
+                "SINGLE_NODE_ONLY": "1", "PYTHON": sys.executable,
+                "OUT_DIR": str(directory / "campaign"),
+                "CONFIG_YAML": str(missing_configuration), "CONCURRENCIES": "1",
+                "EXPECTED_CONCURRENCIES": "1", "REPEATS": "1",
+                "PATH": str(directory) + os.pathsep + os.environ["PATH"],
+                "DOCKER_LOG": str(docker_log),
+            })
+            for image in (LOCAL_IMAGE_ID, REPOSITORY_IMAGE_DIGEST, *INVALID_IMAGES):
+                with self.subTest(image=image):
+                    result = subprocess.run(
+                        ["bash", str(ROOT / "scripts" / "run_models.sh"), "single"],
+                        cwd=ROOT, env={**environment, "VLLM_IMAGE": image},
+                        capture_output=True, text=True, check=False, timeout=COMMAND_TIMEOUT_SECONDS,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    if image in INVALID_IMAGES:
+                        self.assertIn("repository digest or full local sha256 image ID", result.stderr)
+                    else:
+                        self.assertIn("FileNotFoundError", result.stderr)
+                        self.assertIn(str(missing_configuration), result.stderr)
+                    self.assertFalse(docker_log.exists())
+
+
+class OfflineImageIdentityTests(unittest.TestCase):
+    def install_bundle(self: OfflineImageIdentityTests, image_id: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory(prefix="offline image tests ") as temporary:
+            directory = Path(temporary)
+            bundle = directory / "bundle"
+            source = directory / "source"
+            commands = directory / "commands"
+            installation = directory / "installed"
+            for path in (bundle / "wheels", source / "scripts", commands, installation / ".venv" / "bin"):
+                path.mkdir(parents=True)
+            requirements = source / "requirements.lock"
+            requirements.write_text("# Synthetic offline client fixture.\n", encoding="utf-8")
+            (source / "scripts" / "check_environment.py").write_text(
+                'print("synthetic client environment validation")\n', encoding="utf-8"
+            )
+            with tarfile.open(bundle / "dgx-spark-benchmark-src.tar.gz", "w:gz") as archive:
+                archive.add(source, arcname=".")
+            (bundle / "vllm-ray-image.tar.gz").write_bytes(gzip.compress(b"synthetic Docker archive\n"))
+            shutil.copy2(ROOT / "offline" / "install_offline.sh", bundle)
+            host_architecture = platform.machine()
+            if host_architecture in {"aarch64", "arm64"}:
+                target_architecture, image_architecture = "aarch64", "arm64"
+            elif host_architecture in {"x86_64", "amd64"}:
+                target_architecture, image_architecture = "x86_64", "amd64"
+            else:
+                self.skipTest(f"unsupported offline target architecture: {host_architecture}")
+            (bundle / "BUNDLE_INFO").write_text(
+                "bundle_format=2\nderived_image=offline:v1\n"
+                f"target_platform=linux/{image_architecture}\ntarget_arch={target_architecture}\n"
+                f"target_python={sys.version_info.major}.{sys.version_info.minor}\n"
+                "requirements_file=requirements.lock\n"
+                f"requirements_sha256={hashlib.sha256(requirements.read_bytes()).hexdigest()}\n"
+                "image_archive=vllm-ray-image.tar.gz\nsource_archive=dgx-spark-benchmark-src.tar.gz\n"
+                "model_cache_archive=none\nray_version=2.56.1\n",
+                encoding="utf-8",
+            )
+            checksums = "".join(
+                f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                for path in sorted(bundle.iterdir()) if path.is_file()
+            )
+            (bundle / "SHA256SUMS").write_text(checksums, encoding="utf-8")
+            docker = commands / "docker"
+            docker.write_text(
+                '#!/bin/sh\ncase "$*" in\n'
+                '  load) cat >/dev/null ;;\n'
+                '  "image inspect --format {{.Architecture}} offline:v1") printf "%s\\n" "$TEST_IMAGE_ARCH" ;;\n'
+                '  "image inspect --format {{.Id}} offline:v1") printf "%s\\n" "$TEST_IMAGE_ID" ;;\n'
+                '  *) exit 99 ;;\nesac\n', encoding="utf-8",
+            )
+            python = commands / "python3"
+            python.write_text(
+                '#!/bin/sh\nif [ "$1" = -m ] && [ "$2" = venv ]; then exit 0; fi\n'
+                'exec "$REAL_PYTHON" "$@"\n', encoding="utf-8",
+            )
+            pip = installation / ".venv" / "bin" / "pip"
+            pip.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            for executable in (docker, python, pip):
+                executable.chmod(0o755)
+            (installation / ".venv" / "bin" / "python").symlink_to(sys.executable)
+            environment = {
+                **os.environ, "PATH": str(commands) + os.pathsep + os.defpath,
+                "SRC_DIR": str(installation), "REAL_PYTHON": sys.executable,
+                "TEST_IMAGE_ARCH": image_architecture, "TEST_IMAGE_ID": image_id,
+            }
+            return subprocess.run(
+                ["bash", str(bundle / "install_offline.sh")], env=environment,
+                capture_output=True, text=True, check=False, timeout=COMMAND_TIMEOUT_SECONDS,
+            )
+
+    def test_installer_exports_local_image_id_without_repository_digest(
+        self: OfflineImageIdentityTests,
+    ) -> None:
+        result = self.install_bundle(LOCAL_IMAGE_ID)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'export VLLM_IMAGE="{LOCAL_IMAGE_ID}"', result.stdout)
+
+    def test_installer_rejects_malformed_local_image_id(self: OfflineImageIdentityTests) -> None:
+        result = self.install_bundle("sha256:abc")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid local image ID", result.stderr)
+        self.assertNotIn("[offline] extracting source", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

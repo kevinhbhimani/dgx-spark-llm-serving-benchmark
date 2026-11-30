@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Launch the vLLM OpenAI compatible server in single, tp2, or pp2 mode on the two
+# Launch the vLLM OpenAI compatible server on a single host or on the
 # node DGX Spark cluster, using the NVIDIA vLLM container. Run on the head node.
-# For tp2 and pp2, start Ray on both nodes first with scripts/start_ray.sh, which
+# For distributed serving, start Ray on each node with scripts/start_ray.sh, which
 # brings up the shared container; this script then execs the server into it.
 #
 # Optional env vars:
@@ -46,7 +46,11 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/connectx_env.sh"
 
-CONFIG="${1:-single}"          # single, tp2, pp2
+CONFIG="${1:-single}"
+read_parallelism "$CONFIG" || exit 2
+if [[ "$CONFIG" != "single" ]]; then
+  export RAY_CLUSTER_NODE_COUNT="$PARALLEL_NODE_COUNT"
+fi
 if [[ "$SINGLE_NODE_ONLY" == "1" && "$CONFIG" != "single" ]]; then
   echo "[launch] $CONFIG requires dual-node execution" >&2
   exit 2
@@ -142,7 +146,7 @@ if [[ -n "$TOKENIZER_REVISION" ]]; then
 fi
 if [[ -n "$TRUST_REMOTE_CODE" ]]; then common+=( --trust-remote-code ); fi
 
-validate_execution_environment "${HEAD_IP:-}" "serving role" || exit 1
+validate_execution_environment "serving role" 0 || exit 1
 refuse_solo_ray_container_collision || exit 1
 acquire_resource_lock || exit 1
 if [[ "$CONFIG" == "single" ]]; then
@@ -213,56 +217,23 @@ _require_ray_head() {
     echo "[launch] Start it first: scripts/start_ray.sh head" >&2
     exit 1
   fi
-  if ! validate_local_ray_container; then
-    echo "[launch] local Ray head does not match the selected topology" >&2
-    exit 1
+  local role
+  role="$(docker exec "$VLLM_CONTAINER" printenv BENCH_RAY_ROLE)" || return 1
+  if [[ "$role" != "head" ]]; then
+    echo "[launch] start serving on the Ray head" >&2
+    return 1
   fi
-}
-
-# For distributed configs, confirm Ray is healthy before committing to the launch.
-_require_ray() {
-  if ! docker exec "$VLLM_CONTAINER" ray status 2>/dev/null | grep -q "Active"; then
-    echo "[launch] ERROR: Ray cluster is not active in $VLLM_CONTAINER" >&2
-    echo "[launch] Start Ray on the configured head and worker first." >&2
-    echo "[launch] Then verify with: docker exec $VLLM_CONTAINER ray status" >&2
-    exit 1
-  fi
-  echo "[launch] Ray cluster OK:"
-  docker exec "$VLLM_CONTAINER" ray status
-  docker exec -i -e EXPECTED_HEAD="$HEAD_IP" -e EXPECTED_WORKER="$WORKER_IP" \
-    "$VLLM_CONTAINER" python3 - <<'PY'
-import os
-import ray
-
-ray.init(address="auto", log_to_driver=False)
-alive = {n["NodeManagerAddress"]: n for n in ray.nodes() if n.get("Alive")}
-expected = [os.environ["EXPECTED_HEAD"], os.environ["EXPECTED_WORKER"]]
-problems = []
-extra = sorted(set(alive) - set(expected))
-if extra:
-    problems.append("unexpected live Ray node(s): " + ", ".join(extra))
-for ip in expected:
-    node = alive.get(ip)
-    if node is None:
-        problems.append(f"missing Ray node {ip}")
-    elif float((node.get("Resources") or {}).get("GPU", 0)) < 1:
-        problems.append(f"Ray node {ip} advertises no GPU")
-if problems:
-    raise SystemExit("[launch] ERROR: " + "; ".join(problems))
-print("[launch] expected two Ray GPU nodes present: " + ", ".join(expected))
-PY
-  validate_cluster_runtime || exit 1
 }
 
 # The head and worker mount separate local Hugging Face caches. Serving runs
 # offline, so validate the exact pinned snapshot on both Ray nodes before vLLM
 # spends minutes initializing distributed workers.
 _check_cluster_cache() {
-  echo "[launch] preflight: pinned model snapshot on both Ray nodes"
+  echo "[launch] preflight: pinned model snapshot on every Ray GPU node"
   docker exec -i \
     "${hf_cache_env[@]}" \
     -e HF_HUB_DISABLE_SHARED_BLOBS="$HF_HUB_DISABLE_SHARED_BLOBS" \
-    -e EXPECTED_HEAD="$HEAD_IP" -e EXPECTED_WORKER="$WORKER_IP" \
+    -e "EXPECTED_RAY_IPS=$HEAD_IP $RAY_WORKER_IPS" \
     -e MODEL="$MODEL" -e REVISION="$REVISION" \
     -e TOKENIZER="$TOKENIZER" -e TOKENIZER_REVISION="$TOKENIZER_REVISION" \
     "$VLLM_CONTAINER" python3 - <<'PY'
@@ -307,8 +278,12 @@ def node_check(model, revision, tokenizer, tokenizer_revision):
     return "ok"
 
 alive = {n["NodeManagerAddress"]: n for n in ray.nodes() if n.get("Alive")}
-for ip in (os.environ["EXPECTED_HEAD"], os.environ["EXPECTED_WORKER"]):
-    if ip not in alive:
+expected_ips = set(os.environ["EXPECTED_RAY_IPS"].split())
+gpu_ips = {ip for ip, node in alive.items() if node.get("Resources", {}).get("GPU", 0) > 0}
+if expected_ips != gpu_ips:
+    raise SystemExit("[launch] Ray GPU membership changed during cache preflight")
+for ip in sorted(expected_ips):
+    if ip not in alive or alive[ip].get("Resources", {}).get("GPU") != 1:
         raise SystemExit(f"[launch] CACHE PREFLIGHT FAILED: missing Ray node {ip}")
     options = {"resources": {f"node:{ip}": 0.001}, "num_cpus": 0}
     task = ray.remote(**options)(node_check)
@@ -380,7 +355,7 @@ PY
 _check_cluster_memory() {
   echo "[launch] preflight: free memory on all Ray nodes vs GPU_UTIL=$GPU_UTIL"
   if ! docker exec -i "${hf_cache_env[@]}" -e GPU_UTIL="$GPU_UTIL" \
-    "$VLLM_CONTAINER" python3 -u - <<'PY'
+    -e "EXPECTED_RAY_IPS=$HEAD_IP $RAY_WORKER_IPS" "$VLLM_CONTAINER" python3 -u - <<'PY'
 import os, sys
 import ray
 
@@ -413,11 +388,15 @@ def reclaim_cache(need):
             except OSError:
                 pass
 
+expected_ips = set(os.environ["EXPECTED_RAY_IPS"].split())
+active_gpu_ips = {
+    node["NodeManagerAddress"] for node in ray.nodes()
+    if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
+}
+if expected_ips != active_gpu_ips:
+    raise SystemExit("[launch] Ray GPU membership changed during memory preflight")
 low = []
-for node in ray.nodes():
-    if not node.get("Alive"):
-        continue
-    ip = node["NodeManagerAddress"]
+for ip in sorted(expected_ips):
     pin = {"resources": {f"node:{ip}": 0.001}, "num_cpus": 0}
     probe = ray.remote(**pin)(meminfo)
     free, avail, total = ray.get(probe.remote(), timeout=60)
@@ -500,31 +479,24 @@ case "$CONFIG" in
       'umask 0002; exec vllm serve "$@"' -- \
       "$MODEL" "${common[@]}" --tensor-parallel-size 1 --pipeline-parallel-size 1
     ;;
-  tp2)
-    echo "[launch] dual node tensor parallel TP=2 PP=1 over Ray in $VLLM_CONTAINER"
-    _require_ray
+  *)
+    RUNTIME_FACTS_JSON="$(collect_ray_runtime "$PARALLEL_NODE_COUNT")" || exit 1
+    load_ray_runtime "$RUNTIME_FACTS_JSON" || exit 1
+    if [[ -n "${CAMPAIGN_RAY_RUNTIME_SHA256:-}" ]] &&
+        [[ "$(printf '%s' "$RUNTIME_FACTS_JSON" | sha256sum | awk '{print $1}')" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
+      echo "[launch] Ray membership or runtime changed during the campaign" >&2
+      exit 1
+    fi
+    echo "[launch] TP=$TENSOR_PARALLEL_SIZE PP=$PIPELINE_PARALLEL_SIZE over $PARALLEL_NODE_COUNT Ray GPU nodes"
     _check_cluster_cache
     _check_cluster_memory
     run_server_command docker exec "${hf_cache_env[@]}" "${hf_offline_env[@]}" \
       -e HF_HUB_DISABLE_SHARED_BLOBS="$HF_HUB_DISABLE_SHARED_BLOBS" \
       -e TORCHINDUCTOR_AUTOGRAD_CACHE="$TORCHINDUCTOR_AUTOGRAD_CACHE" \
-      "$VLLM_CONTAINER" \
+      -e VLLM_HOST_IP="$HEAD_IP" "$VLLM_CONTAINER" \
       vllm serve "$MODEL" "${common[@]}" \
-      --tensor-parallel-size 2 --pipeline-parallel-size 1 \
+      --tensor-parallel-size "$TENSOR_PARALLEL_SIZE" \
+      --pipeline-parallel-size "$PIPELINE_PARALLEL_SIZE" \
       --distributed-executor-backend ray
     ;;
-  pp2)
-    echo "[launch] dual node pipeline parallel TP=1 PP=2 over Ray in $VLLM_CONTAINER"
-    _require_ray
-    _check_cluster_cache
-    _check_cluster_memory
-    run_server_command docker exec "${hf_cache_env[@]}" "${hf_offline_env[@]}" \
-      -e TORCHINDUCTOR_AUTOGRAD_CACHE="$TORCHINDUCTOR_AUTOGRAD_CACHE" \
-      "$VLLM_CONTAINER" \
-      vllm serve "$MODEL" "${common[@]}" \
-      --tensor-parallel-size 1 --pipeline-parallel-size 2 \
-      --distributed-executor-backend ray
-    ;;
-  *)
-    echo "unknown config $CONFIG, use single, tp2, or pp2"; exit 1 ;;
 esac

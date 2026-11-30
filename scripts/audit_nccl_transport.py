@@ -27,6 +27,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from bench.parallelism import PARALLEL_CONFIG_PATTERN
 from utils.campaign_output import (
     campaign_root_from_input,
     resolve_campaign_logs_dir,
@@ -35,7 +36,7 @@ from utils.campaign_output import (
 )
 
 LOG_RE = re.compile(
-    r"server_(?P<label>.+)_(?P<config>single|tp2|pp2)_(?P<fp>[0-9a-f]{16})_"
+    rf"server_(?P<label>.+)_(?P<config>{PARALLEL_CONFIG_PATTERN})_(?P<fp>[0-9a-f]{{16}})_"
     r"(?P<ts>\d{8}T\d{6}Z)_pid\d+\.log"
 )
 IB_CHANNEL = re.compile(r"via NET/IB")

@@ -12,10 +12,10 @@
 # config, harness, client-runtime, serving-policy, and live-deployment
 # fingerprints. A fully covered model is skipped without launching its server.
 #
-# For tp2/pp2, start Ray on both nodes first (scripts/start_ray.sh head|worker);
+# For distributed serving, start a Ray head and join every worker first.
 # this script cycles only the `vllm serve` process between models and leaves the
 # Ray cluster running. Direct invocations acquire the pinned snapshot on the
-# head and mirror it to the worker for tp2/pp2. run_job.sh acquires once per
+# head and mirror it to the workers for distributed serving. run_job.sh acquires once per
 # model group and marks that cache ready for this wrapper. For single it
 # launches and removes a standalone container.
 #
@@ -53,13 +53,11 @@
 # supplies an explicit tokenizer.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$HERE/connectx_env.sh" || exit 1 # mode, topology, and shared environment
+source "$HERE/connectx_env.sh" || exit 1 # execution mode and shared environment
 source "$HERE/../utils/campaign_output.sh"
 
 CONFIG="${1:-single}"
-case "$CONFIG" in single|tp2|pp2) ;; *)
-  echo "usage: run_models.sh [single|tp2|pp2] [--skip-done]" >&2; exit 1 ;;
-esac
+read_parallelism "$CONFIG" || exit 2
 if [[ "$SINGLE_NODE_ONLY" == "1" && "$CONFIG" != "single" ]]; then
   echo "[models] $CONFIG requires dual-node execution" >&2
   exit 2
@@ -79,7 +77,7 @@ SKIP_DONE="${SKIP_DONE:-0}"
 for arg in "${@:2}"; do
   case "$arg" in
     --skip-done) SKIP_DONE=1 ;;
-    *) echo "usage: run_models.sh [single|tp2|pp2] [--skip-done]" >&2; exit 1 ;;
+    *) echo "usage: run_models.sh [single|tpN|ppN|tpNppM] [--skip-done]" >&2; exit 1 ;;
   esac
 done
 
@@ -177,8 +175,8 @@ if [[ "${#REQUESTED_SET[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-if [[ ! "$VLLM_IMAGE" =~ @sha256:[0-9a-fA-F]{64}$ ]]; then
-  echo "[models] VLLM_IMAGE must be pinned by @sha256 for a resumable sweep: $VLLM_IMAGE" >&2
+if [[ ! "$VLLM_IMAGE" =~ ^(.+@)?sha256:[0-9a-fA-F]{64}$ ]]; then
+  echo "[models] VLLM_IMAGE must be a repository digest or full local sha256 image ID for a resumable sweep: $VLLM_IMAGE" >&2
   exit 1
 fi
 
@@ -236,18 +234,13 @@ if [[ -n "$MODEL_LABELS" ]]; then
   ENTRIES=("${FILTERED[@]}")
 fi
 echo "[models] $CONFIG: ${#ENTRIES[@]} model(s) from $MODELS_YAML"
-validate_execution_environment "${HEAD_IP:-}" "model benchmark role" \
-  "$([[ "$STATUS_ONLY" == "1" ]] && printf '0' || printf '1')" || exit 1
+validate_execution_environment "model benchmark role" 0 || exit 1
 if [[ "$STATUS_ONLY" != "1" ]]; then
   refuse_solo_ray_container_collision || exit 1
 fi
 acquire_campaign_lock || exit 1
 
-# Runtime identity is collected before any resume decision. Dual runs execute
-# model code on both containers, so their existing canonical two-node snapshot
-# remains unchanged. Single runs hash stable host facts instead of the former
-# literal "standalone" marker, preventing a curve from spanning GPU, driver,
-# clock-policy, or power-limit changes.
+# Resume requires the same discovered Ray runtime or single-host GPU facts.
 RUNTIME_SCOPE="single-host"
 RUNTIME_FACTS_JSON=""
 CLUSTER_RUNTIME_FINGERPRINT=""
@@ -342,10 +335,7 @@ for (name, _), value in zip(query, values):
 facts = {
     "gpus": [dict((name, value) for (name, _), value in zip(query, values))],
     "query_fields": [field for _, field in query],
-    "node_id": os.environ["HEAD_NODE_ID"],
-    "node_ip": os.environ["HEAD_IP"],
-    "topology_sha256": os.environ["TOPOLOGY_SHA256"],
-    "expected_interfaces": os.environ["HEAD_CX_IFACE"],
+    "hostname": os.environ["LOCAL_HOSTNAME"],
     "runtime_env": {
         name: os.environ.get(name, "")
         for name in (
@@ -369,19 +359,35 @@ PY
     exit 1
   fi
 else
-  RUNTIME_SCOPE="dual-cluster"
-  if ! cluster_runtime_json="$(docker exec -i "$VLLM_CONTAINER" \
-      python3 - "$HEAD_IP" "$WORKER_IP" "$VLLM_IMAGE" "$RAY_VERSION" \
-      "$TOPOLOGY_SHA256" "$HEAD_NODE_ID" "$WORKER_NODE_ID" \
-      "$HEAD_CX_IFACE" "$WORKER_CX_IFACE" "$NO_IFACE_MATCH" \
-      < "$HERE/cluster_runtime_fingerprint.py")"; then
-    echo "[models] dual-node runtime identity preflight failed" >&2
+  RUNTIME_SCOPE="ray-cluster"
+  export RAY_CLUSTER_NODE_COUNT="$PARALLEL_NODE_COUNT"
+  RUNTIME_FACTS_JSON="$(collect_ray_runtime "$RAY_CLUSTER_NODE_COUNT")" || exit 1
+  load_ray_runtime "$RUNTIME_FACTS_JSON" || exit 1
+  if [[ -n "${CAMPAIGN_RAY_RUNTIME_SHA256:-}" ]] &&
+      [[ "$(printf '%s' "$RUNTIME_FACTS_JSON" | sha256sum | awk '{print $1}')" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
+    echo "[models] Ray membership or runtime changed during the campaign" >&2
     exit 1
   fi
-  RUNTIME_FACTS_JSON="$cluster_runtime_json"
+  runtime_settings="$("$PYTHON" -c '
+import json
+import sys
+environment = json.load(sys.stdin)[0]["runtime_env"]
+for name in ("NCCL_SOCKET_IFNAME", "NCCL_IB_HCA", "NCCL_IB_GID_INDEX", "NCCL_NET_PLUGIN"):
+    print(environment[name])
+print("end")
+' <<<"$RUNTIME_FACTS_JSON")" || exit 1
+  mapfile -t head_runtime_environment <<<"$runtime_settings"
+  serving_socket_interface="${head_runtime_environment[0]:-}"
+  serving_ib_hca="${head_runtime_environment[1]:-}"
+  serving_gid_index="${head_runtime_environment[2]:-}"
+  serving_net_plugin="${head_runtime_environment[3]:-}"
+
 fi
 CLUSTER_RUNTIME_FINGERPRINT="$(printf '%s' "$RUNTIME_FACTS_JSON" \
   | sha256sum | awk '{print $1}')"
+if [[ "$CONFIG" != "single" ]]; then
+  export CAMPAIGN_RAY_RUNTIME_SHA256="$CLUSTER_RUNTIME_FINGERPRINT"
+fi
 echo "[models] $RUNTIME_SCOPE runtime fingerprint: $CLUSTER_RUNTIME_FINGERPRINT"
 echo "[models] $RUNTIME_SCOPE runtime facts: $RUNTIME_FACTS_JSON"
 
@@ -539,12 +545,6 @@ stop_thermal_capture() {
 start_thermal_capture() {
   local output_path="$1"
   local -a arguments=(--output "$output_path" --head-ip "${HEAD_IP:-$SOLO_LOOPBACK_ADDRESS}")
-  if [[ "$CONFIG" != "single" ]]; then
-    arguments+=(
-      --worker-node-ip "$WORKER_IP"
-      --worker-ssh-target "$WORKER_SSH_TARGET"
-    )
-  fi
   "$PYTHON" "$HERE/capture_thermals.py" "${arguments[@]}" &
   THERMAL_PID=$!
   echo "[models] thermal sensor log: $output_path"
@@ -699,7 +699,7 @@ serving_fingerprint() {
       "${PREFIX_CACHING:-0}" "${GENERATION_CONFIG:-vllm}" \
       "${TORCHINDUCTOR_AUTOGRAD_CACHE:-0}" "$HF_HUB_OFFLINE" \
       "$trust" "$EFFECTIVE_POWER_BACKEND" "$CLUSTER_RUNTIME_FINGERPRINT" \
-      "$RUNTIME_FACTS_JSON" "$max_num_seqs" "$FLASHINFER_AUTOTUNE" \
+      "$max_num_seqs" "$FLASHINFER_AUTOTUNE" \
       "$SOLO_EXECUTION_SHA256" "$LOCAL_HOSTNAME" standalone <<'PY'
 import hashlib
 import json
@@ -757,11 +757,10 @@ PY
     "${DTYPE:-auto}" "$quant" "$maxlen" "$gpu_util" \
     "${PREFIX_CACHING:-0}" "${GENERATION_CONFIG:-vllm}" \
     "${TORCHINDUCTOR_AUTOGRAD_CACHE:-0}" "${HF_HUB_OFFLINE:-1}" \
-    "$trust" "$RAY_VERSION" "$CX_IFACE" "$NCCL_IB_DISABLE" \
-    "$HEAD_IP" "$WORKER_IP" "$EFFECTIVE_POWER_BACKEND" \
-    "$CLUSTER_RUNTIME_FINGERPRINT" "$TOPOLOGY_SHA256" \
-    "$HEAD_NODE_ID" "$WORKER_NODE_ID" "$HEAD_CX_IFACE" "$WORKER_CX_IFACE" \
-    "${NCCL_IB_HCA:-}" "${NCCL_IB_GID_INDEX:-}" "${NCCL_NET_PLUGIN:-}" \
+    "$trust" "$RAY_VERSION" "${serving_socket_interface-$NCCL_SOCKET_IFNAME}" "$NCCL_IB_DISABLE" \
+    "${HEAD_IP:-$LOCAL_IP}" "$EFFECTIVE_POWER_BACKEND" \
+    "$CLUSTER_RUNTIME_FINGERPRINT" \
+    "${serving_ib_hca-${NCCL_IB_HCA:-}}" "${serving_gid_index-${NCCL_IB_GID_INDEX:-}}" "${serving_net_plugin-${NCCL_NET_PLUGIN:-}}" \
     "$max_num_seqs" "$FLASHINFER_AUTOTUNE" <<'PY'
 import sys
 
@@ -771,13 +770,12 @@ from bench.release_contracts import serving_policy_fingerprint
     config, image, model, revision, tokenizer, tokenizer_revision, dtype, quant,
     max_model_len, gpu_util, prefix_caching, generation_config,
     torchinductor_autograd_cache, hf_hub_offline, trust_remote_code, ray_version,
-    connectx_iface, nccl_ib_disable, head_ip, worker_ip, power_backend,
-    runtime_hash, topology_sha256, head_node_id, worker_node_id, head_cx_iface,
-    worker_cx_iface, nccl_ib_hca, nccl_ib_gid_index, nccl_net_plugin,
+    connectx_iface, nccl_ib_disable, head_ip, power_backend,
+    runtime_hash, nccl_ib_hca, nccl_ib_gid_index, nccl_net_plugin,
     max_num_seqs, flashinfer_autotune,
 ) = sys.argv[1:]
 policy = {
-    "schema": "serving-v2",
+    "schema": "serving-v4",
     "config": config,
     "image": image,
     "model": model,
@@ -797,15 +795,9 @@ policy = {
     "connectx_iface": connectx_iface,
     "nccl_ib_disable": nccl_ib_disable,
     "head_ip": head_ip,
-    "worker_ip": worker_ip,
     "power_backend": power_backend,
     "cluster_runtime": runtime_hash,
     "runtime_facts_sha256": runtime_hash,
-    "topology_sha256": topology_sha256,
-    "head_node_id": head_node_id,
-    "worker_node_id": worker_node_id,
-    "head_cx_iface": head_cx_iface,
-    "worker_cx_iface": worker_cx_iface,
     "nccl_ib_hca": nccl_ib_hca,
     "nccl_ib_gid_index": nccl_ib_gid_index,
     "nccl_net_plugin": nccl_net_plugin,
@@ -912,18 +904,17 @@ finally:
 PY
     return $?
   fi
-  PYTHONPATH="$HERE/..${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" - "$destination" "$fingerprint" "serving-v2" "$CONFIG" \
+  PYTHONPATH="$HERE/..${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" - "$destination" "$fingerprint" "serving-v4" "$CONFIG" \
     "$VLLM_IMAGE" "$name" "$revision" "$tokenizer" "$tokrev" \
     "${DTYPE:-auto}" "$quant" "$maxlen" "$gpu_util" \
     "${PREFIX_CACHING:-0}" "${GENERATION_CONFIG:-vllm}" \
     "${TORCHINDUCTOR_AUTOGRAD_CACHE:-0}" "${HF_HUB_OFFLINE:-1}" \
-    "$trust" "$RAY_VERSION" "$CX_IFACE" "$NCCL_IB_DISABLE" \
-    "$HEAD_IP" "$WORKER_IP" "$EFFECTIVE_POWER_BACKEND" \
+    "$trust" "$RAY_VERSION" "${serving_socket_interface-$NCCL_SOCKET_IFNAME}" "$NCCL_IB_DISABLE" \
+    "${HEAD_IP:-$LOCAL_IP}" "$EFFECTIVE_POWER_BACKEND" \
     "$CLUSTER_RUNTIME_FINGERPRINT" "$RUNTIME_SCOPE" \
-    "$RUNTIME_FACTS_JSON" "$max_num_seqs" "$FLASHINFER_AUTOTUNE" \
-    "$TOPOLOGY_SHA256" "$HEAD_NODE_ID" "$WORKER_NODE_ID" \
-    "$HEAD_CX_IFACE" "$WORKER_CX_IFACE" "${NCCL_IB_HCA:-}" \
-    "${NCCL_IB_GID_INDEX:-}" "${NCCL_NET_PLUGIN:-}" <<'PY'
+    "$max_num_seqs" "$FLASHINFER_AUTOTUNE" \
+    "${serving_ib_hca-${NCCL_IB_HCA:-}}" "${serving_gid_index-${NCCL_IB_GID_INDEX:-}}" \
+    "${serving_net_plugin-${NCCL_NET_PLUGIN:-}}" 3<<<"$RUNTIME_FACTS_JSON" <<'PY'
 import hashlib
 import json
 import os
@@ -954,18 +945,11 @@ from pathlib import Path
     connectx_iface,
     nccl_ib_disable,
     head_ip,
-    worker_ip,
     power_backend,
     runtime_hash,
     runtime_scope,
-    runtime_json,
     max_num_seqs,
     flashinfer_autotune,
-    topology_sha256,
-    head_node_id,
-    worker_node_id,
-    head_cx_iface,
-    worker_cx_iface,
     nccl_ib_hca,
     nccl_ib_gid_index,
     nccl_net_plugin,
@@ -974,7 +958,8 @@ from pathlib import Path
 from bench.release_contracts import serving_policy_fingerprint
 
 try:
-    runtime_facts = json.loads(runtime_json)
+    with os.fdopen(3, encoding="utf-8") as runtime_file:
+        runtime_facts = json.load(runtime_file)
 except (TypeError, ValueError) as exc:
     raise SystemExit(f"[models] invalid canonical runtime JSON: {exc}")
 runtime_canonical = json.dumps(
@@ -1020,12 +1005,6 @@ policy = {
     "tokenizer_revision": tokenizer_revision,
     "torchinductor_autograd_cache": torchinductor_autograd_cache,
     "trust_remote_code": trust_remote_code,
-    "worker_ip": worker_ip,
-    "topology_sha256": topology_sha256,
-    "head_node_id": head_node_id,
-    "worker_node_id": worker_node_id,
-    "head_cx_iface": head_cx_iface,
-    "worker_cx_iface": worker_cx_iface,
     "nccl_ib_hca": nccl_ib_hca,
     "nccl_ib_gid_index": nccl_ib_gid_index,
     "nccl_net_plugin": nccl_net_plugin,
@@ -1348,7 +1327,7 @@ for entry in "${ENTRIES[@]}"; do
       FAILURES=$((FAILURES + 1))
       failure="label=$label model=$name revision=${revision:0:12} "\
 "config=$CONFIG replicate=$replicate stage=$LAST_FAILURE_STAGE rc=$status "\
-"node_scope=$RUNTIME_SCOPE head=${HEAD_IP:-$LOCAL_IP} worker=${WORKER_IP:-none} "\
+"node_scope=$RUNTIME_SCOPE head=${HEAD_IP:-$LOCAL_IP} workers=${RAY_WORKER_IPS:-none} "\
 "results=$OUT_DIR server_log=${LAST_SERVER_LOG:-none}"
       FAILED_ITEMS+=("$failure")
       echo "[models] FAILURE: $failure; inspect campaign and server logs," \

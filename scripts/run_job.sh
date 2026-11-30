@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Unattended RDMA campaign (methodology steady-exact-v4). Run inside tmux on the
-# configured head after starting Ray on both nodes:
+# Unattended campaign (methodology steady-exact-v4). Start Ray on the head and
+# join workers before running the campaign on the head.
 #
-#   configured head:   scripts/start_ray.sh head
-#   configured worker: scripts/start_ray.sh worker
-#   configured head:   scripts/run_job.sh
+#   Head:    scripts/start_ray.sh head
+#   Workers: scripts/start_ray.sh worker <head-address>:6379
+#   Head:    scripts/run_job.sh
 #
-# scripts/connectx_env.sh loads the topology and enables NCCL transport logging.
 # An unset OUT_DIR uses results/benchmark-<UTC-date>-001 or the next sequence.
 # A bare OUT_DIR names the prefix before benchmark, date, and sequence number.
 # A path-style OUT_DIR is the complete campaign path for resuming a campaign.
@@ -15,7 +14,7 @@
 # the selected matrix (file order; entries sharing a repo form one group) goes
 # through:
 #   fetch    pinned snapshot into the head cache (skipped when already complete)
-#   mirror   that snapshot to the worker cache (only if it runs tp2/pp2)
+#   mirror   that snapshot to each GPU worker cache for distributed configurations
 #   measure  REPEATS replicates of every config it lists
 #   purge    the snapshot from both caches (PURGE_WEIGHTS=1, the default)
 # so peak per-node cache use is the largest single snapshot (~163 GB).
@@ -35,7 +34,7 @@
 #
 # Phases:
 #   1. prep (abort on failure): clean committed source, locked client env,
-#      campaign plan, Ray health, idle GPUs, two-node runtime identity, Ray
+#      campaign plan, Ray health, idle GPUs, Ray runtime identity, Ray
 #      all-reduce gate; the send/recv microbench is recorded too (non-fatal)
 #   2. canary pass: every model is fetched, launched once under every config
 #      with the strict stream contract, and purged. Failures are collected and
@@ -90,7 +89,7 @@ export CAMPAIGN_LABELS="${CAMPAIGN_LABELS-}"
 export CAMPAIGN_CONFIGS="${CAMPAIGN_CONFIGS-}"
 export PLAN_ONLY="${PLAN_ONLY-0}"
 
-source scripts/connectx_env.sh || exit 1 # mode, topology, shared environment
+source scripts/connectx_env.sh || exit 1 # execution mode and shared environment
 export MODELS_ONDISK="${MODELS_ONDISK-0}"
 if [[ "$MODELS_ONDISK" != "0" && "$MODELS_ONDISK" != "1" ]]; then
   echo "[job] MODELS_ONDISK must be exactly 0 or 1, got '$MODELS_ONDISK'" >&2
@@ -187,8 +186,7 @@ if [[ -n "${FULL_REPEATS:-}${REPEAT_CONCS:-}${REPEAT_TOTAL:-}" ]]; then
     "environment or .env"
 fi
 for config in $CAMPAIGN_CONFIGS; do
-  [[ "$config" == "single" || "$config" == "tp2" || "$config" == "pp2" ]] || \
-    option_error "CAMPAIGN_CONFIGS may only contain single, tp2, pp2; got '$config'"
+  read_parallelism "$config" || option_error "invalid CAMPAIGN_CONFIGS"
   if [[ "$SINGLE_NODE_ONLY" == "1" && "$config" != "single" ]]; then
     option_error "CAMPAIGN_CONFIGS may contain only single with SINGLE_NODE_ONLY=1"
   fi
@@ -204,7 +202,7 @@ SCHEDULER_ARGS=("$MODELS_YAML" "$REPEATS" --labels "$CAMPAIGN_LABELS" \
 [[ "$SINGLE_NODE_ONLY" == "1" ]] && SCHEDULER_ARGS+=(--single-node-only)
 if ! SCHEDULE_TEXT="$("$PYTHON" scripts/campaign_schedule.py \
     "${SCHEDULER_ARGS[@]}")"; then
-  option_error "cannot build the campaign schedule (see the message above)"
+  option_error "cannot build the campaign schedule; check CAMPAIGN_LABELS and CAMPAIGN_CONFIGS"
 fi
 MODEL_GROUPS=()
 if [[ -n "$SCHEDULE_TEXT" ]]; then
@@ -226,17 +224,23 @@ SELECTION_PLAN_JSON="$("$PYTHON" scripts/validate_campaign.py plan \
   "${SELECTION_ARGS[@]}")" || option_error "cannot validate the selected campaign grid"
 SELECTED_LABELS="$("$PYTHON" -c 'import json,sys; print(" ".join(json.loads(sys.stdin.read())["selection"]["labels"]))' \
   <<<"$SELECTION_PLAN_JSON")"
-SELECTED_CONFIGS="$("$PYTHON" -c 'import json,sys; selected=set(json.loads(sys.stdin.read())["selection"]["configs"]); print(" ".join(config for config in ("single", "tp2", "pp2") if config in selected))' \
+SELECTED_CONFIGS="$("$PYTHON" -c 'import json,sys; from bench.parallelism import parallel_config_order; print(" ".join(sorted(json.load(sys.stdin)["selection"]["configs"], key=parallel_config_order)))' \
   <<<"$SELECTION_PLAN_JSON")"
 EXCLUDED_LABELS="$("$PYTHON" -c 'import json,sys; print(" ".join(json.loads(sys.stdin.read())["selection"]["excluded_labels"]))' \
   <<<"$SELECTION_PLAN_JSON")"
 
+RAY_CLUSTER_NODE_COUNT="$("$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["ray_gpu_nodes"])'   <<<"$SELECTION_PLAN_JSON")"
+export RAY_CLUSTER_NODE_COUNT
 if [[ "$PLAN_ONLY" != "1" ]]; then
-  validate_execution_environment "${HEAD_IP:-}" "paper campaign role" || exit 1
-fi
-
-if [[ "$SINGLE_NODE_ONLY" == "1" && "$PLAN_ONLY" != "1" ]]; then
-  refuse_solo_ray_container_collision || exit 1
+  validate_execution_environment "paper campaign role" 0 || exit 1
+  if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
+    refuse_solo_ray_container_collision || exit 1
+  else
+    CLUSTER_RUNTIME_JSON="$(collect_ray_runtime "$RAY_CLUSTER_NODE_COUNT")" || exit 1
+    load_ray_runtime "$CLUSTER_RUNTIME_JSON" || exit 1
+    CAMPAIGN_RAY_RUNTIME_SHA256="$(printf '%s' "$CLUSTER_RUNTIME_JSON" | sha256sum | awk '{print $1}')"
+    export CAMPAIGN_RAY_RUNTIME_SHA256 CLUSTER_RUNTIME_FINGERPRINT="$CAMPAIGN_RAY_RUNTIME_SHA256"
+  fi
 fi
 
 SOURCE_IDENTITY=""
@@ -280,23 +284,16 @@ if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
   )
 else
   IDENTITY_ARGS+=(
-    --file "$CLUSTER_CONFIG"
     --value "campaign_labels=$CAMPAIGN_LABELS"
     --value "campaign_configs=$CAMPAIGN_CONFIGS"
     --value "network_policy=$NCCL_IB_DISABLE"
-    --value "no_iface_match=$NO_IFACE_MATCH"
     --value "ib_hca=${NCCL_IB_HCA:-}"
     --value "gid_index=${NCCL_IB_GID_INDEX:-}"
     --value "net_plugin=${NCCL_NET_PLUGIN:-}"
     --value "ray_version=$RAY_VERSION"
-    --value "head_ip=$HEAD_IP"
-    --value "worker_ip=$WORKER_IP"
-    --value "connectx_iface=$CX_IFACE"
-    --value "topology_sha256=$TOPOLOGY_SHA256"
-    --value "head_node_id=$HEAD_NODE_ID"
-    --value "worker_node_id=$WORKER_NODE_ID"
-    --value "head_cx_iface=$HEAD_CX_IFACE"
-    --value "worker_cx_iface=$WORKER_CX_IFACE"
+    --value "head_ip=${HEAD_IP:-}"
+    --value "connectx_iface=$NCCL_SOCKET_IFNAME"
+    --value "ray_runtime_sha256=${CAMPAIGN_RAY_RUNTIME_SHA256:-}"
   )
 fi
 if [[ "$MODELS_ONDISK" == "1" ]]; then
@@ -316,67 +313,6 @@ if [[ "$PLAN_ONLY" != "1" && "$SINGLE_NODE_ONLY" == "1" ]]; then
     echo "[job] local execution record digest changed during campaign setup" >&2
     exit 1
   }
-elif [[ "$PLAN_ONLY" != "1" ]]; then
-  "$PYTHON" - "$CLUSTER_CONFIG" "$CAMPAIGN_RESULTS_DIR/inputs" \
-      "$TOPOLOGY_RAW_SHA256" "$TOPOLOGY_SHA256" <<'PY' || exit 1
-import hashlib
-import json
-import os
-import stat
-import sys
-import tempfile
-from pathlib import Path
-
-source = Path(sys.argv[1])
-input_directory = Path(sys.argv[2])
-expected_raw_sha256 = sys.argv[3]
-topology_sha256 = sys.argv[4]
-topology_bytes = source.read_bytes()
-actual_raw_sha256 = hashlib.sha256(topology_bytes).hexdigest()
-if actual_raw_sha256 != expected_raw_sha256:
-    raise SystemExit("[job] cluster YAML changed after topology validation")
-input_directory.mkdir(parents=True, exist_ok=True)
-
-def install_immutable_file(destination: Path, content: bytes) -> None:
-    if destination.exists() or destination.is_symlink():
-        status = destination.lstat()
-        if not stat.S_ISREG(status.st_mode) or destination.is_symlink():
-            raise SystemExit(f"[job] refusing non-regular topology input: {destination}")
-        if destination.read_bytes() != content:
-            raise SystemExit(f"[job] topology input conflicts with campaign: {destination}")
-        return
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=destination.parent, prefix=f".{destination.name}.", suffix=".tmp"
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.link(temporary, destination)
-        except FileExistsError:
-            if destination.is_symlink() or destination.read_bytes() != content:
-                raise SystemExit(
-                    f"[job] topology input conflicts with campaign: {destination}"
-                )
-    finally:
-        temporary.unlink(missing_ok=True)
-
-metadata = json.dumps(
-    {
-        "file": "cluster.yaml",
-        "raw_sha256": actual_raw_sha256,
-        "schema_version": 1,
-        "topology_sha256": topology_sha256,
-    },
-    indent=2,
-    sort_keys=True,
-).encode() + b"\n"
-install_immutable_file(input_directory / "cluster.yaml", topology_bytes)
-install_immutable_file(input_directory / "cluster_topology.json", metadata)
-PY
 fi
 
 count_steps() {
@@ -410,6 +346,7 @@ print(f"{float(value):g}")' "$MODELS_YAML")"
   echo "[plan] PYTHON=$PYTHON PYTHONNOUSERSITE=$PYTHONNOUSERSITE OUT_DIR=$OUT_DIR"
   echo "[plan] canonical inputs: MODELS_YAML=$MODELS_YAML CONFIG_YAML=$CONFIG_YAML POWER_BACKEND=<experiment.yaml> MODEL_LABELS=<all> CANARY_ONLY=$CANARY_ONLY"
   echo "[plan] selection: labels=$SELECTED_LABELS configs=$SELECTED_CONFIGS excluded=$EXCLUDED_LABELS"
+  echo "[plan] Ray GPU nodes required for distributed configs: $RAY_CLUSTER_NODE_COUNT"
   echo "[plan] GPU_UTIL target: $gpu_util_target (default 0.80; override with GPU_UTIL)"
   echo "[plan] concurrencies (${#CONCURRENCY_SET[@]}): $CONCURRENCIES"
   echo "[plan] expected concurrency order: $EXPECTED_CONCURRENCIES"
@@ -426,10 +363,10 @@ print(f"{float(value):g}")' "$MODELS_YAML")"
   echo "[plan] minimum scheduled phase time: ~${minimum_h} h (${point_s:-?} s per window before automatic extensions)"
   echo "[plan] canary pass: CANARY_FIRST=$CANARY_FIRST STOP_AFTER_CANARY=$STOP_AFTER_CANARY ALLOW_CANARY_FAILURES=$ALLOW_CANARY_FAILURES"
   if [[ "$MODELS_ONDISK" == "1" ]]; then
-    echo "[plan] weights: MODELS_ONDISK=1 HF_CACHE=$HF_CACHE (local validation, mirror if dual-node, retain snapshots)"
+    echo "[plan] weights: MODELS_ONDISK=1 HF_CACHE=$HF_CACHE (local validation, mirror for distributed runs, retain snapshots)"
     echo "[plan] compile-cache cleanup: canaries always; measurements when PURGE_WEIGHTS=$PURGE_WEIGHTS is 1"
   else
-    echo "[plan] weights: MODELS_ONDISK=0 PURGE_WEIGHTS=$PURGE_WEIGHTS (acquire, mirror if dual-node, measure, purge per model)"
+    echo "[plan] weights: MODELS_ONDISK=0 PURGE_WEIGHTS=$PURGE_WEIGHTS (acquire, mirror for distributed runs, measure, purge per model)"
   fi
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     echo "[plan] SINGLE_NODE_ONLY=1; local-only readiness, standalone serving, and local cache cleanup"
@@ -442,48 +379,20 @@ print(f"{float(value):g}")' "$MODELS_YAML")"
   fi
 }
 
-verify_saved_topology_input() {
+verify_execution_input() {
+  local observed_digest
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
-    local saved_execution_sha256
-    saved_execution_sha256="$(PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" \
-      "$PYTHON" -m bench.local_execution verify "$CAMPAIGN_RESULTS_DIR" \
-      "$LOCAL_HOSTNAME" standalone)" || return 1
-    if [[ "$saved_execution_sha256" != "$SOLO_EXECUTION_SHA256" ]]; then
-      echo "[job] local execution record digest changed during the campaign" >&2
+    observed_digest="$(PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"       "$PYTHON" -m bench.local_execution verify "$CAMPAIGN_RESULTS_DIR"       "$LOCAL_HOSTNAME" standalone)" || return 1
+    [[ "$observed_digest" == "$SOLO_EXECUTION_SHA256" ]]
+  else
+    local runtime_json
+    runtime_json="$(collect_ray_runtime "$RAY_CLUSTER_NODE_COUNT")" || return 1
+    observed_digest="$(printf '%s' "$runtime_json" | sha256sum | awk '{print $1}')"
+    if [[ "$observed_digest" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
+      echo "[job] Ray membership or runtime changed during the campaign" >&2
       return 1
     fi
-    echo "[job] local execution record matches $saved_execution_sha256"
-    return 0
   fi
-  "$PYTHON" - "$CLUSTER_CONFIG" \
-      "$CAMPAIGN_RESULTS_DIR/inputs/cluster.yaml" \
-      "$TOPOLOGY_RAW_SHA256" "$TOPOLOGY_SHA256" <<'PY'
-import sys
-from pathlib import Path
-
-from scripts.cluster_topology import TopologyError, read_topology
-
-current_path = Path(sys.argv[1])
-saved_path = Path(sys.argv[2])
-expected_raw_sha256 = sys.argv[3]
-expected_topology_sha256 = sys.argv[4]
-try:
-    current = read_topology(current_path)
-    saved = read_topology(saved_path)
-except (OSError, TopologyError) as error:
-    raise SystemExit(f"[job] cannot verify saved topology input: {error}") from error
-if current.raw_sha256 != expected_raw_sha256:
-    raise SystemExit("[job] current cluster YAML changed during the campaign")
-if saved.raw_sha256 != expected_raw_sha256:
-    raise SystemExit("[job] saved cluster YAML differs from the campaign input")
-if current.canonical_sha256 != expected_topology_sha256:
-    raise SystemExit("[job] current topology digest changed during the campaign")
-if saved.canonical_sha256 != expected_topology_sha256:
-    raise SystemExit("[job] saved topology digest differs from the campaign input")
-if current.raw_sha256 != saved.raw_sha256:
-    raise SystemExit("[job] current and saved cluster YAML bytes differ")
-print(f"[job] current topology matches saved input {expected_topology_sha256}")
-PY
 }
 
 if [[ "$PLAN_ONLY" == "1" ]]; then
@@ -504,6 +413,9 @@ log() { echo "[job $(date '+%F %T')] $*"; }
 FAILED=()
 ACTIVE_CHILD=""
 WORKER_SCOPE="$(solo_resource_scope)"
+if (( RAY_CLUSTER_NODE_COUNT == 0 )) && [[ "$SINGLE_NODE_ONLY" != "1" ]]; then
+  WORKER_SCOPE=auto
+fi
 SOLO_RUNTIME_JSON=""
 SOLO_RUNTIME_SHA256=""
 
@@ -516,9 +428,9 @@ capture_system_snapshot() {
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     snapshot_args+=(--local-only)
   else
-    snapshot_args+=(--cluster-config "$CLUSTER_CONFIG")
+    snapshot_args+=(--ray-runtime-stdin)
   fi
-  if "$PYTHON" scripts/system_snapshot.py "${snapshot_args[@]}"; then
+  if "$PYTHON" scripts/system_snapshot.py "${snapshot_args[@]}" <<<"${CLUSTER_RUNTIME_JSON:-}"; then
     log "system snapshot saved: $snapshot_path"
   else
     status=$?
@@ -584,9 +496,7 @@ leg() {
 
 ray_ok() {
   if ! docker exec "$VLLM_CONTAINER" ray status 2>/dev/null | grep -q "Active"; then
-    log "Ray is not active in $VLLM_CONTAINER. Start it on both nodes:"
-    log "  configured head:   scripts/start_ray.sh head"
-    log "  configured worker: scripts/start_ray.sh worker"
+    log "Ray is not active in $VLLM_CONTAINER. Start the head and join each worker with scripts/start_ray.sh."
     return 1
   fi
 }
@@ -628,18 +538,6 @@ source_tree_ok() {
     printf '%s\n' "$untracked"
     return 1
   fi
-}
-
-cluster_runtime_ok() {
-  CLUSTER_RUNTIME_JSON="$(docker exec -i "$VLLM_CONTAINER" python3 - \
-    "$HEAD_IP" "$WORKER_IP" "$VLLM_IMAGE" "$RAY_VERSION" \
-    "$TOPOLOGY_SHA256" "$HEAD_NODE_ID" "$WORKER_NODE_ID" \
-    "$HEAD_CX_IFACE" "$WORKER_CX_IFACE" "$NO_IFACE_MATCH" \
-    < scripts/cluster_runtime_fingerprint.py)" || return 1
-  CLUSTER_RUNTIME_FINGERPRINT="$(printf '%s' "$CLUSTER_RUNTIME_JSON" \
-    | sha256sum | awk '{print $1}')"
-  export CLUSTER_RUNTIME_FINGERPRINT
-  log "cluster runtime fingerprint: $CLUSTER_RUNTIME_FINGERPRINT"
 }
 
 collect_solo_runtime() {
@@ -701,9 +599,7 @@ canary_identity() {
     # does not identify environment-supplied launch options or live hardware.
     sha256sum "$CAMPAIGN_RESULTS_DIR/client_environment.json"
     printf '%s\n' "$SOURCE_IDENTITY" "$VLLM_IMAGE" "$RAY_VERSION" \
-      "$CLUSTER_RUNTIME_FINGERPRINT" "$HEAD_IP" "$WORKER_IP" "$CX_IFACE" \
-      "$TOPOLOGY_SHA256" "$HEAD_NODE_ID" "$WORKER_NODE_ID" \
-      "$HEAD_CX_IFACE" "$WORKER_CX_IFACE" \
+      "$CLUSTER_RUNTIME_FINGERPRINT" \
       "$NCCL_IB_DISABLE" "${NCCL_IB_HCA:-}" "${NCCL_IB_GID_INDEX:-}" \
       "${NCCL_NET_PLUGIN:-}" "${DTYPE:-auto}" "${PREFIX_CACHING:-0}" \
       "${FLASHINFER_AUTOTUNE:-0}" \
@@ -817,7 +713,7 @@ measure_group() {
   local labels="$1" needs_dual="$2" steps="$3" step rep config label status
   local -a step_list=()
   if [[ "$SINGLE_NODE_ONLY" != "1" ]]; then
-    ray_ok || { log "Ray cluster lost; restart it on both nodes and rerun"; exit 1; }
+    ray_ok || { log "Ray cluster lost; restart the head and join the workers"; exit 1; }
   fi
   log "=== model: $labels ==="
   status=0
@@ -904,11 +800,12 @@ if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
   log "SKIP: all-reduce gate disabled (SINGLE_NODE_ONLY=1)"
   log "SKIP: send/recv benchmark disabled (SINGLE_NODE_ONLY=1)"
 else
-  prep "Ray cluster active on head+worker"       ray_ok
+  prep "Ray cluster active"       ray_ok
   prep "no stale vLLM server"                    no_stale_server
-  prep "two-node runtime identity matches"       cluster_runtime_ok
-  prep "current-cluster allreduce RDMA preflight" allreduce_preflight
-  leg  "send/recv interconnect microbench"       sendrecv_once
+  if (( RAY_CLUSTER_NODE_COUNT > 1 )); then
+    prep "current-cluster allreduce preflight" allreduce_preflight
+    leg  "send/recv interconnect microbench"    sendrecv_once
+  fi
 fi
 
 case "$CANARY_FIRST" in
@@ -950,9 +847,9 @@ fi
 # files can be sealed beside rows produced by a different revision.
 prep "final benchmark source provenance" source_tree_ok
 if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
-  prep "local execution record matches saved campaign input" verify_saved_topology_input
+  prep "local execution record matches saved campaign input" verify_execution_input
 else
-  prep "current topology matches saved campaign input" verify_saved_topology_input
+  prep "Ray runtime matches campaign identity" verify_execution_input
 fi
 
 VERIFY_ARGS=("${SELECTION_ARGS[@]}" --out-dir "$OUT_DIR")
@@ -968,21 +865,23 @@ leg "primary result figures + summary table" \
 
 # Written under figs/ so the sealed manifest covers them.
 mkdir -p "$CAMPAIGN_FIGURES_DIR/stats"
-if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
-  log "SKIP: interconnect figure disabled (SINGLE_NODE_ONLY=1)"
+if (( RAY_CLUSTER_NODE_COUNT < 2 )); then
+  log "SKIP: no distributed runs for the interconnect figure"
 else
   leg "interconnect figure (all-reduce and send/recv by transport)" \
     "$PYTHON" plotting/plot_interconnect.py "$OUT_DIR" --out "$CAMPAIGN_FIGURES_DIR/stats"
 fi
-leg "cross-model trend figures" \
-  "$PYTHON" plotting/plot_trends.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
-    --out "$CAMPAIGN_FIGURES_DIR/trends" --format both --models "$MODELS_YAML"
+if [[ "$SELECTED_LABELS" == *" "* ]]; then
+  leg "cross-model trend figures" \
+    "$PYTHON" plotting/plot_trends.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
+      --out "$CAMPAIGN_FIGURES_DIR/trends" --format both --models "$MODELS_YAML"
+fi
 leg "replicate statistics" \
   "$PYTHON" scripts/variance_report.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
     --md "$CAMPAIGN_FIGURES_DIR/stats/replicate_stats.md" \
     --tex "$CAMPAIGN_FIGURES_DIR/stats/replicate_stats.tex"
-if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
-  log "SKIP: NCCL transport audit disabled (SINGLE_NODE_ONLY=1)"
+if (( RAY_CLUSTER_NODE_COUNT < 2 )); then
+  log "SKIP: no distributed runs for the NCCL transport audit"
 else
   leg "NCCL transport audit" \
     "$PYTHON" scripts/audit_nccl_transport.py "$OUT_DIR" \

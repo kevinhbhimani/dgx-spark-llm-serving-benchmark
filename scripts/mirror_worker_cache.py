@@ -347,13 +347,12 @@ def main() -> int:
     ray.init(address="auto", log_to_driver=False)
     head_ip = ray.util.get_node_ip_address()
     alive = sorted(
-        node["NodeManagerAddress"] for node in ray.nodes() if node.get("Alive")
+        node["NodeManagerAddress"] for node in ray.nodes()
+        if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
     )
-    expected_head = os.environ.get("EXPECTED_HEAD", head_ip)
-    expected_worker = os.environ.get("EXPECTED_WORKER", "")
-    expected = sorted([expected_head, expected_worker])
-    if not expected_worker or alive != expected:
-        print(f"[mirror] expected exactly Ray nodes {expected}, got {alive}", file=sys.stderr)
+    expected = os.environ["EXPECTED_RAY_IPS"].split()
+    if len(expected) < 2 or head_ip != expected[0] or set(expected) != set(alive):
+        print(f"[mirror] expected head and GPU nodes {expected}, got {alive}", file=sys.stderr)
         return 1
 
     plans = []
@@ -369,22 +368,22 @@ def main() -> int:
         return 1
     plans.sort()
 
-    ip = expected_worker
-    print(f"[mirror] worker {ip}")
-    for size, repo, revision, kind in plans:
-        print(
-            f"[mirror] === {repo}@{revision} ({size / 2**30:.1f} GiB) ===",
-            flush=True,
-        )
-        receiver = Receiver.options(resources={f"node:{ip}": 0.001}).remote()
-        try:
-            ok, msg = mirror_snapshot(repo, revision, kind, receiver, ip)
-        except Exception as exc:
-            ok, msg = False, f"unexpected failure: {type(exc).__name__}: {exc}"
-        finally:
-            ray.kill(receiver, no_restart=True)
-        print(f"[mirror] {'done' if ok else 'FAILED'} {repo}@{revision}: {msg}", flush=True)
-        failures += 0 if ok else 1
+    for ip in expected[1:]:
+        print(f"[mirror] worker {ip}")
+        for size, repo, revision, kind in plans:
+            print(
+                f"[mirror] === {repo}@{revision} ({size / 2**30:.1f} GiB) ===",
+                flush=True,
+            )
+            receiver = Receiver.options(resources={f"node:{ip}": 0.001}).remote()
+            try:
+                ok, msg = mirror_snapshot(repo, revision, kind, receiver, ip)
+            except Exception as exc:
+                ok, msg = False, f"unexpected failure: {type(exc).__name__}: {exc}"
+            finally:
+                ray.kill(receiver, no_restart=True)
+            print(f"[mirror] {'done' if ok else 'FAILED'} {repo}@{revision}: {msg}", flush=True)
+            failures += 0 if ok else 1
 
     if failures:
         print(f"[mirror] {failures} snapshot(s) failed; see above", file=sys.stderr)

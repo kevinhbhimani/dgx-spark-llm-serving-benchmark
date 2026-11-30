@@ -30,6 +30,7 @@ from .workload import Workload
 from .runner import run_phase
 from .monitors import PowerSampler, VLLMMetricsScraper, WorkerPowerSampler
 from .metrics import aggregate, temperature_summary
+from .parallelism import parallel_node_count
 from . import server_info  # Keep the existing deployment collector patch point.
 from .hf_cache import configure_hf_cache
 from .artifacts import (
@@ -118,9 +119,10 @@ def client_environment_fingerprint() -> str:
 
 def _preflight_observability(
     power: PowerSampler,
-    worker_power: WorkerPowerSampler | None,
+    worker_power: dict[str, WorkerPowerSampler],
     vmetrics: VLLMMetricsScraper | None,
     cfg: ExperimentConfig,
+    serving_policy: dict[str, Any] | None,
 ) -> None:
     """Fail in seconds when a required sampler is dead or misidentified."""
     if cfg.require_power_data:
@@ -129,28 +131,23 @@ def _preflight_observability(
                 f"power preflight failed for backend {cfg.power_backend!r}: "
                 "fewer than two live samples"
             )
-        if cfg.config_label in {"tp2", "pp2"}:
-            if worker_power is None:
-                raise RuntimeError("dual-node power preflight has no worker sampler")
-            if not worker_power.wait_for_identity(timeout_s=10.0):
-                raise RuntimeError(
-                    "worker power preflight did not receive a Ray node identity"
-                )
-            if worker_power.identity_ip != cfg.worker_power_node_ip:
-                raise RuntimeError(
-                    "worker power sampler ran on the wrong Ray node: expected "
-                    f"{cfg.worker_power_node_ip}, got {worker_power.identity_ip}"
-                )
-            if (cfg.head_node_ip
-                    and worker_power.identity_ip == cfg.head_node_ip):
-                raise RuntimeError(
-                    "worker power sampler resolved to the head node; refusing "
-                    "to double-count head power"
-                )
-            if not worker_power.wait_for_samples(minimum=2, timeout_s=10.0):
-                raise RuntimeError(
-                    "worker power preflight returned fewer than two live samples"
-                )
+        for expected_ip, sampler in worker_power.items():
+            if not sampler.wait_for_identity(timeout_s=10.0):
+                raise RuntimeError(f"worker {expected_ip} returned no Ray node identity")
+            if sampler.identity_ip != expected_ip or sampler.identity_ip == cfg.head_node_ip:
+                raise RuntimeError(f"worker {expected_ip} resolved to {sampler.identity_ip}")
+            if not sampler.wait_for_samples(minimum=2, timeout_s=10.0):
+                raise RuntimeError(f"worker {expected_ip} returned fewer than two live samples")
+        if len({sampler.identity_node_id for sampler in worker_power.values()}) != len(worker_power):
+            raise RuntimeError("worker power samplers returned duplicate Ray node IDs")
+        if worker_power and serving_policy and serving_policy.get("schema") == "serving-v4":
+            runtime = serving_policy["runtime_facts"]
+            expected_workers = {node["node_ip"]: node["node_id"] for node in runtime[1:]}
+            observed_workers = {
+                worker_ip: sampler.identity_node_id for worker_ip, sampler in worker_power.items()
+            }
+            if cfg.head_node_ip != serving_policy["head_ip"] or observed_workers != expected_workers:
+                raise RuntimeError("power samplers do not match the Ray serving nodes")
     if cfg.require_vllm_metrics_data:
         if vmetrics is None or not vmetrics.wait_for_release_metrics(10.0):
             raise RuntimeError(
@@ -166,13 +163,14 @@ def _validate_monitor_config(cfg: ExperimentConfig) -> None:
         raise RuntimeError(
             "require_vllm_metrics_data is true but scraping is disabled"
         )
-    if cfg.config_label in {"tp2", "pp2"} and cfg.require_power_data:
+    worker_ips = cfg.worker_power_node_ips or ((cfg.worker_power_node_ip,) if cfg.worker_power_node_ip else ())
+    if len(set(worker_ips)) != len(worker_ips) or cfg.head_node_ip in worker_ips:
+        raise RuntimeError("worker power node IPs must be distinct from each other and head_node_ip")
+    if cfg.require_power_data and parallel_node_count(cfg.config_label, default=1) > 1:
         if not cfg.head_node_ip:
-            raise RuntimeError("dual-node release power requires head_node_ip")
-        if cfg.worker_power_node_ip == cfg.head_node_ip:
-            raise RuntimeError(
-                "worker_power_node_ip must be distinct from head_node_ip"
-            )
+            raise RuntimeError("distributed release power requires head_node_ip")
+        if not cfg.worker_power_container or len(worker_ips) != parallel_node_count(cfg.config_label) - 1:
+            raise RuntimeError("distributed release power requires every Ray worker")
 
 
 def _load_tokenizer(cfg: ExperimentConfig) -> object | None:
@@ -276,8 +274,8 @@ def main() -> None:
                     help="docker container holding the Ray cluster; with "
                     "--worker-power-node-ip, samples the worker node's GPU "
                     "power so dual-node energy covers both nodes")
-    ap.add_argument("--worker-power-node-ip",
-                    help="Ray node IP of the worker to sample (e.g. 192.0.2.11)")
+    ap.add_argument("--worker-power-node-ip", action="append",
+                    help="Ray worker IP to sample. Repeat for each worker.")
     ap.add_argument("--head-node-ip",
                     help="Ray/head node IP; required with release-grade dual "
                     "power sampling to prove the worker is distinct")
@@ -332,7 +330,9 @@ def main() -> None:
     if args.worker_power_container:
         cfg.worker_power_container = args.worker_power_container
     if args.worker_power_node_ip:
-        cfg.worker_power_node_ip = args.worker_power_node_ip
+        cfg.worker_power_node_ips = tuple(args.worker_power_node_ip)
+        if len(cfg.worker_power_node_ips) == 1:
+            cfg.worker_power_node_ip = cfg.worker_power_node_ips[0]
     if args.head_node_ip:
         cfg.head_node_ip = args.head_node_ip
     if args.model_label is not None:
@@ -363,11 +363,6 @@ def main() -> None:
         raise SystemExit("--repeat-id cannot exceed --repeat-count")
     cfg.validate()
     _validate_monitor_config(cfg)
-    if (cfg.require_power_data and cfg.config_label in {"tp2", "pp2"}
-            and not (cfg.worker_power_container and cfg.worker_power_node_ip)):
-        raise SystemExit(
-            "dual-node require_power_data needs both worker power arguments"
-        )
     os.makedirs(cfg.out_dir, exist_ok=True)
     validate_index_schema(cfg.out_dir)
     config_file_sha256 = config_file_fingerprint(
@@ -428,25 +423,18 @@ def main() -> None:
 
     power = PowerSampler(cfg.power_backend, cfg.power_interval_ms,
                          cfg.power_sysfs_path, cfg.power_rails)
-    wpower = None
-    if (cfg.power_backend != "none" and cfg.worker_power_container
-            and cfg.worker_power_node_ip):
-        wpower = WorkerPowerSampler(cfg.worker_power_container,
-                                    cfg.worker_power_node_ip)
+    worker_ips = cfg.worker_power_node_ips or ((cfg.worker_power_node_ip,) if cfg.worker_power_node_ip else ())
+    worker_power = {
+        worker_ip: WorkerPowerSampler(cfg.worker_power_container, worker_ip)
+        for worker_ip in worker_ips
+        if cfg.power_backend != "none" and cfg.worker_power_container
+    }
     vmet = VLLMMetricsScraper(cfg.base_url) if cfg.scrape_vllm_metrics else None
-    thermal_name = f"{tag}.thermal.log"
-    thermal_path = Path(cfg.out_dir) / thermal_name
-    dual_node_run = cfg.config_label in {"tp2", "pp2"}
     thermal_capture = _start_thermal_capture(
         thermal_path,
         head_node_ip=cfg.head_node_ip or os.environ.get("HEAD_IP"),
-        worker_node_ip=(
-            cfg.worker_power_node_ip or os.environ.get("WORKER_IP")
-            if dual_node_run else None
-        ),
-        worker_ssh_target=(
-            os.environ.get("WORKER_SSH_TARGET") if dual_node_run else None
-        ),
+        worker_node_ip=None,
+        worker_ssh_target=None,
     )
     # One continuous phase. Closed-loop warmup is automatically extended until
     # every worker's initial request has completed. Cooldown is a minimum: load
@@ -462,14 +450,14 @@ def main() -> None:
               f"(cap {cfg.max_measure_s:g}s)")
     try:
         power.start()
-        if wpower:
-            wpower.start()
+        for sampler in worker_power.values():
+            sampler.start()
         if vmet:
             vmet.start()
             # Seed a baseline before window_start; the background thread interval
             # is longer than some smoke-test windows.
             vmet.scrape_once()
-        _preflight_observability(power, wpower, vmet, cfg)
+        _preflight_observability(power, worker_power, vmet, cfg, serving_policy)
         wall_anchor = time.time()
         perf_anchor = time.perf_counter()
         records, phase = asyncio.run(run_phase(cfg, workload))
@@ -477,8 +465,8 @@ def main() -> None:
         # Sampler subprocesses must not survive a failed/aborted phase and
         # contaminate the next point.
         power.stop()
-        if wpower:
-            wpower.stop()
+        for sampler in worker_power.values():
+            sampler.stop()
         if vmet:
             vmet.stop()
         _stop_thermal_capture(thermal_capture)
@@ -490,13 +478,9 @@ def main() -> None:
     drain_s = max(0.0, phase["actual_end"] - phase["load_stop"])
     window_start_unix = wall_anchor + (window_start - perf_anchor)
 
-    if wpower:
-        if wpower.sample_count() == 0:
-            print("[bench] WARNING: worker power sampler returned no samples; "
-                  "this row's energy covers the head node only "
-                  "(power_nodes=1). Check that Ray is up in "
-                  f"{cfg.worker_power_container} and node "
-                  f"{cfg.worker_power_node_ip} is alive.")
+    for worker_ip, sampler in worker_power.items():
+        if sampler.sample_count() == 0:
+            print(f"[bench] WARNING: no power samples from Ray worker {worker_ip}")
     # Re-collect the serving identity after the window. Required capacity fields
     # are retried and must still match the launch-time deployment fingerprint.
     info = collect_deployment_info(
@@ -517,20 +501,31 @@ def main() -> None:
 
     summary = aggregate(records, cfg, window_start, window_end,
                         power if cfg.power_backend != "none" else None, vmet,
-                        worker_power=wpower)
+                        worker_power_by_ip=worker_power)
     summary["telemetry_schema_version"] = 2
     summary["temperature"] = temperature_summary(
         power,
-        wpower,
+        None,
         window_start,
         window_end,
-        expected_nodes=2 if cfg.config_label in {"tp2", "pp2"} else 1,
+        expected_nodes=parallel_node_count(cfg.config_label, default=1),
         head_node_ip=cfg.head_node_ip or os.environ.get("HEAD_IP") or None,
-        worker_node_ip=(wpower.identity_ip if wpower and wpower.identity_ip
-                        else cfg.worker_power_node_ip or None),
-        worker_ray_node_id=(wpower.identity_node_id if wpower and wpower.identity_node_id
-                            else None),
+        worker_samplers=worker_power,
     )
+    if worker_power:
+        worker_identities = [
+            {
+                "requested_ip": worker_ip,
+                "observed_ip": sampler.identity_ip,
+                "ray_node_id": sampler.identity_node_id,
+            }
+            for worker_ip, sampler in worker_power.items()
+        ]
+        if len(worker_identities) == 1:
+            summary["worker_power_identity"] = worker_identities[0]
+        summary["worker_power_identities"] = worker_identities
+    if serving_policy is not None:
+        summary["serving_policy"] = serving_policy
     _validate_observability(summary, cfg)
     _validate_result_quality(summary, cfg)
     summary["run_tag"] = tag
@@ -543,8 +538,6 @@ def main() -> None:
     summary["harness_git_commit"] = harness_git_commit
     summary["git_checks_skipped"] = skip_git_check()
     summary["serving_fingerprint"] = cfg.serving_fingerprint
-    if serving_policy is not None:
-        summary["serving_policy"] = serving_policy
     summary["deployment_fingerprint"] = actual_deployment_fingerprint
     summary["repeat_id"] = cfg.repeat_id
     summary["repeat_count"] = cfg.repeat_count
@@ -565,12 +558,6 @@ def main() -> None:
     # re-aggregated post hoc and cross-referenced with server logs.
     summary["window_start_unix"] = window_start_unix
     summary["server_info"] = info
-    if wpower:
-        summary["worker_power_identity"] = {
-            "requested_ip": cfg.worker_power_node_ip,
-            "observed_ip": wpower.identity_ip,
-            "ray_node_id": wpower.identity_node_id,
-        }
     summary["config"] = cfg.to_dict()
     summary["drain_s"] = drain_s
     summary["experiment_fingerprint"] = _experiment_fingerprint(
@@ -601,12 +588,12 @@ def main() -> None:
              "telemetry_schema_version": 2, **record}
             for record in power.sample_records()
         ]
-        if wpower:
+        for sampler in worker_power.values():
             power_rows.extend(
-                {"source": "worker", "node_ip": wpower.identity_ip,
-                 "ray_node_id": wpower.identity_node_id,
+                {"source": "worker", "node_ip": sampler.identity_ip,
+                 "ray_node_id": sampler.identity_node_id,
                  "telemetry_schema_version": 2, **record}
-                for record in wpower.sample_records()
+                for record in sampler.sample_records()
             )
         power_rows.sort(key=lambda row: (
             row["t_perf"], row["source"], row.get("gpu_index") or ""

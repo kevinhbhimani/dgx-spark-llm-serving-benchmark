@@ -1,6 +1,8 @@
 """Index schema, row validation, and durable benchmark artifact writes."""
 from __future__ import annotations
 
+from .parallelism import parallel_sizes
+
 import csv
 from decimal import Decimal, InvalidOperation
 import fcntl
@@ -469,14 +471,10 @@ def append_index(out_dir: str, s: Mapping[str, Any]) -> None:
     artifacts = s.get("artifacts", {})
     policy = s.get("serving_policy") or {}
     config = s.get("config") or {}
-    parallel_sizes = {
-        "single": (1, 1),
-        "tp2": (2, 1),
-        "pp2": (1, 2),
-    }
-    tensor_parallel_size, pipeline_parallel_size = parallel_sizes.get(
-        s.get("config_label"), (None, None)
-    )
+    try:
+        tensor_parallel_size, pipeline_parallel_size = parallel_sizes(s.get("config_label", ""))
+    except ValueError:
+        tensor_parallel_size, pipeline_parallel_size = None, None
 
     def vmetric(name: str, stat: str) -> object:
         return vllm.get(name, {}).get(stat)

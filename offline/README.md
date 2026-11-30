@@ -107,7 +107,7 @@ MODEL_CACHE_DIR=/media/external-drive/huggingface \
 The cache root must contain a non-empty `hub/` directory. The builder excludes
 `hub/token` and `hub/.locks`; it does not validate snapshot completeness.
 On an x86_64 builder, add `--emulated` to the bundle command. This option does
-not change `scripts/predownload.sh`, which uses cluster topology and the
+not change `scripts/predownload.sh`, which uses the local model matrix and the
 serving image. An existing complete model cache can be archived on either
 architecture.
 To move the cache separately, omit `--include-models` and copy the cache to
@@ -151,12 +151,10 @@ client environment. Local source additions, edits, moves, and deletions do not
 block registration or verification. Verification lists local differences from
 the recorded release.
 
-The source archive omits `.env` files and Git history. Configure each node's
-repo-local `.env` with `CLUSTER_CONFIG` when the default topology file does not
-match the local systems. Use the same canonical topology content on both nodes
-and configure the declared addresses on the hosts before starting Ray. Follow
-[cluster setup](../docs/cluster-setup.md) and
-[RDMA readiness](../docs/rdma-readiness.md) for hardware configuration.
+The source archive omits `.env` files and Git history. Configure the local
+`HF_CACHE` and any per-host fabric settings after installation. Workers join
+by the Ray head address. See [cluster setup](../docs/cluster-setup.md) and
+[RDMA readiness](../docs/rdma-readiness.md).
 
 ## Source-only updates
 
@@ -239,25 +237,38 @@ Recovery refuses to overwrite source edits that match neither recorded release.
 
 ## Run Ray and all-reduce
 
-On both nodes, set the image and Ray version from the copied bundle metadata.
-Set `BUNDLE_DIR` to the bundle directory on each node:
+On every node, resolve the installed image ID and set the Ray version using
+the copied bundle metadata. Set `BUNDLE_DIR` to the bundle directory on each
+node:
 
 ```bash
 BUNDLE_DIR=/media/external-drive/offline-bundle
-export VLLM_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
+DERIVED_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
+export VLLM_IMAGE="$(docker image inspect --format '{{.Id}}' "$DERIVED_IMAGE")"
 export RAY_VERSION="$(awk -F= '$1 == "ray_version" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
 cd "$HOME/dgx-spark-llm-serving-benchmark"
 source scripts/connectx_env.sh
 ```
 
-Start the Ray head on one node and the worker on the other:
+`VLLM_IMAGE` accepts a repository digest or a full local `sha256:` image ID.
+Offline images do not require `RepoDigests`. Every node must use the same image ID. Start Ray with that ID and retain it for the benchmark command. Changing
+the image reference requires restarting Ray on each host and using a fresh
+campaign output directory.
+
+Start one head, then join each worker. Replace the example address with the
+head's reachable IPv4 address.
 
 ```bash
-scripts/start_ray.sh head
-scripts/start_ray.sh worker
+# Head
+RAY_NODE_IP=192.0.2.10 scripts/start_ray.sh head
+
+# Each worker
+scripts/start_ray.sh worker 192.0.2.10:6379
 ```
 
-After both nodes report `Active`, run this on the head:
+Use separate head addresses and disjoint hosts for independent offline
+clusters. After the GPUs appear in `docker exec vllm-spark ray status`,
+run the cluster-wide all-reduce on the head when two or more GPUs participate.
 
 ```bash
 scripts/ray_allreduce_bench.sh
@@ -276,8 +287,8 @@ SKIP_GIT_CHECK=1 MODELS_ONDISK=1 HF_CACHE="/media/$USER/external-drive/huggingfa
   scripts/run_job.sh
 ```
 
-Disk mode validates the pinned head snapshots locally, mirrors dual-node
-groups over the cluster network, and retains model snapshots throughout
+Disk mode validates the pinned head snapshots locally, mirrors distributed
+model groups to every Ray GPU worker, and retains model snapshots throughout
 canaries and measurements. Set the cache path on each node before starting
 Ray. `MODELS_ONDISK=0` or an unset variable selects JIT acquisition. The
 campaign schedule and measurement methodology are shared by both modes.
@@ -312,7 +323,8 @@ cd "$HOME/dgx-spark-llm-serving-benchmark"
 source .venv/bin/activate
 export PYTHON="$PWD/.venv/bin/python"
 BUNDLE_DIR=/media/external-drive/offline-bundle
-export VLLM_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
+DERIVED_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
+export VLLM_IMAGE="$(docker image inspect --format '{{.Id}}' "$DERIVED_IMAGE")"
 export RAY_VERSION="$(awk -F= '$1 == "ray_version" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
 source scripts/connectx_env.sh
 ```
@@ -335,18 +347,21 @@ RUN_JOB_CACHE_READY=1 HF_HUB_OFFLINE=1 \
   OUT_DIR=results/offline-single scripts/run_models.sh single
 ```
 
-For dual-node runs, validate the required cache on both nodes. `RUN_JOB_CACHE_READY=1`
-also skips the runner's worker-cache mirror, so each node must have the complete
-snapshot cache before launch. Start Ray on both nodes, then run this command on
-the head:
+For distributed runs, validate the cache on every participating node.
+`RUN_JOB_CACHE_READY=1` skips cache mirroring, so each node needs the complete
+snapshot before launch. Start Ray, then run the sweep on its head.
 
 ```bash
 RUN_JOB_CACHE_READY=1 HF_HUB_OFFLINE=1 \
   OUT_DIR=results/offline-tp2 scripts/run_models.sh tp2
 ```
 
-Use `pp2` in place of `tp2` for pipeline parallel. A missing or incomplete
-snapshot stops at the local cache preflight before server launch. The
+Use `pp2` for two-stage pipeline parallelism. For larger clusters, add labels
+such as `pp3`, `tp4`, or `tp2pp2` to the relevant `configs/models.yaml` entries
+or a file selected with `MODELS_YAML`. A distributed run requires exactly
+TP × PP GPU nodes. Set `CAMPAIGN_CONFIGS` to select those labels in the offline
+campaign. Select `single` for a head-only Ray campaign. The cache preflight
+requires the pinned files on each serving node. The
 `run_job.sh` campaign wrapper requires a clean committed Git checkout unless
 `SKIP_GIT_CHECK=1` is set.
 

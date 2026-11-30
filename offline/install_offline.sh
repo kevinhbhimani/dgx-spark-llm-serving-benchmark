@@ -135,6 +135,11 @@ if [[ "$IMAGE_ARCH" != "$EXPECTED_IMAGE_ARCH" ]]; then
   echo "[offline] loaded image architecture is $IMAGE_ARCH, expected $EXPECTED_IMAGE_ARCH" >&2
   exit 1
 fi
+IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$derived_image")"
+if [[ ! "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "[offline] loaded image has an invalid local image ID: $IMAGE_ID" >&2
+  exit 1
+fi
 
 SRC_DIR="${SRC_DIR:-$HOME/dgx-spark-llm-serving-benchmark}"
 mkdir -p "$SRC_DIR"
@@ -185,7 +190,7 @@ cat <<EOF
 [offline] client environment validated
 
 Export on both nodes before running scripts:
-  export VLLM_IMAGE="$derived_image"
+  export VLLM_IMAGE="$IMAGE_ID"
   export RAY_VERSION="$ray_version"
   cd "$SRC_DIR"
   source scripts/connectx_env.sh

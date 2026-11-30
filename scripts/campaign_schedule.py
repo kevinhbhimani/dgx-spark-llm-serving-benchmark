@@ -22,15 +22,17 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from bench.parallelism import parallel_config_order
 from campaign.plan import CampaignValidationError, select_models, validate_models_yaml
-
-CONFIG_ORDER = ("single", "tp2", "pp2")
 
 
 def rotated(configs: list[str], replicate: int) -> list[str]:
     """Configs in canonical order, rotated left by replicate - 1."""
-    ordered = [config for config in CONFIG_ORDER if config in configs]
+    ordered = sorted(configs, key=parallel_config_order)
     if not ordered:
         return []
     shift = (replicate - 1) % len(ordered)
@@ -56,8 +58,7 @@ def build_groups(models: list[dict], repeats: int, labels: set[str] | None = Non
     for group in groups.values():
         steps = []
         for replicate in range(1, repeats + 1):
-            union = [c for c in CONFIG_ORDER
-                     if any(c in cfgs for cfgs in group["configs"].values())]
+            union = list({config for configs in group["configs"].values() for config in configs})
             for config in rotated(union, replicate):
                 for label in group["labels"]:
                     if config in group["configs"][label]:

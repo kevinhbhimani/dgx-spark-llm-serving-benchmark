@@ -44,14 +44,14 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/connectx_env.sh"     # VLLM_IMAGE, HF_CACHE, HF_TOKEN, and .env
 
 CONFIG="${1:-single}"
-case "$CONFIG" in single|tp2|pp2|all) ;; *)
-  echo "usage: predownload.sh [single|tp2|pp2|all]" >&2; exit 1 ;;
-esac
-if [[ "$SINGLE_NODE_ONLY" == "1" && ( "$CONFIG" == "tp2" || "$CONFIG" == "pp2" ) ]]; then
-  echo "[predownload] $CONFIG requires dual-node execution" >&2
-  exit 2
+if [[ "$CONFIG" != "all" ]]; then
+  read_parallelism "$CONFIG" || exit 2
+  if [[ "$SINGLE_NODE_ONLY" == "1" && "$CONFIG" != "single" ]]; then
+    echo "[predownload] $CONFIG requires a Ray cluster" >&2
+    exit 2
+  fi
 fi
-validate_execution_environment "${HEAD_IP:-}" "model acquisition role" 0 || exit 1
+validate_execution_environment "model acquisition role" 0 || exit 1
 acquire_resource_lock || exit 1
 wait_for_resources_idle auto || exit 1
 
@@ -66,7 +66,7 @@ DOWNLOAD_WORKERS="${DOWNLOAD_WORKERS:-1}"
 # still fetched once.
 CONFIGS=("$CONFIG")
 if [[ "$CONFIG" == "all" ]]; then
-  if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then CONFIGS=(single); else CONFIGS=(single tp2 pp2); fi
+  if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then CONFIGS=(single); fi
 fi
 
 # Collect unique repo/revision pairs (model names, plus any explicit tokenizer
@@ -130,7 +130,7 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
-validate_execution_environment "${HEAD_IP:-}" "model acquisition role" || exit 1
+validate_execution_environment "model acquisition role" 0 || exit 1
 
 if [[ -z "${HF_TOKEN:-}" ]]; then
   echo "[predownload] note: HF_TOKEN is unset; gated repos (e.g. meta-llama) will fail." >&2

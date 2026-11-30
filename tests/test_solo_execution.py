@@ -47,13 +47,13 @@ def create_model(name: str, label: str, configs: tuple[str, ...]) -> ModelSpec:
     )
 
 
-def create_solo_policy() -> dict[str, object]:
+def create_solo_policy(image: str = PINNED_IMAGE) -> dict[str, object]:
     hostname = "solo-test-host"
     execution_sha256 = "c" * 64
     runtime_facts: dict[str, object] = {
         "execution_sha256": execution_sha256,
         "hostname": hostname,
-        "image": PINNED_IMAGE,
+        "image": image,
         "loopback_address": "127.0.0.1",
         "gpus": [{
             "gpu_name": "GB10",
@@ -83,7 +83,7 @@ def create_solo_policy() -> dict[str, object]:
     policy.update({
         "schema": "serving-v3",
         "config": "single",
-        "image": PINNED_IMAGE,
+        "image": image,
         "model": "org/model",
         "revision": MODEL_REVISION,
         "tokenizer": "org/model",
@@ -414,6 +414,21 @@ class LocalRuntimeFactsTests(unittest.TestCase):
 
 
 class SoloServingPolicyTests(unittest.TestCase):
+    def test_local_image_ids_are_validated_and_fingerprinted(self: SoloServingPolicyTests) -> None:
+        image_id = "sha256:" + "a" * 64
+        policy = create_solo_policy(image_id)
+        _validate_solo_serving_policy(policy)
+        changed = create_solo_policy("sha256:" + "b" * 64)
+        self.assertNotEqual(policy["serving_fingerprint"], changed["serving_fingerprint"])
+        policy["image"] = changed["image"]
+        with self.assertRaisesRegex(RuntimeError, "runtime image"):
+            _validate_solo_serving_policy(policy)
+
+        for image in ("offline:latest", "sha256:" + "a" * 12, "sha256:" + "g" * 64):
+            with self.subTest(image=image):
+                with self.assertRaisesRegex(RuntimeError, "image must be"):
+                    _validate_solo_serving_policy(create_solo_policy(image))
+
     def test_v3_policy_loads_and_hashes_local_runtime(self) -> None:
         policy = create_solo_policy()
         _validate_solo_serving_policy(policy)
@@ -473,14 +488,6 @@ class LocalSnapshotTests(unittest.TestCase):
                     ["system_snapshot.py", "--output", str(output), "--local-only"],
                 ),
                 patch.object(system_snapshot, "node_snapshot", return_value=local),
-                patch.object(
-                    system_snapshot, "read_topology",
-                    side_effect=AssertionError("topology access is forbidden"),
-                ),
-                patch.object(
-                    system_snapshot, "remote_node_snapshot",
-                    side_effect=AssertionError("SSH is forbidden"),
-                ),
             ):
                 self.assertEqual(system_snapshot.main(), 0)
             snapshot = json.loads(output.read_text(encoding="utf-8"))

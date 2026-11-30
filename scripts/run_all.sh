@@ -7,13 +7,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/connectx_env.sh"
 source "$HERE/../utils/campaign_output.sh"
 LABEL="${1-single}"
-case "$LABEL" in
-  single|tp2|pp2) ;;
-  *)
-    echo "[sweep] LABEL must be one of single, tp2, or pp2; got '$LABEL'" >&2
-    exit 1
-    ;;
-esac
+read_parallelism "$LABEL" || exit 2
 if [[ "$SINGLE_NODE_ONLY" == "1" && "$LABEL" != "single" ]]; then
   echo "[sweep] $LABEL requires dual-node execution" >&2
   exit 2
@@ -76,29 +70,21 @@ if [[ "${#REQUESTED_SET[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-# Dual-node labels: sample the worker's GPU power too, through a Ray actor in
-# the serving container, so per-token energy covers both nodes. Set
-# WORKER_POWER_NODE_IP="" to disable (rows then record power_nodes=1).
-if [[ "$LABEL" != "single" ]]; then
-  WORKER_POWER_NODE_IP="${WORKER_POWER_NODE_IP-$WORKER_IP}"
-  WORKER_POWER_CONTAINER="${WORKER_POWER_CONTAINER:-${VLLM_CONTAINER:-vllm-spark}}"
-  if [[ -n "$WORKER_POWER_NODE_IP" && \
-        ( "$WORKER_POWER_NODE_IP" != "$WORKER_IP" || \
-          "$WORKER_POWER_NODE_IP" == "$HEAD_IP" ) ]]; then
-    echo "[sweep] dual-node WORKER_POWER_NODE_IP must equal WORKER_IP ($WORKER_IP) and differ from HEAD_IP ($HEAD_IP); got '$WORKER_POWER_NODE_IP'" >&2
-    exit 1
-  fi
-else
-  if [[ -n "${WORKER_POWER_NODE_IP:-}" || -n "${WORKER_POWER_CONTAINER:-}" ]]; then
-    echo "[sweep] single-node runs reject WORKER_POWER_NODE_IP and WORKER_POWER_CONTAINER" >&2
-    exit 1
-  fi
-  WORKER_POWER_NODE_IP="${WORKER_POWER_NODE_IP:-}"
-  WORKER_POWER_CONTAINER="${WORKER_POWER_CONTAINER:-}"
-fi
-
-validate_execution_environment "${HEAD_IP:-}" "benchmark role" || exit 1
+validate_execution_environment "benchmark role" 0 || exit 1
 acquire_campaign_lock || exit 1
+if [[ "$LABEL" != "single" ]]; then
+  runner_runtime="$(collect_ray_runtime "$PARALLEL_NODE_COUNT")" || exit 1
+  load_ray_runtime "$runner_runtime" || exit 1
+  if [[ -n "${CAMPAIGN_RAY_RUNTIME_SHA256:-}" ]] &&
+      [[ "$(printf '%s' "$runner_runtime" | sha256sum | awk '{print $1}')" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
+    echo "[sweep] Ray membership or runtime changed during the campaign" >&2
+    exit 1
+  fi
+  WORKER_POWER_CONTAINER="${WORKER_POWER_CONTAINER:-$VLLM_CONTAINER}"
+elif [[ -n "${WORKER_POWER_NODE_IP:-}" || -n "${WORKER_POWER_CONTAINER:-}" ]]; then
+  echo "[sweep] single-node runs reject worker power overrides" >&2
+  exit 1
+fi
 
 # Optional passthroughs, set by the multi-model orchestrator (run_models.sh) or
 # by hand. Unset means the benchmark resolves the model from the server and
@@ -137,10 +123,12 @@ run_point() {
       args+=( --deployment-fingerprint "$DEPLOYMENT_FINGERPRINT" )
     args+=( --repeat-id "$rep" --repeat-count "$REPEATS" )
     [[ -n "$TRUST_REMOTE_CODE" ]] && args+=( --trust-remote-code )
-    [[ "$LABEL" != "single" ]] && args+=( --head-node-ip "$HEAD_IP" )
-    [[ -n "$WORKER_POWER_NODE_IP" && -n "$WORKER_POWER_CONTAINER" ]] && \
-      args+=( --worker-power-node-ip "$WORKER_POWER_NODE_IP"
-              --worker-power-container "$WORKER_POWER_CONTAINER" )
+    if [[ "$LABEL" != "single" ]]; then
+      args+=(--head-node-ip "$HEAD_IP" --worker-power-container "$WORKER_POWER_CONTAINER")
+      for worker_ip in $RAY_WORKER_IPS; do
+        args+=(--worker-power-node-ip "$worker_ip")
+      done
+    fi
     if "$PYTHON" -m bench.run_benchmark "${args[@]}"; then
       :
     else
@@ -186,7 +174,7 @@ run_scheduled_point() {
   echo "[sweep] point FAILED (rc=$status): ${MODEL_LABEL:+label=$MODEL_LABEL }" \
        "model=${MODEL:-unknown} revision=${MODEL_REVISION:-unknown} config=$LABEL" \
        "repeat=$rep concurrency=$c head=${HEAD_IP:-unknown}" \
-       "worker=${WORKER_POWER_NODE_IP:-none} results=$OUT_DIR" \
+       "workers=${RAY_WORKER_IPS:-none} results=$OUT_DIR" \
        "server_log=${SERVER_LOG:-none}; checking shared serving state" >&2
   if ! server_is_healthy; then
     echo "[sweep] stopping because shared serving state is unhealthy" >&2

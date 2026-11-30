@@ -18,24 +18,6 @@ from operator import itemgetter
 from pathlib import Path
 from typing import TypeAlias, TypeGuard
 
-try:
-    from scripts.cluster_topology import (
-        ClusterNode,
-        ClusterTopology,
-        TopologyError,
-        local_hostname,
-        read_topology,
-    )
-except ImportError:
-    from cluster_topology import (
-        ClusterNode,
-        ClusterTopology,
-        TopologyError,
-        local_hostname,
-        read_topology,
-    )
-
-
 JsonValue: TypeAlias = (
     str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 )
@@ -43,9 +25,6 @@ JsonObject: TypeAlias = dict[str, JsonValue]
 
 COMMAND_TIMEOUT_SECONDS = 30
 JOURNAL_ACCESS_HINT = "not seeing messages from other users and the system"
-SSH_TIMEOUT_SECONDS = 90
-SSH_CONNECT_TIMEOUT_SECONDS = 8
-HOST_PATTERN = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._:-]*$")
 CONTAINER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 IMAGE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./:@_-]*$")
 DMI_FIELDS = {
@@ -421,11 +400,6 @@ def node_snapshot(container_name: str, image: str) -> JsonObject:
     return {"status": "collected", "host": host_snapshot(), "container": container}
 
 
-def validate_host(host: str) -> None:
-    if HOST_PATTERN.fullmatch(host) is None:
-        raise ValueError(f"unsafe SSH host value: {host!r}")
-
-
 def validate_container(container_name: str) -> None:
     if CONTAINER_PATTERN.fullmatch(container_name) is None:
         raise ValueError(f"unsafe container name: {container_name!r}")
@@ -434,33 +408,6 @@ def validate_container(container_name: str) -> None:
 def validate_image(image: str) -> None:
     if image and IMAGE_PATTERN.fullmatch(image) is None:
         raise ValueError("image reference contains unsupported characters")
-
-
-def remote_node_snapshot(
-    host: str, container_name: str, image: str, source: str
-) -> JsonObject:
-    validate_host(host)
-    validate_container(container_name)
-    validate_image(image)
-    remote_command = (
-        "python3 - --node --container " + container_name + " --image " + image
-    )
-    arguments = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "UpdateHostKeys=no",
-        "-o",
-        f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}",
-        "-o",
-        "ConnectionAttempts=1",
-        host,
-        remote_command,
-    ]
-    return embedded_python_probe(arguments, source, SSH_TIMEOUT_SECONDS)
 
 
 def write_snapshot(path: Path, snapshot: JsonObject) -> None:
@@ -472,51 +419,19 @@ def write_snapshot(path: Path, snapshot: JsonObject) -> None:
 
 def parse_arguments(arguments: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--container", default="vllm-spark")
     parser.add_argument("--image", default="")
-    parser.add_argument("--cluster-config", type=Path)
-    parser.add_argument("--node", action="store_true")
+    parser.add_argument("--ray-runtime-stdin", action="store_true")
     parser.add_argument("--local-only", action="store_true")
     return parser.parse_args(arguments)
 
 
-def topology_node_snapshot(
-    node: ClusterNode, role: str, observed_state: JsonObject
-) -> JsonObject:
-    return {
-        "node_id": node.node_id,
-        "role": role,
-        "hostname": node.hostname,
-        "ssh_target": node.ssh_target,
-        "interfaces": [
-            {
-                "rail": interface.rail,
-                "name": interface.name,
-                "ipv4": interface.cidr,
-            }
-            for interface in node.interfaces
-        ],
-        "observed_state": observed_state,
-    }
-
-
 def main() -> int:
     arguments = parse_arguments(sys.argv[1:])
-    if arguments.node:
-        json.dump(
-            node_snapshot(arguments.container, arguments.image),
-            sys.stdout,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        sys.stdout.write("\n")
-        return 0
-    if arguments.output is None:
-        raise SystemExit("--output is required")
+    validate_container(arguments.container)
+    validate_image(arguments.image)
     if arguments.local_only:
-        validate_container(arguments.container)
-        validate_image(arguments.image)
         local_state = node_snapshot(arguments.container, arguments.image)
         host_state = local_state.get("host")
         local_hostname_value = (
@@ -548,55 +463,21 @@ def main() -> int:
         write_snapshot(arguments.output, snapshot)
         print(f"[snapshot] saved local read-only system snapshot: {arguments.output}")
         return 0
-    if arguments.cluster_config is None:
-        raise SystemExit("--cluster-config is required")
-    validate_container(arguments.container)
-    validate_image(arguments.image)
-    topology = read_topology(arguments.cluster_config)
-    local_node = topology.select_local(local_hostname())
-    if local_node.node_id != topology.head_node:
-        raise SystemExit(
-            f"system snapshot requires configured head {topology.head_node}; "
-            f"local node is {local_node.node_id}"
-        )
-    head_node = topology.head_node_record
-    worker_node = topology.worker_node
-    if worker_node.node_id == head_node.node_id:
-        raise SystemExit("topology head and worker node IDs must differ")
-    validate_host(worker_node.ssh_target)
-    source = Path(__file__).read_text(encoding="utf-8")
-    snapshot: JsonObject = {
-        "schema_version": 2,
+    runtime_facts = json.load(sys.stdin) if arguments.ray_runtime_stdin else None
+    if runtime_facts is not None and (
+        not isinstance(runtime_facts, list) or not is_json_value(runtime_facts)
+    ):
+        raise ValueError("Ray runtime facts must be a JSON array")
+    snapshot = {
+        "schema_version": 4,
         "captured_at_utc": utc_now(),
+        "execution_scope": "ray-cluster",
         "configuration": {
-            "topology_sha256": topology.canonical_sha256,
-            "topology_raw_file_sha256": topology.raw_sha256,
-            "head_node_id": head_node.node_id,
-            "worker_node_id": worker_node.node_id,
-            "head_host": head_node.hostname,
-            "worker_host": worker_node.hostname,
-            "head_ip": str(head_node.interface_for(topology.rendezvous_rail).address),
-            "worker_ip": str(worker_node.interface_for(topology.rendezvous_rail).address),
             "container": arguments.container,
             "declared_image": arguments.image,
         },
-        "nodes": [
-            topology_node_snapshot(
-                head_node,
-                "head",
-                node_snapshot(arguments.container, arguments.image),
-            ),
-            topology_node_snapshot(
-                worker_node,
-                "worker",
-                remote_node_snapshot(
-                    worker_node.ssh_target,
-                    arguments.container,
-                    arguments.image,
-                    source,
-                ),
-            ),
-        ],
+        "head_observed_state": node_snapshot(arguments.container, arguments.image),
+        "ray_runtime_facts": runtime_facts,
     }
     write_snapshot(arguments.output, snapshot)
     print(f"[snapshot] saved read-only system snapshot: {arguments.output}")
@@ -606,5 +487,5 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, TopologyError) as error:
+    except (OSError, ValueError) as error:
         raise SystemExit(f"[snapshot] {error}") from error

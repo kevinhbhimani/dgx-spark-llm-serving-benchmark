@@ -713,6 +713,35 @@ class ObservabilityValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected 2 node"):
             _validate_observability(self._complete_summary(nodes=1), cfg)
 
+    def test_four_node_run_checks_power_identity_and_coverage_per_worker(self) -> None:
+        config = ExperimentConfig(
+            config_label="tp2pp2", power_backend="nvidia_smi", require_power_data=True,
+        )
+        summary = self._complete_summary(nodes=4)
+        runtime = [
+            {"node_ip": f"192.0.2.{index}", "node_id": f"id-{index}"}
+            for index in range(1, 5)
+        ]
+        summary["serving_policy"] = {"schema": "serving-v4", "runtime_facts": runtime}
+        summary["worker_power_identities"] = [
+            {"requested_ip": node["node_ip"], "observed_ip": node["node_ip"],
+             "ray_node_id": node["node_id"]}
+            for node in runtime[1:]
+        ]
+        power_by_worker = {
+            node["node_ip"]: {"sample_count": 10, "max_gap_s": 0.2, "mean_power_w": 100.0}
+            for node in runtime[1:]
+        }
+        summary["energy"]["power_by_worker_ip"] = power_by_worker
+        _validate_observability(summary, config)
+        power_by_worker["192.0.2.4"]["max_gap_s"] = 6.0
+        with self.assertRaisesRegex(RuntimeError, "power sampler gap"):
+            _validate_observability(summary, config)
+        power_by_worker["192.0.2.4"]["max_gap_s"] = 0.2
+        summary["worker_power_identities"][2]["ray_node_id"] = "replaced-node"
+        with self.assertRaisesRegex(RuntimeError, "worker power identities"):
+            _validate_observability(summary, config)
+
     def test_required_power_cannot_use_disabled_backend(self):
         cfg = ExperimentConfig(power_backend="none", require_power_data=True)
         with self.assertRaisesRegex(RuntimeError, "power_backend is none"):

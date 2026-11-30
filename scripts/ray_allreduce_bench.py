@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-node NCCL all-reduce microbenchmark over the shared Ray cluster.
+"""Cluster-wide NCCL all-reduce microbenchmark over the shared Ray cluster.
 
 It needs no SSH or MPI between the nodes. This script runs inside
 the serving container on the head node (see scripts/ray_allreduce_bench.sh),
@@ -15,7 +15,7 @@ Prints one CSV row per size:  bytes,avg_s,min_s,algbw_GBps,busbw_GBps
 (busbw equals algbw for all-reduce at world size 2: 2(n-1)/n = 1).
 
 Usage (inside the container):
-    python3 ray_allreduce_bench.py HEAD_IP WORKER_IP IFACE [PORT [MIN_BW [MAX_LATENCY]]]
+    python3 ray_allreduce_bench.py "HEAD_IP WORKER_IP ..." [PORT [MIN_BW [MAX_LATENCY]]]
 """
 from __future__ import annotations
 import math
@@ -40,14 +40,19 @@ def _transport_label(debug_path: str) -> str:
     return "mixed" if ib and socket else "IB" if ib else "Socket" if socket else "unknown"
 
 
-def _validated_results(all_results, sizes, expected_transport):
+def _validated_results(
+    all_results: list[tuple[str, list[tuple[int, float, float]]]],
+    sizes: list[int],
+    expected_transport: str,
+    node_count: int = 2,
+) -> list[tuple[int, float, float]]:
     """Reject incomplete/invalid ranks and retain the slower rank per size."""
-    if len(all_results) != 2:
-        raise ValueError("expected exactly two rank results")
+    if len(all_results) != node_count:
+        raise ValueError(f"expected exactly {node_count} rank results")
     labels = [label for label, _ in all_results]
-    if labels != [expected_transport, expected_transport]:
+    if any(label != expected_transport for label in labels):
         raise ValueError(
-            f"expected {expected_transport} channels on both ranks, got {labels}")
+            f"expected {expected_transport} channels on every rank, got {labels}")
     for _, rank_results in all_results:
         if [row[0] for row in rank_results] != sizes:
             raise ValueError("a rank returned an incomplete size sweep")
@@ -84,7 +89,7 @@ def _worker(
     rank: int,
     world: int,
     head_ip: str,
-    interfaces_by_ip: dict[str, str],
+    expected_ip: str,
     port: int,
     sizes: list[int],
     iters: int,
@@ -95,27 +100,9 @@ def _worker(
     import ray as node_ray
 
     node_ip = node_ray.util.get_node_ip_address()
-    expected_interface = interfaces_by_ip.get(node_ip)
-    if expected_interface is None:
-        raise RuntimeError(f"rank {rank} ran on undeclared Ray node {node_ip}")
-    for variable in ("NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME"):
-        observed_interface = os.environ.get(variable, "")
-        if observed_interface != expected_interface:
-            raise RuntimeError(
-                f"rank {rank} on {node_ip} has {variable}={observed_interface!r}, "
-                f"expected {expected_interface!r}"
-            )
-    # Preserve the Ray worker's local interface policy and verify its channel.
-    debug_path = f"/tmp/nccl_allreduce_rank{rank}_{os.getpid()}.log"
-    os.environ["NCCL_DEBUG"] = "INFO"
-    os.environ["NCCL_DEBUG_SUBSYS"] = "INIT,NET"
-    os.environ["NCCL_DEBUG_FILE"] = debug_path
-    try:
-        os.remove(debug_path)
-    except FileNotFoundError:
-        pass
-    import torch
-    import torch.distributed as dist
+    if node_ip != expected_ip:
+        raise RuntimeError(f"rank {rank} ran on {node_ip}, expected {expected_ip}")
+
 
     initialized = False
     try:
@@ -164,22 +151,21 @@ def main() -> int:
             "[microbench] all-reduce benchmarking requires dual-node execution\n"
         )
         return 2
-    if not 5 <= len(sys.argv) <= 8:
+    if not 2 <= len(sys.argv) <= 5:
         sys.stderr.write(
-            "usage: ray_allreduce_bench.py HEAD_IP WORKER_IP "
-            "HEAD_IFACES WORKER_IFACES "
+            "usage: ray_allreduce_bench.py 'HEAD_IP WORKER_IP ...' "
             "[PORT [MIN_BW [MAX_LATENCY]]]\n"
         )
         return 2
-    head_ip, worker_ip, head_interface, worker_interface = sys.argv[1:5]
-    interfaces_by_ip = {
-        head_ip: head_interface,
-        worker_ip: worker_interface,
-    }
+    node_ips = sys.argv[1].split()
+    if len(node_ips) < 2 or len(set(node_ips)) != len(node_ips):
+        sys.stderr.write("[microbench] at least two distinct Ray GPU nodes are required\n")
+        return 2
+    head_ip = node_ips[0]
     try:
-        port = int(sys.argv[5]) if len(sys.argv) > 5 else 29517
-        min_bw = float(sys.argv[6]) if len(sys.argv) > 6 else 16.0
-        max_latency = float(sys.argv[7]) if len(sys.argv) > 7 else 0.0001
+        port = int(sys.argv[2]) if len(sys.argv) > 2 else 29517
+        min_bw = float(sys.argv[3]) if len(sys.argv) > 3 else 16.0
+        max_latency = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0001
     except ValueError as exc:
         sys.stderr.write(f"[microbench] invalid numeric argument: {exc}\n")
         return 2
@@ -196,9 +182,9 @@ def main() -> int:
 
     ray.init(address="auto", log_to_driver=True)
     alive = sorted(
-        node["NodeManagerAddress"] for node in ray.nodes() if node.get("Alive")
+        node["NodeManagerAddress"] for node in ray.nodes() if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
     )
-    expected = sorted([head_ip, worker_ip])
+    expected = sorted(node_ips)
     if alive != expected:
         sys.stderr.write(
             f"[microbench] expected exactly Ray nodes {expected}, got {alive}\n"
@@ -206,7 +192,7 @@ def main() -> int:
         return 1
 
     probes = []
-    for ip in [head_ip, worker_ip]:
+    for ip in node_ips:
         probe = ray.remote(
             num_cpus=0, resources={f"node:{ip}": 0.001}
         )(_gpu_processes)
@@ -216,28 +202,28 @@ def main() -> int:
     except GetTimeoutError:
         for ref in probes:
             ray.cancel(ref, force=True)
-        sys.stderr.write("[microbench] timed out checking both GPUs for idleness\n")
+        sys.stderr.write("[microbench] timed out checking all GPUs for idleness\n")
         return 1
     busy = [
         f"{ip}: {', '.join(lines)}"
-        for ip, lines in zip([head_ip, worker_ip], processes)
+        for ip, lines in zip(node_ips, processes)
         if lines
     ]
     if busy:
         sys.stderr.write(
-            "[microbench] both GPUs must be idle; compute processes found: "
+            "[microbench] all GPUs must be idle; compute processes found: "
             + "; ".join(busy) + "\n"
         )
         return 1
 
     remotes = []
-    for rank, ip in enumerate([head_ip, worker_ip]):
+    for rank, ip in enumerate(node_ips):
         fn = ray.remote(
             num_cpus=0, num_gpus=1, resources={f"node:{ip}": 0.001}
         )(_worker)
         remotes.append(
             fn.remote(
-                rank, 2, head_ip, interfaces_by_ip, port, sizes, iters, warmup
+                rank, len(node_ips), head_ip, ip, port, sizes, iters, warmup
             )
         )
     try:
@@ -253,7 +239,7 @@ def main() -> int:
     try:
         results = _validated_results(
             [(label, rows) for label, rows, _ in all_results], sizes,
-            expected_transport,
+            expected_transport, len(node_ips),
         )
     except ValueError as exc:
         sys.stderr.write(f"[microbench] {exc}\n")
@@ -263,8 +249,9 @@ def main() -> int:
     rows = {}
     for size, avg, mn in results:
         bw = size / avg / 1e9
-        rows[size] = (avg, mn, bw)
-        print(f"{size},{avg:.6e},{mn:.6e},{bw:.3f},{bw:.3f}")
+        bus_bandwidth = bw * 2 * (len(node_ips) - 1) / len(node_ips)
+        rows[size] = (avg, mn, bus_bandwidth)
+        print(f"{size},{avg:.6e},{mn:.6e},{bw:.3f},{bus_bandwidth:.3f}")
 
     latency = rows.get(8, (math.nan, math.nan, math.nan))[1]
     bandwidth = rows.get(1 << 30, (math.nan, math.nan, math.nan))[2]

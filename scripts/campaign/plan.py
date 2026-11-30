@@ -12,8 +12,9 @@ from typing import Iterable, Mapping, Sequence
 
 import yaml
 
+from bench.parallelism import parallel_node_count, parallel_sizes
+
 ROOT = Path(__file__).resolve().parents[2]
-ALLOWED_CONFIGS = frozenset({"single", "tp2", "pp2"})
 COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}")
 SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -66,12 +67,11 @@ def select_models(
         raise CampaignValidationError(
             "unknown label(s): " + " ".join(sorted(unknown_labels))
         )
-    unknown_configs = requested_configs - ALLOWED_CONFIGS
-    if unknown_configs:
-        raise CampaignValidationError(
-            "configs must be among single tp2 pp2: "
-            + " ".join(sorted(unknown_configs))
-        )
+    for config in sorted(requested_configs):
+        try:
+            parallel_sizes(config)
+        except ValueError as error:
+            raise CampaignValidationError(str(error)) from error
     if single_node_only and requested_configs - {"single"}:
         raise CampaignValidationError(
             "SINGLE_NODE_ONLY=1 permits only CAMPAIGN_CONFIGS=single"
@@ -95,6 +95,11 @@ def select_models(
         )
         if filtered_configs:
             selected.append(replace(model, configs=filtered_configs))
+    missing_configs = requested_configs - {config for model in selected for config in model.configs}
+    if missing_configs:
+        raise CampaignValidationError(
+            "no selected models declare config(s): " + " ".join(sorted(missing_configs))
+        )
     if not selected:
         raise CampaignValidationError("the model/config selection is empty")
     return ModelSelection(tuple(selected), tuple(excluded))
@@ -264,11 +269,12 @@ def validate_models_yaml(
             )
         configs: list[str] = []
         for raw_config in raw_configs:
-            if not isinstance(raw_config, str) or raw_config not in ALLOWED_CONFIGS:
-                raise CampaignValidationError(
-                    f"{context} has unsupported config {raw_config!r}; allowed "
-                    f"configs are {sorted(ALLOWED_CONFIGS)}"
-                )
+            if not isinstance(raw_config, str):
+                raise CampaignValidationError(f"{context} has unsupported config {raw_config!r}")
+            try:
+                parallel_sizes(raw_config)
+            except ValueError as error:
+                raise CampaignValidationError(f"{context}: {error}") from error
             if raw_config in configs:
                 raise CampaignValidationError(
                     f"{context} repeats config {raw_config!r}"
@@ -514,6 +520,15 @@ def plan_campaign(
     selection = select_models(
         campaign.models, labels, configs, single_node_only
     )
+    distributed_counts = {
+        parallel_node_count(config)
+        for model in selection.models for config in model.configs
+        if config != "single"
+    }
+    if len(distributed_counts) > 1:
+        raise CampaignValidationError(
+            "a campaign requires one GPU node count across its distributed configs"
+        )
     loads = parse_concurrencies(concurrencies)
     repeat_count = positive_integer(repeats, "repeats")
     grid = build_expected_grid(selection.models, loads, repeat_count)
@@ -537,6 +552,7 @@ def plan_campaign(
         "gpu_utilization": campaign.models[0].gpu_utilization,
         "largest_request_tokens": campaign.largest_request_tokens,
         "model_count": len(selection.models),
+        "ray_gpu_nodes": next(iter(distributed_counts), 0),
         "model_config_count": len(matrix),
         "selection": {
             "labels": [model.label for model in selection.models],

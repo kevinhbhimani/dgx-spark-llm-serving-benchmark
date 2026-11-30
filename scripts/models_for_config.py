@@ -76,7 +76,11 @@ def main() -> int:
             sys.stderr.write(f"{path}: 'configs' must be a list for model "
                              f"{m.get('label') or m.get('name') or m!r}\n")
             return 2
-        if want not in configs:
+        if not (
+            want in configs
+            or want == "all"
+            or (want == "distributed" and any(config != "single" for config in configs))
+        ):
             continue
         label = str(m.get("label") or "").strip()
         name = str(m.get("name") or "").strip()

@@ -3,12 +3,10 @@ from __future__ import annotations
 import importlib.util
 import io
 import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import Thread
 import time
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -63,6 +61,17 @@ class TransportEvidenceTests(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 bench._validated_results(rows, [8, 1024], "IB")
 
+    def test_allreduce_checks_every_discovered_rank(self) -> None:
+        benchmark = load_microbench("ray_allreduce_bench")
+        readings = [(8, 0.001, 0.0001)]
+        slow_readings = [(8, 0.002, 0.0002)]
+        results = [("IB", readings)] * 3 + [("IB", slow_readings)]
+        self.assertEqual(benchmark._validated_results(results, [8], "IB", 4), slow_readings)
+        with self.assertRaises(ValueError):
+            benchmark._validated_results(results[:3], [8], "IB", 4)
+        with self.assertRaises(ValueError):
+            benchmark._validated_results(results[:3] + [("Socket", slow_readings)], [8], "IB", 4)
+
     def test_interconnect_rejects_unverified_or_disagreeing_ranks(self):
         bench = load_microbench("ray_interconnect_bench")
         rows = [(size, 0.00002, 0.00001) for size in bench.SIZES]
@@ -72,7 +81,7 @@ class TransportEvidenceTests(unittest.TestCase):
             with self.subTest(labels=labels), mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 bench._run(
                     "allreduce", "10.10.10.1", "10.10.10.2",
-                    "cx0,cx1", "mlx0,mlx1", 29518,
+                    29518,
                 )
 
 
@@ -83,49 +92,16 @@ class ConnectXPreflightTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.topology_path = self.root / "cluster.yaml"
-        self.topology_path.write_text(yaml.safe_dump({
-            "schema_version": 1,
-            "head_node": "spark_a",
-            "rendezvous_rail": "rail_0",
-            "ray_port": 6379,
-            "nodes": [
-                {
-                    "id": "spark_a",
-                    "hostname": "lab-alpha",
-                    "ssh_target": "lab-alpha",
-                    "interfaces": [
-                        {"rail": "rail_0", "name": "cx0", "ipv4": "10.10.10.1/24"},
-                        {"rail": "rail_1", "name": "cx1", "ipv4": "10.10.11.1/24"},
-                    ],
-                },
-                {
-                    "id": "spark_b",
-                    "hostname": "lab-beta",
-                    "ssh_target": "lab-beta",
-                    "interfaces": [
-                        {"rail": "rail_0", "name": "mlx0", "ipv4": "10.10.10.2/24"},
-                        {"rail": "rail_1", "name": "mlx1", "ipv4": "10.10.11.2/24"},
-                    ],
-                },
-            ],
-        }))
         self.calls = self.root / "calls"
         self.env = dict(os.environ)
-        for variable in (
-            "CLUSTER_CONFIG", "SCHEMA_VERSION", "TOPOLOGY_SHA256",
-            "HEAD_NODE_ID", "WORKER_NODE_ID", "LOCAL_NODE_ID", "HEAD_HOST",
-            "WORKER_HOST", "HEAD_IP", "WORKER_IP", "LOCAL_IP", "RAY_PORT",
-            "CX_IFACE", "HEAD_CX_IFACE", "WORKER_CX_IFACE", "VLLM_HOST_IP",
-            "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "DIYA_HOST", "DIYA_IP",
-            "HOEDUS_HOST", "HOEDUS_IP",
-            "NO_IFACE_MATCH",
-        ):
+        for variable in ("RAY_ADDRESS", "RAY_NODE_IP", "RAY_PORT", "NCCL_SOCKET_IFNAME",
+                         "GLOO_SOCKET_IFNAME", "NCCL_IB_HCA", "CAMPAIGN_RAY_RUNTIME_SHA256"):
             self.env.pop(variable, None)
         self.env.update(
             PATH=f"{self.bin}:{os.environ['PATH']}",
             DGX_SPARK_ENV_LOADED="1",
-            CLUSTER_CONFIG=str(self.topology_path),
+            CLUSTER_CONFIG=str(self.root / "absent-old-config.yaml"),
+            CX_IFACE="cx0,cx1",
             MOCK_HOSTNAME="lab-alpha",
             NCCL_IB_DISABLE="0",
             HF_CACHE=str(self.root / "hf-cache"),
@@ -279,41 +255,9 @@ class ConnectXPreflightTests(unittest.TestCase):
         server_stop = self.root / "mock-server-stop"
         api_responses = self.root / "mock-api-responses"
 
-        class ReadinessHandler(BaseHTTPRequestHandler):
-            def do_GET(self: BaseHTTPRequestHandler) -> None:
-                if self.path != "/v1/models":
-                    status = 404
-                elif not api_ready.is_file():
-                    status = 503
-                else:
-                    status = 200
-                    api_probed.touch()
-                with api_responses.open("a", encoding="utf-8") as response_log:
-                    response_log.write(f"{status} GET {self.path}\n")
-                body = b'{"object":"list","data":[]}'
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(
-                self: BaseHTTPRequestHandler,
-                format_string: str,
-                *args: object,
-            ) -> None:
-                del format_string, args
-
-        readiness_server = ThreadingHTTPServer(("127.0.0.1", 0), ReadinessHandler)
-        readiness_thread = Thread(target=readiness_server.serve_forever, daemon=True)
-        readiness_thread.start()
-        self.addCleanup(readiness_server.server_close)
-        self.addCleanup(readiness_thread.join)
-        self.addCleanup(readiness_server.shutdown)
-        base_url = f"http://127.0.0.1:{readiness_server.server_address[1]}"
-
         self.env.update(
-            BASE_URL=base_url,
+            BASE_URL="http://127.0.0.1:8000",
+            MOCK_API_RESPONSES=str(api_responses),
             CAMPAIGN_LOCK_FILE=str(self.root / "resource.lock"),
             LAUNCH_READY_TIMEOUT="1800",
             MOCK_ALLOW_API_READY_FILE=str(allow_api_ready),
@@ -325,6 +269,15 @@ class ConnectXPreflightTests(unittest.TestCase):
             MOCK_API_READY_FILE=str(api_ready),
         )
         self.command("sleep", "exec /bin/sleep 0.01")
+        self.command("curl", """
+        if [[ -f "$MOCK_API_READY_FILE" ]]; then
+          echo '200 GET /v1/models' >> "$MOCK_API_RESPONSES"
+          : > "$MOCK_API_PROBED_FILE"
+          exit 0
+        fi
+        echo '503 GET /v1/models' >> "$MOCK_API_RESPONSES"
+        exit 22
+        """)
         self.command("python3", '''if [[ "$1" == "-" ]]; then
           script="$(cat)"
           if [[ "$script" == *"MemAvailable"* ]]; then
@@ -343,19 +296,9 @@ class ConnectXPreflightTests(unittest.TestCase):
         if [[ ! -t 0 ]]; then
           script_input="$(cat)"
         fi
-        if [[ "$script_input" == *"Emit canonical two-node runtime facts"* ]]; then
-          echo '[]'
+        if [[ "$script_input" == *"Emit canonical runtime facts"* ]]; then
+          /usr/bin/python3 -c 'import json, sys; print(json.dumps([{"node_ip": f"192.0.2.{index + 1}"} for index in range(int(sys.argv[1]))]))' "${@: -1}"
           exit 0
-        fi
-        if [[ "$script_input" == *"expected_topology_sha256"* ]]; then
-          env \
-            TOPOLOGY_SHA256="${MOCK_CONTAINER_TOPOLOGY:-$TOPOLOGY_SHA256}" \
-            LOCAL_NODE_ID="${MOCK_CONTAINER_NODE_ID:-$LOCAL_NODE_ID}" \
-            VLLM_HOST_IP="${MOCK_CONTAINER_IP:-$VLLM_HOST_IP}" \
-            NCCL_SOCKET_IFNAME="${MOCK_CONTAINER_IFACES:-$NCCL_SOCKET_IFNAME}" \
-            GLOO_SOCKET_IFNAME="${MOCK_CONTAINER_IFACES:-$GLOO_SOCKET_IFNAME}" \
-            /usr/bin/python3 - "${@:6}" <<< "$script_input"
-          exit $?
         fi
         case "$*" in
           *'vllm serve'*)
@@ -374,13 +317,8 @@ class ConnectXPreflightTests(unittest.TestCase):
           'top '*) printf 'PID COMMAND\\n';;
           'inspect -f {{.State.Running}} '*) echo true;;
           *'ray status'*) printf 'Active:\\n';;
-          *'--worker'*) printf '[resources] active Ray nodes are idle: %s, %s\\n' \
-            "$HEAD_IP" "$WORKER_IP";;
-          *'EXPECTED_HEAD='*) printf '[launch] expected two Ray GPU nodes present: %s, %s\\n' \
-            "$HEAD_IP" "$WORKER_IP";;
-          *'MODEL='*) printf '[launch]   node %s: pinned cache OK\\n' \
-            "$HEAD_IP"
-            printf '[launch]   node %s: pinned cache OK\\n' "$WORKER_IP";;
+          *'--ray'*) printf '[resources] active Ray nodes are idle\n';;
+          *'printenv BENCH_RAY_ROLE'*) echo head;;
           *'GPU_UTIL='*)
             for argument in "$@"; do
               if [[ "$argument" == GPU_UTIL=* ]]; then
@@ -391,11 +329,12 @@ class ConnectXPreflightTests(unittest.TestCase):
             needed_gib="$(awk -v util="$gpu_util" -v memory="$MOCK_MEMORY_GIB" \
               'BEGIN {printf "%.1f", util * memory}')"
             printf '[launch]   node %s: free %s (available %s) of %s GiB, need %s GiB: ok\\n' \
-              "$HEAD_IP" "$MOCK_MEMORY_GIB" "$MOCK_MEMORY_GIB" \
+              "192.0.2.1" "$MOCK_MEMORY_GIB" "$MOCK_MEMORY_GIB" \
               "$MOCK_MEMORY_GIB" "$needed_gib"
             printf '[launch]   node %s: free %s (available %s) of %s GiB, need %s GiB: ok\\n' \
-              "$WORKER_IP" "$MOCK_MEMORY_GIB" "$MOCK_MEMORY_GIB" \
+              "192.0.2.2" "$MOCK_MEMORY_GIB" "$MOCK_MEMORY_GIB" \
               "$MOCK_MEMORY_GIB" "$needed_gib";;
+          *'EXPECTED_RAY_IPS='*) printf '[launch] pinned caches OK\n';;
           *'/tmp/cache_access_probe.py'*) exit 0;;
           *) exit 99;;
         esac''')
@@ -408,296 +347,32 @@ class ConnectXPreflightTests(unittest.TestCase):
             api_responses,
         )
 
-    def test_verify_probes_every_interface_and_checks_active_rdma(self):
-        result = self.run_script("verify_connectx.sh")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.calls.read_text().splitlines(), [
-            "ping -I cx0 -W 2 -c 3 10.10.10.2", "ping -I cx1 -W 2 -c 3 10.10.11.2"])
-
-    def test_verify_rejects_wrong_local_address_link_and_peer_probe(self):
-        result = self.run_script("verify_connectx.sh", MOCK_WRONG_ADDRESS="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("expected 10.10.10.1/24", result.stderr)
-        result = self.run_script("verify_connectx.sh", MOCK_LINK_DOWN="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("is not link-up", result.stderr)
-        result = self.run_script("verify_connectx.sh", MOCK_PING_FAIL="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("ping failed", result.stderr)
-
-    def test_verify_rejects_wrong_route_and_missing_rdma_rail(self):
-        result = self.run_script("verify_connectx.sh", MOCK_ROUTE_IFACE_RAIL0="wlan0")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("expected dev cx0 src 10.10.10.1", result.stderr)
-        result = self.run_script("verify_connectx.sh", MOCK_MISSING_RAIL="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("rail rail_1 local cx1", result.stderr)
-
-    def test_relaxed_mode_accepts_another_route_and_one_active_rdma_port(
-        self: ConnectXPreflightTests,
-    ) -> None:
+    def test_local_fabric_checks_interfaces_and_selected_rdma_ports(self) -> None:
+        result = self.run_script("verify_connectx.sh", NCCL_IB_HCA="roce0:1,roce1:1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("roce1/1", result.stdout)
         result = self.run_script(
-            "verify_connectx.sh", NO_IFACE_MATCH="1",
-            MOCK_ROUTE_IFACE_RAIL0="cx1", MOCK_MISSING_RAIL="1",
-            MOCK_RDMA0_NETDEV="fabric0",
+            "verify_connectx.sh", NCCL_IB_HCA="roce0:1,roce1:1", MOCK_MISSING_RAIL="1"
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("per-rail address, interface, and peer checks disabled", result.stdout)
-        self.assertIn("dev cx1", result.stdout)
-        self.assertIn("require the NCCL all-reduce gate", result.stdout)
-        self.assertEqual(
-            self.calls.read_text().splitlines(),
-            ["ping -I 10.10.10.1 -W 2 -c 3 10.10.10.2"],
-        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no active local RDMA port", result.stderr)
 
-    def test_relaxed_worker_probes_the_head_rendezvous_address(
-        self: ConnectXPreflightTests,
-    ) -> None:
+    def test_tcp_requires_only_the_explicit_local_socket_interfaces(self) -> None:
         result = self.run_script(
-            "verify_connectx.sh", NO_IFACE_MATCH="1", MOCK_HOSTNAME="lab-beta",
+            "verify_connectx.sh", CX_IFACE="cx0", NCCL_IB_DISABLE="1", MOCK_NO_RDMA="1"
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(
-            self.calls.read_text().splitlines(),
-            ["ping -I 10.10.10.2 -W 2 -c 3 10.10.10.1"],
-        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_script("verify_connectx.sh", CX_IFACE="missing", NCCL_IB_DISABLE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires a local IPv4 address", result.stderr)
 
-    def test_relaxed_mode_requires_peer_reachability_and_local_rdma(
-        self: ConnectXPreflightTests,
-    ) -> None:
-        failures = (
-            ({"MOCK_ROUTE_FAIL": "1"}, "no route from rendezvous address"),
-            ({"MOCK_PING_FAIL": "1"}, "rendezvous ping failed"),
-            ({"MOCK_NO_RDMA": "1"}, "requires at least one ACTIVE/LINK_UP"),
-            ({"MOCK_RDMA_QUERY_FAIL": "1"}, "cannot read RDMA link state"),
-            ({"MOCK_MISSING_RAIL": "1", "MOCK_RDMA0_STATE": "DOWN"},
-             "requires at least one ACTIVE/LINK_UP"),
-            ({"MOCK_MISSING_RAIL": "1", "MOCK_RDMA0_PHYSICAL_STATE": "DISABLED"},
-             "requires at least one ACTIVE/LINK_UP"),
-        )
-        for environment, error_message in failures:
-            with self.subTest(environment=environment):
-                result = self.run_script(
-                    "verify_connectx.sh", NO_IFACE_MATCH="1", **environment,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(error_message, result.stderr)
-
-    def test_relaxed_mode_respects_the_rdma_allowlist_without_rail_coverage(
-        self: ConnectXPreflightTests,
-    ) -> None:
-        for allowlist in ("=roce0:1", "roce0:1,roce1:1"):
-            with self.subTest(allowlist=allowlist):
-                result = self.run_script(
-                    "verify_connectx.sh", NO_IFACE_MATCH="1", NCCL_IB_HCA=allowlist,
-                    MOCK_RDMA0_NETDEV="fabric0",
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        result = self.run_script(
-            "verify_connectx.sh", NO_IFACE_MATCH="1",
-            NCCL_IB_HCA="roce0:1,roce1:1", MOCK_RDMA0_STATE="DOWN",
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for allowlist, error_message in (
-            ("roce0:1", "selects no ACTIVE/LINK_UP"),
-            ("roce9:1", "has no RDMA port mapping"),
-            ("^roce0", "unsupported NCCL_IB_HCA selector"),
-        ):
-            with self.subTest(allowlist=allowlist):
-                result = self.run_script(
-                    "verify_connectx.sh", NO_IFACE_MATCH="1", NCCL_IB_HCA=allowlist,
-                    MOCK_RDMA0_STATE="DOWN",
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(error_message, result.stderr)
-
-    def test_relaxed_mode_rejects_rdma_ports_without_a_netdev(
-        self: ConnectXPreflightTests,
-    ) -> None:
-        self.command("rdma", "echo 'link roce0/1 state ACTIVE physical_state LINK_UP'")
-        for allowlist in ("", "roce0:1"):
-            with self.subTest(allowlist=allowlist):
-                result = self.run_script(
-                    "verify_connectx.sh", NO_IFACE_MATCH="1", NCCL_IB_HCA=allowlist,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("RDMA port with a netdev", result.stderr)
-
-    def test_interface_match_flag_requires_zero_or_one(
-        self: ConnectXPreflightTests,
-    ) -> None:
-        for value in ("", "true", "2"):
-            with self.subTest(value=value):
-                result = self.run_script("verify_connectx.sh", NO_IFACE_MATCH=value)
+    def test_worker_requires_a_valid_join_endpoint_before_docker(self) -> None:
+        for endpoint in ("", "192.0.2.10", "192.0.2.10:70000", "host;bad:6379"):
+            with self.subTest(endpoint=endpoint):
+                result = self.run_script("start_ray.sh", "worker", endpoint)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("NO_IFACE_MATCH must be exactly 0 or 1", result.stderr)
-        self.assertFalse(self.calls.exists())
-        result = self.run_script(
-            "verify_connectx.sh", NO_IFACE_MATCH="0", MOCK_MISSING_RAIL="1",
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("rail rail_1", result.stderr)
-
-    def test_rdma_allowlist_must_cover_configured_interfaces(self) -> None:
-        result = self.run_script(
-            "verify_connectx.sh", NCCL_IB_HCA="roce0:1,roce1:1"
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-        missing_rail = self.run_script(
-            "verify_connectx.sh", NCCL_IB_HCA="roce0:1"
-        )
-        self.assertNotEqual(missing_rail.returncode, 0)
-        self.assertIn("rail rail_1 local cx1", missing_rail.stderr)
-
-        unknown_hca = self.run_script(
-            "verify_connectx.sh", NCCL_IB_HCA="roce9:1,roce1:1"
-        )
-        self.assertNotEqual(unknown_hca.returncode, 0)
-        self.assertIn("has no RDMA port mapping", unknown_hca.stderr)
-
-    def test_start_ray_rejects_missing_rail_before_removing_container(self):
-        self.env["CAMPAIGN_LOCK_FILE"] = str(self.root / "resource.lock")
-        self.command("docker", '''printf '%s\\n' "$*" >> "$CALL_LOG"
-          case "$*" in
-            'ps --format {{.Names}}') printf '%s\\n' "$VLLM_CONTAINER";;
-            'top '*) printf 'PID COMMAND\\n';;
-            'inspect -f {{.State.Running}} '*) echo true;;
-            *'ray status'*) printf 'Active:\\n';;
-            *'--worker'*) printf '[resources] active Ray nodes are idle: %s, %s\\n' \
-              "$HEAD_IP" "$WORKER_IP";;
-            *) exit 99;;
-          esac''')
-        result = self.run_script("start_ray.sh", "head", MOCK_MISSING_RAIL="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("rail rail_1 local cx1", result.stderr)
-        docker_calls = self.calls.read_text().splitlines()
-        self.assertIn("ps --format {{.Names}}", docker_calls)
-        self.assertIn("inspect -f {{.State.Running}} vllm-spark", docker_calls)
-        self.assertIn("top vllm-spark -eo pid,args", docker_calls)
-        self.assertTrue(any("ray status" in call for call in docker_calls))
-        self.assertTrue(any("--worker" in call for call in docker_calls))
-        self.assertFalse(any(call.startswith(("rm ", "run ")) for call in docker_calls))
-
-    def test_start_ray_rejects_wrong_local_role_before_docker(self):
-        result = self.run_script("start_ray.sh", "worker")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("local node spark_a is the configured head", result.stderr)
-        self.assertFalse(self.calls.exists())
-
-    def test_local_role_accepts_secondary_ipv4_on_selected_interface(self):
-        self.command("ip", "printf '1: cx0 inet 192.168.1.1/24\\n1: cx0 inet 10.10.10.1/24\\n'")
-        result = subprocess.run(["bash", "-c", 'source "$1"; require_local_connectx_ip "$HEAD_IP"',
-                                 "bash", str(ROOT / "scripts" / "connectx_env.sh")],
-                                env=self.env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_local_node_selection_swaps_roles_and_rejects_conflicting_override(self):
-        worker = subprocess.run(
-            ["bash", "-c", 'source "$1"; printf "%s %s %s %s\\n" "$LOCAL_NODE_ID" "$HEAD_NODE_ID" "$LOCAL_IP" "$CX_IFACE"',
-             "bash", str(ROOT / "scripts" / "connectx_env.sh")],
-            env=dict(self.env, MOCK_HOSTNAME="lab-beta"),
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(worker.returncode, 0, worker.stderr)
-        self.assertEqual(
-            worker.stdout.strip(), "spark_b spark_a 10.10.10.2 mlx0,mlx1"
-        )
-        wrong_head = self.run_script(
-            "verify_connectx.sh", HEAD_IP="10.10.10.99"
-        )
-        self.assertNotEqual(wrong_head.returncode, 0)
-        self.assertIn("conflicts with CLUSTER_CONFIG", wrong_head.stderr)
-        self.assertFalse(self.calls.exists())
-
-    def test_same_shell_recomputes_values_for_a_new_topology_file(self) -> None:
-        swapped_topology = yaml.safe_load(self.topology_path.read_text())
-        swapped_topology["head_node"] = "spark_b"
-        swapped_path = self.root / "cluster-swapped.yaml"
-        swapped_path.write_text(yaml.safe_dump(swapped_topology))
-        result = subprocess.run(
-            [
-                "bash",
-                "-c",
-                'source "$1"; CLUSTER_CONFIG="$2"; source "$1"; '
-                'printf "%s %s %s %s %s\\n" "$LOCAL_NODE_ID" '
-                '"$HEAD_NODE_ID" "$HEAD_IP" "$WORKER_IP" "$CX_IFACE"',
-                "bash",
-                str(ROOT / "scripts" / "connectx_env.sh"),
-                str(swapped_path),
-            ],
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            result.stdout.strip(),
-            "spark_a spark_b 10.10.10.2 10.10.10.1 cx0,cx1",
-        )
-
-    def test_ray_container_must_match_current_local_topology(
-        self: ConnectXPreflightTests,
-    ) -> None:
-        self.command(
-            "docker",
-            '''script_input="$(cat)"
-            env \\
-              TOPOLOGY_SHA256="${MOCK_CONTAINER_TOPOLOGY:-$TOPOLOGY_SHA256}" \\
-              LOCAL_NODE_ID="${MOCK_CONTAINER_NODE_ID:-$LOCAL_NODE_ID}" \\
-              VLLM_HOST_IP="${MOCK_CONTAINER_IP:-$VLLM_HOST_IP}" \\
-              NCCL_SOCKET_IFNAME="${MOCK_CONTAINER_IFACES:-$NCCL_SOCKET_IFNAME}" \\
-              GLOO_SOCKET_IFNAME="${MOCK_CONTAINER_IFACES:-$GLOO_SOCKET_IFNAME}" \\
-              NO_IFACE_MATCH="${MOCK_CONTAINER_NO_IFACE_MATCH:-${NO_IFACE_MATCH:-0}}" \\
-              /usr/bin/python3 - "${@:6}" <<< "$script_input"''',
-        )
-        validation = subprocess.run(
-            [
-                "bash",
-                "-c",
-                'source "$1"; validate_local_ray_container',
-                "bash",
-                str(ROOT / "scripts" / "connectx_env.sh"),
-            ],
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(validation.returncode, 0, validation.stderr)
-
-        stale_container = subprocess.run(
-            [
-                "bash",
-                "-c",
-                'source "$1"; validate_local_ray_container',
-                "bash",
-                str(ROOT / "scripts" / "connectx_env.sh"),
-            ],
-            env=dict(self.env, MOCK_CONTAINER_TOPOLOGY="e" * 64),
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertNotEqual(stale_container.returncode, 0)
-        self.assertIn("TOPOLOGY_SHA256", stale_container.stderr)
-        for requested_mode, container_mode in (("1", "1"), ("1", "0"), ("0", "1")):
-            with self.subTest(requested=requested_mode, container=container_mode):
-                result = subprocess.run(
-                    ["bash", "-c", 'source "$1"; validate_local_ray_container',
-                     "bash", str(ROOT / "scripts" / "connectx_env.sh")],
-                    env=dict(self.env, NO_IFACE_MATCH=requested_mode,
-                             MOCK_CONTAINER_NO_IFACE_MATCH=container_mode),
-                    capture_output=True, text=True, timeout=10,
-                )
-                if requested_mode == container_mode:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("NO_IFACE_MATCH", result.stderr)
+                self.assertIn("head address", result.stderr)
+                self.assertFalse(self.calls.exists())
 
     def test_invalid_scheduler_limit_fails_before_host_or_docker_operations(self):
         for value in ("0", "-1", "4.5", "abc"):
@@ -745,7 +420,8 @@ class ConnectXPreflightTests(unittest.TestCase):
             server_stop,
             api_responses,
         ) = self._configure_launch_fixture()
-        for config in ("single", "tp2", "pp2"):
+        for config, tensor, pipeline in (("single", "1", "1"), ("tp2", "2", "1"),
+                                         ("pp3", "1", "3"), ("tp2pp2", "2", "2")):
             server_started.unlink(missing_ok=True)
             allow_api_ready.unlink(missing_ok=True)
             api_ready.unlink(missing_ok=True)
@@ -790,6 +466,8 @@ class ConnectXPreflightTests(unittest.TestCase):
                 self.assertEqual(args[gpu_memory_index + 1], "0.85")
                 max_num_seqs_index = args.index("--max-num-seqs")
                 self.assertEqual(args[max_num_seqs_index + 1], "4")
+                self.assertEqual(args[args.index("--tensor-parallel-size") + 1], tensor)
+                self.assertEqual(args[args.index("--pipeline-parallel-size") + 1], pipeline)
                 # FlashInfer autotune is off by default in every mode; the
                 # mock rewrites the call log for each serve command.
                 self.assertEqual(args.count("--no-enable-flashinfer-autotune"), 1)
@@ -992,63 +670,58 @@ class ConnectXPreflightTests(unittest.TestCase):
         args = self.calls.read_text().splitlines()
         self.assertIn("NCCL_NSOCKS_PERTHREAD=4", args)
         self.assertIn("NCCL_SOCKET_NTHREADS=4", args)
-        self.assertIn("NO_IFACE_MATCH=0", args)
+        self.assertIn("BENCH_RAY_ROLE=head", args)
 
-    def test_relaxed_mode_is_forwarded_to_ray_container(
-        self: ConnectXPreflightTests,
-    ) -> None:
-        self.command("docker", '''case "$*" in
-          'inspect '*) echo true;;
-          *'ray status'*) echo 'Active:';;
-          'run '*) printf '%s\\n' "$@" > "$CALL_LOG";; esac''')
-        result = self.run_script(
-            "start_ray.sh", "head", NO_IFACE_MATCH="1", NCCL_IB_DISABLE="1",
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        arguments = self.calls.read_text().splitlines()
-        self.assertIn("NO_IFACE_MATCH=1", arguments)
-        self.assertIn("NCCL_IB_DISABLE=1", arguments)
+    def test_separate_heads_have_independent_join_addresses(self) -> None:
+        self.command("ip", """
+          case "$*" in
+            '-4 route get 192.0.2.10') echo '192.0.2.10 dev cx0 src 192.0.2.11';;
+            '-4 route get 192.0.2.20') echo '192.0.2.20 dev cx0 src 192.0.2.21';;
+            *) exit 1;;
+          esac
+        """)
+        self.command("docker", """
+          case "$*" in
+            'ps --format '*) exit 0;;
+            'inspect '*) echo true;;
+            *'ray status'*) echo 'Active:';;
+            *'/tmp/cache_access_probe.py'*) exit 0;;
+            'run '*) printf '%s\n' "$@" > "$CALL_LOG";;
+          esac
+        """)
+        for address, local_address in (("192.0.2.10", "192.0.2.11"),
+                                       ("192.0.2.20", "192.0.2.21")):
+            result = self.run_script(
+                "start_ray.sh", "worker", f"{address}:6379",
+                CX_IFACE="", NCCL_IB_DISABLE="1",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            arguments = self.calls.read_text().splitlines()
+            self.assertIn(f"--address={address}:6379", arguments)
+            self.assertIn(f"VLLM_HOST_IP={local_address}", arguments)
 
-    def test_microbench_identity_distinguishes_interface_validation_modes(
-        self: ConnectXPreflightTests,
-    ) -> None:
-        for script in ("ray_allreduce_bench.sh", "interconnect_extra_bench.sh"):
-            with self.subTest(script=script):
-                environment = {
-                    "CLUSTER_RUNTIME_FINGERPRINT": "a" * 64,
-                    "CAMPAIGN_LOCK_FILE": str(self.root / "campaign.lock"),
-                }
-                strict = self.run_script(script, "--fingerprint-only", **environment)
-                relaxed = self.run_script(
-                    script, "--fingerprint-only", NO_IFACE_MATCH="1", **environment,
-                )
-                self.assertEqual(strict.returncode, 0, strict.stdout + strict.stderr)
-                self.assertEqual(relaxed.returncode, 0, relaxed.stdout + relaxed.stderr)
-                self.assertRegex(relaxed.stdout.strip(), r"^[0-9a-f]{64}$")
-                self.assertNotEqual(strict.stdout, relaxed.stdout)
-
-    def test_interconnect_identity_is_bound_to_requested_policy(self):
-        env = {"CLUSTER_RUNTIME_FINGERPRINT": "a" * 64,
-               "CAMPAIGN_LOCK_FILE": str(self.root / "campaign.lock")}
+    def test_interconnect_identity_is_bound_to_requested_policy(self) -> None:
+        self.command("docker", """
+          if [[ "$*" == *'python3 - '* ]]; then
+            echo '[{"node_ip":"192.0.2.1"},{"node_ip":"192.0.2.2"}]'
+          else
+            exit 99
+          fi
+        """)
+        env = {"CAMPAIGN_LOCK_FILE": str(self.root / "campaign.lock")}
         rdma = self.run_script("interconnect_extra_bench.sh", "--fingerprint-only", **env)
         tcp = self.run_script("interconnect_extra_bench.sh", "--fingerprint-only", NCCL_IB_DISABLE="1", **env)
         self.assertEqual(rdma.returncode, 0, rdma.stderr)
         self.assertEqual(tcp.returncode, 0, tcp.stderr)
         self.assertRegex(rdma.stdout.strip(), r"^[0-9a-f]{64}$")
         self.assertNotEqual(rdma.stdout, tcp.stdout)
-        self.assertEqual(
-            self.calls.read_text().splitlines(),
-            [
-                "ping -I cx0 -W 2 -c 3 10.10.10.2",
-                "ping -I cx1 -W 2 -c 3 10.10.11.2",
-            ] * 2,
-        )
 
     def test_failed_microbench_keeps_diagnostics_without_publishing_csv(self):
         self.command("docker", '''case "$*" in
           *'ps --format '*) exit 0;;
           *'inspect -f '*) echo true;;
           *'python3 - --mode '*) echo '[resources] worker is idle';;
+          *'python3 - '*) echo '[{"node_ip":"192.0.2.1"},{"node_ip":"192.0.2.2"}]';;
           *'python3 -u - '*) echo 'Ray startup diagnostic'
             echo 'NCCL failure diagnostic' >&2
             exit 3;;

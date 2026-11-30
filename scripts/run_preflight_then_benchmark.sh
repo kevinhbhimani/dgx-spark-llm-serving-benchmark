@@ -24,12 +24,8 @@ if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     exit 2
   fi
   for requested_config in ${CAMPAIGN_CONFIGS:-}; do
-    if [[ "$requested_config" == "tp2" || "$requested_config" == "pp2" ]]; then
-      echo "[serial] CAMPAIGN_CONFIGS may contain only single with SINGLE_NODE_ONLY=1" >&2
-      exit 2
-    fi
     if [[ "$requested_config" != "single" ]]; then
-      echo "[serial] CAMPAIGN_CONFIGS contains unsupported config '$requested_config'" >&2
+      echo "[serial] CAMPAIGN_CONFIGS may contain only single with SINGLE_NODE_ONLY=1" >&2
       exit 2
     fi
   done

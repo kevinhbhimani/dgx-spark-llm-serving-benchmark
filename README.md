@@ -56,9 +56,7 @@ start benchmark containers or require a GPU or sudo. Docker launchers and
 campaign scripts require access to Docker's GPU runtime and a writable
 Hugging Face cache on each participating node.
 
-Before touching the GPUs, validate the complete default campaign definition.
-Topology entrypoints use `<repo-root>/configs/cluster.yaml` unless
-`CLUSTER_CONFIG` selects an override.
+Validate the default campaign definition before starting GPU work.
 
 ```bash
 PLAN_ONLY=1 scripts/run_job.sh
@@ -66,9 +64,9 @@ PLAN_ONLY=1 scripts/run_job.sh
 
 Plan mode performs no hardware operations. It checks the isolated environment,
 campaign options, model/config matrix, revisions, workload bounds, and expected
-result rectangle. The shipped matrix has 17 checkpoints and 47
+result rectangle. The shipped matrix has 16 checkpoints and 47
 model/configuration pairs. Six concurrencies (1 4 8 16 32 64) and
-`REPEATS=3` schedule 141 server launches and 846 measurement windows (see
+`REPEATS=3` schedule 132 server launches and 792 measurement windows (see
 [Replicates and statistics](#replicates-and-statistics)).
 
 Before running a Docker-backed model command, confirm that each participating
@@ -83,13 +81,11 @@ mode when access fails. Scripts do not change cache ownership.
 If the default cache belongs to another account or has insufficient space, set
 `HF_CACHE` in the repo-local `.env` on each node. Use a directory owned by the
 account running the benchmark. Use a writable local scratch path when the home
-filesystem lacks 200 GB. The head and worker use separate caches.
+filesystem lacks 200 GB. Each Ray node uses a separate cache.
 Launch preflights reclaim clean Hugging Face file pages without elevated
 access when memory is low and sufficient reclaimable memory is available.
 Host-wide cache flushing is disabled. Remove `DROP_CACHES=1` from existing
 shell environments and `.env` files; entrypoints reject this obsolete option.
-Dual-node runs require batch SSH access from the head to the worker through
-`ssh_target`.
 Docker commands require permission to access the Docker daemon. Put `HF_TOKEN`
 in `.env` on the head node for gated models and run `chmod 600 .env` after
 adding the token.
@@ -98,9 +94,6 @@ adding the token.
    Spark node, run this in one terminal:
 
 ```bash
-# The default is <repo-root>/configs/cluster.yaml on both Spark hosts.
-# Set CLUSTER_CONFIG only when using a different topology file.
-# export CLUSTER_CONFIG=/path/to/site/cluster.yaml
 export MODEL=Qwen/Qwen3-8B
 export REVISION=b968826d9c46dd6066d109eabc6255188de91218
 # export HF_TOKEN=...    # only needed for gated Hugging Face models
@@ -199,11 +192,11 @@ scripts/
     dependency_lock.py         exact dependency pins and normalized package names
   load_env.sh                 source a repo-local .env for script entrypoints
   connectx_env.sh             shared ConnectX and container settings; loads .env
-  verify_connectx.sh          route and latency sanity checks
+  verify_connectx.sh          local IPv4 interface and RDMA checks
   preflight.sh                sequential readiness checks, forced canary, and cache purge
-  start_ray.sh                start or stop the Ray container for dual-node runs
-  cluster_runtime_fingerprint.py verify identical dual-node software/hardware
-  launch_server.sh            start vLLM in single, tp2, or pp2 mode
+  start_ray.sh                start a Ray head, join a worker, or stop the local container
+  cluster_runtime_fingerprint.py discover Ray GPU nodes and verify shared runtime settings
+  launch_server.sh            start vLLM with the selected tensor and pipeline sizes
   hardware_smoke.sh           15-minute end-to-end single-node pipeline check
   ray_allreduce_bench.sh      no-SSH Ray/NCCL all-reduce check (RDMA gate)
   interconnect_extra_bench.sh no-SSH all-reduce + send/recv microbench
@@ -227,7 +220,7 @@ plotting/
   plot_interconnect.py        all-reduce and send/recv latency/bandwidth by transport
 docs/
   campaign-runbook.md        end-to-end setup, preflight, and full campaign
-  cluster-setup.md            two-node RDMA setup and pre-flight, in order
+  cluster-setup.md            Ray cluster setup and local network requirements
 tests/                        standard-library regression tests for release paths
 requirements.txt              Python client and plotting dependencies
 requirements.lock             exact direct and transitive release environment
@@ -496,19 +489,11 @@ Do not put an arbitrary `SERVING_FINGERPRINT` in `.env` to satisfy the full
 config. It must be the SHA-256 hash of the server's actual launch policy;
 `run_models.sh` computes and forwards it together with the pinned revisions.
 
-Topology values come from `CLUSTER_CONFIG`. The loader identifies the local
-node by matching `hostname -s` to one YAML entry. It derives the head and worker
-addresses, local interface list, socket interface variables, and Ray port.
-`DIYA_*`, `HOEDUS_*`, and conflicting `CX_IFACE` or IP overrides fail with a
-migration message. The canonical topology digest must match on both systems.
-The local YAML paths may differ.
-
-`configs/cluster.yaml` is the default topology file.
-`configs/cluster.example.yaml` contains documentation-only hostnames and
-reserved IPv4 ranges. Set `CLUSTER_CONFIG` to use another topology file. The
-RDMA setup and verification sequence is in
-[docs/cluster-setup.md](docs/cluster-setup.md). The per-device RDMA perftest
-matrix runs from the standalone `perftest-suite-dgx-spark-cluster` repository.
+Ray supplies node membership. Workers join the selected head using its
+`host:port` address. Set `RAY_NODE_IP` to select each host's local IPv4 address
+on multihomed networks. `CX_IFACE`, `NCCL_SOCKET_IFNAME`, and
+`GLOO_SOCKET_IFNAME` optionally select local interfaces. See the
+[cluster setup guide](docs/cluster-setup.md).
 
 ## Running Single-Node Benchmarks
 
@@ -604,34 +589,41 @@ The benchmark log prints `point=<value>` for the x-axis load value being
 measured. In `closed` mode, `point` is the fixed concurrency. In `open` mode,
 `point` is the target `qps`.
 
-## Running Dual-Node Benchmarks
+## Running Distributed Benchmarks
 
-The dual-node scripts use the head and worker roles and per-node interface
-assignments from `CLUSTER_CONFIG`.
-
-1. Verify configured addresses, routes, peer reachability, and RDMA mappings on
-   both nodes:
+A DGX Spark Ray cluster can contain one head and any number of workers. Start
+the head and join each worker from its own host.
 
 ```bash
-scripts/verify_connectx.sh
+# Head. Replace the example with its reachable IPv4 address.
+RAY_NODE_IP=192.0.2.10 scripts/start_ray.sh head
+
+# Each worker
+scripts/start_ray.sh worker 192.0.2.10:6379
 ```
 
-2. Start Ray on the head node:
+Separate head addresses allow independent clusters on disjoint hosts. See the
+[four-host example](docs/cluster-setup.md#run-two-clusters-concurrently).
+Use `CAMPAIGN_CONFIGS=single` for a head-only Ray campaign, or
+`SINGLE_NODE_ONLY=1` for a standalone campaign.
+
+The labels `tpN`, `ppN`, and `tpNppM` set vLLM's tensor and pipeline
+parallel sizes. For example, `tp2pp2` passes `--tensor-parallel-size 2` and
+`--pipeline-parallel-size 2` and requires four live Ray GPU nodes. A campaign
+requires exactly TP × PP Ray GPU nodes for every distributed configuration.
+Add the labels to the relevant model entries in `configs/models.yaml` or
+select a custom matrix with `MODELS_YAML`. For example, with a matrix that
+contains `tp4` and `pp4`:
 
 ```bash
-scripts/start_ray.sh head
-```
-
-3. Start Ray on the worker node:
-
-```bash
-scripts/start_ray.sh worker
+MODELS_YAML=/path/to/four-spark-models.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
+  PLAN_ONLY=1 scripts/run_job.sh
 ```
 
 `DROP_CACHES=1` is unsupported. Ray startup performs no host-wide cache flush.
 
 Direct `run_models.sh` launches acquire each selected pinned snapshot on the
-head before launch and mirror it to the worker for tp2/pp2. Set `MODEL_LABELS`
+head before launch and mirror it to every worker for distributed configurations. Set `MODEL_LABELS`
 to select a subset for manual launches.
 `run_job.sh` acquires once per model group, mirrors when needed, and applies
 the campaign purge policy.
@@ -667,7 +659,7 @@ CONCURRENCIES="1 4 8 16 32 64" scripts/run_models.sh pp2
 scripts/start_ray.sh stop
 ```
 
-For `tp2` and `pp2` the launcher runs a preflight over the Ray cluster before
+For distributed configurations the launcher runs a preflight over the Ray cluster before
 starting `vllm serve`: it reads free memory on every node and fails fast if any
 node is below `GPU_UTIL x total`, which is the same bound vLLM enforces per
 worker at startup (on Grace unified memory, CUDA free memory tracks the host's
@@ -683,18 +675,17 @@ page cache does not recover that memory. Stop the Ray container
 (`scripts/start_ray.sh stop`) and ask the sysadmin to inspect the node and
 perform any required UVM module reload or reboot before restarting Ray.
 
-Before any dual model is loaded, `run_models.sh` pins one inspection task to
+Before distributed serving, `run_models.sh` pins one inspection task to
 each Ray node with a 90-second deadline. It requires identical declared image
 digests; Python, Ray, vLLM, PyTorch, and CUDA versions; normalized `pip freeze`
 hashes; NCCL/Gloo/offline/compile environment; GPU model, compute capability,
 driver; and GPU clock caps. The NVIDIA GB10 reports its software power limit as
 `N/A`, so the preflight records that value and compares the exposed maximum
 and application graphics clocks instead of claiming a power-limit check that
-the platform cannot provide. The canonical facts are hashed into every dual
-serving fingerprint, preventing a restarted cluster with different transitive
-packages or worker policy from being resumed into an older curve.
+the platform cannot provide. The distributed serving fingerprint includes live Ray node IDs and the
+canonical runtime facts. A Ray restart changes membership identity.
 
-Run the no-SSH Ray/NCCL interconnect microbenchmark from the head while both
+Run the no-SSH Ray/NCCL interconnect microbenchmark from the head while all participating
 GPUs are idle. Its completed CSV is written atomically beside the serving
 results and is keyed to the exact cluster runtime and benchmark source:
 
@@ -712,9 +703,9 @@ either threshold is missed. A campaign run over the TCP fallback must set
 `ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8` and `ALLREDUCE_MAX_8B_LATENCY_S=0.005`
 explicitly. Both values are included in the artifact fingerprint.
 
-`scripts/interconnect_extra_bench.sh` adds the point-to-point send/recv
-primitive that pipeline parallelism uses, and labels each row with the
-transport NCCL actually selected. `plotting/plot_interconnect.py` draws both
+`scripts/interconnect_extra_bench.sh` measures all-reduce and point-to-point
+send/recv between the head and first worker in address order. Each row records
+the observed NCCL transport. `plotting/plot_interconnect.py` draws both
 primitives by transport.
 
 ## Benchmarking Multiple Models
@@ -722,7 +713,7 @@ primitives by transport.
 To characterize several models, list them in `configs/models.yaml` and drive them
 with `scripts/run_models.sh`. Each entry names a Hugging Face model, a short
 `label` used to tag results and plots, the serving configs to run it under
-(`single`, `tp2`, `pp2`), and `revision`, plus optional `max_model_len`,
+(`single`, `tpN`, `ppN`, or `tpNppM`), and `revision`, plus optional `max_model_len`,
 `quant`, `tokenizer`, `tokenizer_revision`, and `trust_remote_code`. The
 shipped paper matrix pins every active model to an
 immutable commit. `gpu_util_default` in `configs/models.yaml` sets the run-wide
@@ -741,15 +732,14 @@ concurrent processes. Per-model `gpu_util` settings are rejected. Set `GPU_UTIL`
 when a campaign needs a different shared target.
 The tokenizer id and revision are passed to both vLLM and the client so exact
 token-ID prompts match the served tokenizer. A model whose weights plus KV
-cache do not fit on one GB10 must omit `single` and use the dual-node configs,
-which pool two nodes over ConnectX for roughly twice the memory (a 70B model in
-bf16 is dual-only).
+cache exceed one GB10 requires a distributed configuration supported by
+the checkpoint.
 
 `run_models.sh` takes one serving config at a time. It selects the models that
 request that config and checks host cache access before loading the pinned
 tokenizer. Single-node launches can download a pinned model revision through
-vLLM. Dual-node launches require the pinned snapshot on both nodes and perform
-a final cache check before distributed serving. Each path tears down any stale
+vLLM. Distributed launches check the pinned snapshot on every serving node before
+starting vLLM. Each path tears down any stale
 server before launch. Readiness requires both the expected `/v1/models` id and a strict
 streaming probe with delta token IDs, matching final usage,
 `finish_reason: length`, and `[DONE]`; an old or merely HTTP-ready server cannot
@@ -777,7 +767,7 @@ CONCURRENCIES="1 4 8 16 32 64" scripts/run_models.sh single
 # Dual-node models. Start Ray on both nodes first; run_models.sh then cycles
 # only the vLLM serve process between models and leaves the Ray cluster up.
 scripts/start_ray.sh head
-scripts/start_ray.sh worker
+scripts/start_ray.sh worker 192.0.2.10:6379
 # Each node has its own HF cache, and the worker cannot reach huggingface.co.
 # run_models.sh acquires on the selected head and mirrors to the worker.
 CANARY_ONLY=1 scripts/run_models.sh tp2         # validate every distributed launch
@@ -805,7 +795,7 @@ scripts/run_models.sh single --skip-done       # or SKIP_DONE=1
 ### Solo campaign
 
 Set `SINGLE_NODE_ONLY=1` to run the serial preflight and campaign on the local
-host without loading `CLUSTER_CONFIG` or starting or querying Ray. The serving
+host without starting or querying Ray. The serving
 container uses a `-solo` name suffix and the benchmark client uses
 `127.0.0.1`. Local GPU, cache, model, power, metrics, and quality checks remain
 active. Dual-only ConnectX and interconnect stages report `SKIP`.
@@ -832,7 +822,7 @@ Solo resume identity includes the local hostname, one-GPU runtime facts,
 standalone serving choice, workload inputs, and selected model/config grid.
 Resume the same `OUT_DIR` on the same host with matching inputs. A solo
 campaign writes `results/inputs/local_execution.json` and a schema-version-3
-manifest. Dual campaigns retain their existing cluster topology inputs.
+manifest. Ray campaigns record the live cluster runtime fingerprint.
 
 Each repeat/concurrency measurement is handled independently. If a point
 fails, `run_all.sh` records its model, revision, node scope, concurrency,
@@ -887,16 +877,16 @@ export OUT_DIR=results/rdma-v4-paper-2026-11-12
 PLAN_ONLY=1 scripts/run_job.sh
 ```
 
-The default plan has 17 model groups and 47 model/configuration pairs. Six
-concurrencies and three replicates schedule 141 server launches and 846
+The default plan has 16 model groups and 44 model/configuration pairs. Six
+concurrencies and three replicates schedule 132 server launches and 846
 measurement windows. Each scheduled phase has a 750-second minimum: 120 seconds
 of warmup, 600 seconds of measurement, and 30 seconds of cooldown. The total is
-176.25 hours before automatic extensions, downloads, canaries, and model
+165 hours before automatic extensions, downloads, canaries, and model
 startup. Of the windows, 594 use dual-node configurations. The minimum
 accelerator use is 300 GB10-hours across the participating nodes. Start Ray on
 the YAML-selected head and worker, then run this on the selected head inside
 `tmux`, using the same `OUT_DIR`.
-`scripts/connectx_env.sh` loads the topology and defaults to RDMA with NCCL
+`scripts/connectx_env.sh` loads local runtime settings and defaults to RDMA with NCCL
 transport logging:
 
 ```bash
@@ -904,18 +894,18 @@ scripts/run_job.sh
 ```
 
 The job revalidates the clean commit and locked Python environment, records
-`client_environment.json`, checks the Ray cluster, idle GPUs, and two-node
-runtime identity, and records the Ray all-reduce gate and the send/recv
-microbenchmark while the GPUs are idle. It then works through
+`client_environment.json` and checks Ray membership, the runtime, and GPU
+availability. Distributed campaigns run the cluster-wide all-reduce gate and
+the pairwise interconnect diagnostic with idle GPUs. It then works through
 `configs/models.yaml` one model at a time:
 
 1. **acquire** the current model group's pinned snapshot on the head with
    `predownload.sh` for its selected labels, immediately before its canary or
    measurement runs;
-2. **mirror** the snapshot to the worker cache if the model runs tp2/pp2;
+2. **mirror** the snapshot to each worker cache for distributed runs;
 3. **measure** every config it lists in 3 replicates, rotating the config
    order between replicates (see below);
-4. **purge** the snapshot, and vLLM's compile cache, from both nodes.
+4. **purge** the snapshot and vLLM compile cache from each participating host.
 
 With `MODELS_ONDISK` unset or `0` and the default `PURGE_WEIGHTS=1`, peak
 per-node cache use is the largest selected snapshot, about 163 GB for
@@ -929,7 +919,7 @@ the head using the same pinned-snapshot step for single- and dual-node runs,
 mirrors it to the worker when needed, launches it once under every config with
 the strict stream contract and the client tokenizer preflight, and purges it
 again in JIT mode. It collects every failure and stops the job before any
-measurement if one failed. The default pass launches each of the 47 model/configuration pairs
+measurement if one failed. The default pass launches each of the 44 model/configuration pairs
 once. It is skipped automatically after success for the same commit, matrix,
 image, and network policy. `STOP_AFTER_CANARY=1 scripts/run_job.sh` runs the
 canary pass and exits before measurements. Run it after changing the image or
@@ -1043,7 +1033,7 @@ engine keeps waiting are deadlocked, not slow.
 `CACHE_PREFLIGHT=1` is the default; keep the local revision check enabled for
 full runs. The wrapper also honors launcher and network variables from the
 Configuration section, including `HF_TOKEN`, `HF_CACHE`, `VLLM_IMAGE`,
-`VLLM_CONTAINER`, `CLUSTER_CONFIG`, and the NCCL transport
+`VLLM_CONTAINER` and the NCCL transport
 settings. The wrapper clears model-specific launch
 overrides before applying each matrix entry, so an unrelated `QUANT`,
 `TOKENIZER`, or `TRUST_REMOTE_CODE` value in `.env` cannot leak into the next
@@ -1152,7 +1142,7 @@ large share of their per-token time) and the overlap with the PMBS26 baseline:
 # On both nodes: restart Ray with the TCP fallback.
 scripts/start_ray.sh stop
 NCCL_IB_DISABLE=1 scripts/start_ray.sh head
-# Run the same worker command on the configured worker.
+NCCL_IB_DISABLE=1 scripts/start_ray.sh worker 192.0.2.10:6379  # on each worker
 # On the selected head: same harness, TCP all-reduce thresholds, subset matrix.
 NCCL_IB_DISABLE=1 ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8 ALLREDUCE_MAX_8B_LATENCY_S=0.005 \
   OUT_DIR=results/tcp-ablation-2026-11-12 \
@@ -1310,11 +1300,9 @@ The reliability and energy figures use these definitions:
   requests that began during warmup and is therefore not used as that numerator.
   This is a windowing/backlog indicator, not the server dropping requests, and
   the panels are separated so the two are never conflated.
-- The energy figure marks each dual-node (`tp2`, `pp2`) point whose row records
-  `power_nodes < 2` (or predates that column) with an `x` and prints a footnote:
-  that point's power covers the head node's GB10 only, so per-token energy is a
-  lower bound and tokens/W an upper bound. Points with `power_nodes = 2` carry
-  both nodes' draw and compare cleanly against single-node numbers.
+- The energy figure marks distributed points whose power samples cover fewer
+  than TP × PP nodes. Energy per token is a lower bound and tokens per watt is
+  an upper bound for those points.
 
 Before drawing anything, the script prints a short data-quality report: per
 configuration it lists the number of points, the measurement window(s) used,
@@ -1399,16 +1387,11 @@ Aggregate metrics:
   `kv_cache_usage_*`, `requests_running_*`, and `requests_waiting_*` columns.
   The scraper accepts both `vllm:kv_cache_usage_perc` and the older
   `vllm:gpu_cache_usage_perc` metric name.
-- Energy: when enabled, power samples over the same logical window produce
-  `mean_power_w`, `energy_per_token_j`, and `tokens_per_watt`. On dual-node
-  runs, `scripts/run_all.sh` additionally samples the worker's GPU through a
-  Ray actor pinned to `node:<worker ip>` inside the serving container (there is
-  no SSH path head to worker); `mean_power_w` then totals both nodes,
-  `mean_power_w_head`/`mean_power_w_worker` carry the split, and `power_nodes`
-  records coverage (a tp2/pp2 row with `power_nodes=1` means the worker sampler
-  failed and that row's energy is a head-only lower bound; the plots mark that
-  point automatically). `power_scope` records what the backend covers;
-  for `nvidia_smi` it is `gpu_devices`, not whole-node or wall power. Power is
+- Energy: power samples from the measurement window produce `mean_power_w`,
+  `energy_per_token_j`, and `tokens_per_watt`. The head samples locally and
+  Ray pins one sampler to each worker. `mean_power_w_worker` sums worker power
+  and `mean_power_w` sums the head and workers. `power_nodes` records
+  coverage. The GPU power scope for `nvidia_smi` is `gpu_devices`. Power is
   linearly interpolated at both window boundaries and trapezoidally integrated;
   `mean_power_w` is that window energy divided by its duration.
 
@@ -1529,15 +1512,10 @@ reports the GPU device/board telemetry domain, not whole-GB10-module,
 whole-node, system, or wall power. The index records this as
 `power_scope=gpu_devices`, and plots label it as GPU energy.
 
-For dual-node runs, a local sampler only sees the head node's GPU, so
-`scripts/run_all.sh` (for `tp2`/`pp2` labels) also passes
-`--worker-power-container`/`--worker-power-node-ip` and samples the worker's GPU
-through a Ray actor, totaling both nodes into `mean_power_w` with `power_nodes=2`
-marking full coverage (see Metric Semantics for the mechanism). The general
-harness can describe a head-only result when a worker sampler fails; the
-shipped full config is stricter: `require_power_data: true` rejects the point
-instead of writing it unless a single run has one node and a tp2/pp2 run has
-both nodes with positive, dense samples bracketing the full window. It likewise sets
+For distributed runs, `scripts/run_all.sh` discovers and samples every Ray GPU
+worker. One launch uses TP × PP nodes. With `require_power_data: true`, a
+point requires positive power and dense samples from every serving node.
+The full workload also sets
 `require_vllm_metrics_data: true`, so missing request-running/waiting, KV-usage,
 prompt/generation-token, or preemption samples; a scrape gap over five seconds;
 an incomplete counter span; or a non-advancing generation counter while the
@@ -1623,7 +1601,7 @@ log and does not gate a result.
 - Docker cannot access the GPU: verify `docker run --gpus all ... nvidia-smi`
   works with your container runtime.
 - Dual-node launch says Ray is not active: run `scripts/start_ray.sh head` on
-  the head node and `scripts/start_ray.sh worker` on the worker node, then check
+  the head and `scripts/start_ray.sh worker <head-address>:6379` on each worker, then check
   `docker exec vllm-spark ray status`.
 - `tp2`/`pp2` launch dies with `HFValidationError: Repo id must be in the form
   ...` quoting a `/hf-cache/hub/...` path, raised by a
@@ -1650,7 +1628,7 @@ log and does not gate a result.
 - `tp2`/`pp2` launch passes the cache preflight but hangs during model load
   with no engine output: NCCL cannot finish the RDMA handshake. Run
   `ibdev2netdev` on both nodes and confirm one UP device per port. Run
-  `scripts/verify_connectx.sh` and confirm per-subnet latency under 2 ms.
+  `scripts/verify_connectx.sh` and check routing between the Ray node addresses.
   Restart Ray with `NCCL_DEBUG=INFO` and read the `NET/IB : Using ...` line
   in the launcher output to see which devices NCCL selected. Set
   `NCCL_IB_HCA` to the full device list when some are missing.
@@ -1675,8 +1653,8 @@ log and does not gate a result.
   `0.80`; set a lower `GPU_UTIL` for the campaign or lower `gpu_util_default`
   in `configs/models.yaml` for a persistent change.
 - Dual-node performance looks like management-network traffic: run
-  `scripts/verify_connectx.sh` on each host, check the declared rail routes in
-  `CLUSTER_CONFIG`, and watch interface byte counters during a `tp2` run.
+  `scripts/verify_connectx.sh` on each host, check the routes between the Ray node addresses,
+  and watch interface byte counters during a distributed run.
 - No energy figure is generated: rerun with a non-`none` power backend. The
   plotting script skips energy when the index has no power columns.
 - `plot_results.py` reports `Expected N fields` (and the schema versions match):
@@ -1693,7 +1671,7 @@ log and does not gate a result.
   measured as RDMA. Check `ibdev2netdev` on both nodes and the
   `NET/IB : Using` line in the server log, then restart Ray. A warning about
   missing NCCL channel lines means Ray was started without `NCCL_DEBUG=INFO`
-  (restart Ray on both nodes without overriding `NCCL_DEBUG`).
+  (restart Ray on each host with `NCCL_DEBUG=INFO`).
 - `purge` refuses with `serving processes still running`: a vLLM server or
   Ray serving worker is still alive on that node. Stop it
   (`docker exec vllm-spark pkill -f 'vllm serve'`) and rerun
