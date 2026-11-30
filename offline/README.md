@@ -128,11 +128,11 @@ rsync -avP --partial "$BUNDLE_DIR/" /media/external-drive/offline-bundle/
 ```
 
 Each target node requires Docker, Python 3.12, `tar`, `sha256sum`, and the
-compression tool named by the image archive (`zstd` or `gzip`). Run the
-installer from the copied bundle directory:
+compression tool named by the image archive (`zstd` or `gzip`). Run the copy of
+`install_offline.sh` beside `SHA256SUMS` in the transferred bundle.
 
 ```bash
-./install_offline.sh
+/media/external-drive/offline-bundle/install_offline.sh
 ```
 
 The installer checks checksums, host architecture, and Python major and minor

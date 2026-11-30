@@ -9,7 +9,11 @@ command -v docker >/dev/null 2>&1 || { echo "[offline] docker is required" >&2; 
 command -v python3 >/dev/null 2>&1 || { echo "[offline] python3 is required" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { echo "[offline] tar is required" >&2; exit 1; }
 command -v sha256sum >/dev/null 2>&1 || { echo "[offline] sha256sum is required" >&2; exit 1; }
-[[ -f SHA256SUMS ]] || { echo "[offline] SHA256SUMS is missing" >&2; exit 1; }
+if [[ ! -f SHA256SUMS ]]; then
+  printf '[offline] SHA256SUMS is missing from %s\n' "$BUNDLE_DIR" >&2
+  echo '[offline] Copy the complete output of build_bundle.sh and run its install_offline.sh.' >&2
+  exit 1
+fi
 [[ -f BUNDLE_INFO ]] || { echo "[offline] BUNDLE_INFO is missing" >&2; exit 1; }
 
 echo "[offline] verifying checksums"
