@@ -50,7 +50,7 @@ if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
   fi
   PURGE_WORKER=0
 else
-  validate_execution_environment "$HEAD_IP" "model cache cleanup role" 0 || exit 1
+  validate_execution_environment "model cache cleanup role" 0 || exit 1
 fi
 acquire_resource_lock || exit 1
 if [[ -z "${MODEL_LABELS// /}" && "$PURGE_CACHE_GARBAGE" != "1" && "$PURGE_COMPILE_CACHE" != "1" ]]; then
@@ -110,24 +110,25 @@ if [[ "$PURGE_WORKER" == "1" ]]; then
     echo "[purge] PURGE_WORKER=1 needs the Ray cluster; start it or set PURGE_WORKER=0" >&2
     exit 1
   fi
-  args+=(--worker "$WORKER_IP")
+  runtime_facts="$(collect_ray_runtime "${RAY_CLUSTER_NODE_COUNT:-0}")" || exit 1
+  load_ray_runtime "$runtime_facts" || exit 1
+  for worker_ip in $RAY_WORKER_IPS; do
+    args+=(--worker "$worker_ip")
+  done
 fi
 
 worker_scope=auto
 [[ "$SINGLE_NODE_ONLY" == "1" ]] && worker_scope=none
 if [[ "$PURGE_WORKER" == "1" ]]; then
-  wait_for_resources_idle required || exit 1
+  wait_for_resources_idle auto || exit 1
 else
   wait_for_resources_idle "$worker_scope" || exit 1
 fi
 
 echo "[purge] ${#REPOS[@]} repo(s) for '${MODEL_LABELS:-none}'" \
-     "(worker: $([[ "$PURGE_WORKER" == "1" ]] && echo "$WORKER_IP" || echo no))"
+     "(worker: $([[ "$PURGE_WORKER" == "1" ]] && echo "${RAY_WORKER_IPS:-none}" || echo no))"
 if [[ "$ray_up" == "1" ]]; then
-  validate_execution_environment "$HEAD_IP" "model cache cleanup role" || exit 1
-  if [[ "$PURGE_WORKER" == "1" ]]; then
-    validate_cluster_runtime || exit 1
-  fi
+  validate_execution_environment "model cache cleanup role" 0 || exit 1
   docker cp "$HERE/purge_model_cache_container.py" \
     "$VLLM_CONTAINER":/tmp/purge_model_cache_container.py
   docker exec -e HF_HOME=/hf-cache -e HF_HUB_CACHE=/hf-cache/hub \
@@ -136,7 +137,7 @@ if [[ "$ray_up" == "1" ]]; then
     "$VLLM_CONTAINER" \
     python3 -u /tmp/purge_model_cache_container.py "${args[@]}" "${REPOS[@]}"
 else
-  validate_execution_environment "${HEAD_IP:-}" "model cache cleanup role" || exit 1
+  validate_execution_environment "model cache cleanup role" 0 || exit 1
   docker run --rm -i -e HF_HOME=/hf-cache -e HF_HUB_CACHE=/hf-cache/hub \
     -e HF_MODULES_CACHE=/hf-cache/modules \
     -e HF_HUB_DISABLE_SHARED_BLOBS="$HF_HUB_DISABLE_SHARED_BLOBS" \

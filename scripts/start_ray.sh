@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Start Ray inside the vLLM container using the selected topology node.
-#   scripts/start_ray.sh head     # defaults to configs/cluster.yaml
-#   scripts/start_ray.sh worker
-#   CLUSTER_CONFIG=/path/cluster.yaml scripts/start_ray.sh head  # override
-#   Either:    scripts/start_ray.sh stop
+# Start a Ray head or join one worker inside the vLLM container.
+#   scripts/start_ray.sh head
+#   scripts/start_ray.sh worker <head-address>:6379
+#   scripts/start_ray.sh stop
 # Ray runs inside the vLLM container at the version pinned by RAY_VERSION and
 # scripts/ray-runtime-constraints.txt. The constraints file pins its dependencies
-# on both nodes.
+# on every node.
 #
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,21 +15,31 @@ reject_solo_execution "Ray cluster management" || exit 2
 ROLE="${1:-head}"
 TORCHINDUCTOR_AUTOGRAD_CACHE="${TORCHINDUCTOR_AUTOGRAD_CACHE:-0}"
 case "$ROLE" in
-  head)
-    if [[ "$LOCAL_NODE_ID" != "$HEAD_NODE_ID" ]]; then
-      echo "[ray] local node $LOCAL_NODE_ID is the configured worker, not the head" >&2
-      exit 2
-    fi
+  head|stop)
+    (( $# <= 1 )) || exit 2
     ;;
   worker)
-    if [[ "$LOCAL_NODE_ID" != "$WORKER_NODE_ID" ]]; then
-      echo "[ray] local node $LOCAL_NODE_ID is the configured head, not the worker" >&2
+    RAY_ADDRESS="${2:-${RAY_ADDRESS:-}}"
+    if (( $# > 2 )) || [[ ! "$RAY_ADDRESS" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*:([0-9]{1,5})$ ]] ||
+        (( 10#${BASH_REMATCH[1]} < 1 || 10#${BASH_REMATCH[1]} > 65535 )); then
+      echo "[ray] worker requires a head address in host:port form" >&2
       exit 2
     fi
     ;;
-  stop) ;;
-  *) echo "usage: start_ray.sh [head|worker|stop]"; exit 1 ;;
+  *) echo "usage: start_ray.sh [head|worker <head-address>:6379|stop]" >&2; exit 2 ;;
 esac
+RAY_PORT="${RAY_PORT:-6379}"
+if [[ "$ROLE" != stop ]]; then
+  if [[ ! "$RAY_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$RAY_PORT < 1 || 10#$RAY_PORT > 65535 )); then
+    echo "[ray] RAY_PORT must be in [1, 65535]" >&2
+    exit 2
+  fi
+  if [[ -n "${RAY_NODE_IP:-}" ]] &&
+      ! ip -4 -o addr show | awk '{ split($4, address, "/"); print address[1] }' | grep -Fx "$RAY_NODE_IP" >/dev/null; then
+    echo "[ray] RAY_NODE_IP must be an IPv4 address assigned to this host" >&2
+    exit 2
+  fi
+fi
 acquire_resource_lock || exit 1
 if [[ "$ROLE" == "stop" ]]; then
   wait_for_resources_idle auto serving || exit 1
@@ -39,7 +48,7 @@ else
 fi
 
 # Some nvcr.io/nvidia/vllm tags do not bundle Ray. Install the same locked
-# runtime on both nodes. A Ray version change requires a matching constraints
+# runtime on every node. A Ray version change requires a matching constraints
 # file update.
 RAY_CONSTRAINTS="$HERE/ray-runtime-constraints.txt"
 LOCKED_RAY_VERSION="$(awk -F '==' '$1 == "ray" { print $2; exit }' "$RAY_CONSTRAINTS")"
@@ -51,10 +60,8 @@ fi
 RAY_SETUP="pip install -q --constraint /tmp/ray-runtime-constraints.txt 'ray[default]==$RAY_VERSION'"
 
 docker_common=( --name "$VLLM_CONTAINER" --gpus all --network host --ipc=host --cap-add=IPC_LOCK --ulimit memlock=-1:-1
-  -e NCCL_SOCKET_IFNAME="$CX_IFACE" -e GLOO_SOCKET_IFNAME="$CX_IFACE"
   -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG"
-  -e TOPOLOGY_SHA256="$TOPOLOGY_SHA256" -e LOCAL_NODE_ID="$LOCAL_NODE_ID"
-  -e NO_IFACE_MATCH="$NO_IFACE_MATCH"
+  -e BENCH_RAY_ROLE="$ROLE" -e BENCH_HOSTNAME="$LOCAL_HOSTNAME"
   -e NCCL_DEBUG_SUBSYS="$NCCL_DEBUG_SUBSYS"
   -e NCCL_IB_HCA="$NCCL_IB_HCA" -e NCCL_NET_PLUGIN="$NCCL_NET_PLUGIN"
   -e NCCL_IB_GID_INDEX="$NCCL_IB_GID_INDEX"
@@ -70,6 +77,8 @@ docker_common=( --name "$VLLM_CONTAINER" --gpus all --network host --ipc=host --
   --entrypoint /bin/bash
   -v "$HF_CACHE":/hf-cache
   -v "$RAY_CONSTRAINTS":/tmp/ray-runtime-constraints.txt:ro )
+if [[ -n "$NCCL_SOCKET_IFNAME" ]]; then docker_common+=( -e NCCL_SOCKET_IFNAME ); fi
+if [[ -n "$GLOO_SOCKET_IFNAME" ]]; then docker_common+=( -e GLOO_SOCKET_IFNAME ); fi
 if [[ -d /dev/infiniband ]]; then
   docker_common+=( --device=/dev/infiniband )
 fi
@@ -110,38 +119,56 @@ require_running() {
   printf '%s\n' "$status"
 }
 
-case "$ROLE" in
-  head)
-    validate_local_topology_links || exit 1
-    if [[ "$NCCL_IB_DISABLE" == "0" && ! -d /dev/infiniband ]]; then
-      echo "[ray] RDMA requires the host /dev/infiniband device directory" >&2
-      exit 1
-    fi
-    check_hf_cache_access
-    check_hf_cache_access_in_image
-    echo "[ray] head node $LOCAL_NODE_ID on $LOCAL_IP:$RAY_PORT over $CX_IFACE"
-    docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
-    docker run -d "${docker_common[@]}" -e VLLM_HOST_IP="$LOCAL_IP" "$VLLM_IMAGE" \
-      -lc "$RAY_SETUP && umask 0002 && ray start --head --node-ip-address=$LOCAL_IP --port=$RAY_PORT --block"
-    ;;
-  worker)
-    validate_local_topology_links || exit 1
-    if [[ "$NCCL_IB_DISABLE" == "0" && ! -d /dev/infiniband ]]; then
-      echo "[ray] RDMA requires the host /dev/infiniband device directory" >&2
-      exit 1
-    fi
-    check_hf_cache_access
-    check_hf_cache_access_in_image
-    echo "[ray] worker node $LOCAL_NODE_ID on $LOCAL_IP joining $HEAD_IP:$RAY_PORT over $CX_IFACE"
-    docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
-    docker run -d "${docker_common[@]}" -e VLLM_HOST_IP="$LOCAL_IP" "$VLLM_IMAGE" \
-      -lc "$RAY_SETUP && umask 0002 && ray start --address=$HEAD_IP:$RAY_PORT --node-ip-address=$LOCAL_IP --block"
-    ;;
-  stop)
-    docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
-    echo "[ray] container removed"
-    exit 0
-    ;;
-esac
+if [[ "$ROLE" == "stop" ]]; then
+  docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
+  echo "[ray] container removed"
+  exit 0
+fi
 
+validate_local_network || exit 1
+if [[ "$NCCL_IB_DISABLE" == "0" && ! -d /dev/infiniband ]]; then
+  echo "[ray] RDMA requires the host /dev/infiniband device directory" >&2
+  exit 1
+fi
+check_hf_cache_access
+check_hf_cache_access_in_image
+
+ray_arguments=(--head "--port=$RAY_PORT")
+if [[ "$ROLE" == "worker" ]]; then
+  ray_arguments=("--address=$RAY_ADDRESS")
+fi
+if [[ -z "${RAY_NODE_IP:-}" && ( "$ROLE" == "worker" || -n "$CX_IFACE" ) ]]; then
+  if [[ "$ROLE" == "worker" ]]; then
+    head_ipv4="$(getent ahostsv4 "${RAY_ADDRESS%:*}" | awk 'NR==1 {print $1}')" || exit 1
+    if [[ -z "$head_ipv4" ]]; then
+      echo "[ray] could not resolve ${RAY_ADDRESS%:*} to an IPv4 address" >&2
+      exit 1
+    fi
+    RAY_NODE_IP="$(ip -4 route get "$head_ipv4" | awk '{for (field=1; field<NF; field++) if ($field=="src") {print $(field+1); exit}}')" || {
+      echo "[ray] no IPv4 route to $head_ipv4; check the route or set RAY_NODE_IP" >&2
+      exit 1
+    }
+  else
+    RAY_NODE_IP="$(ip -4 -o addr show dev "${CX_IFACE%%,*}" | awk 'NR==1 {split($4, address, "/"); print address[1]}')"
+  fi
+  if [[ -z "$RAY_NODE_IP" ]]; then
+    echo "[ray] could not determine the local address; set RAY_NODE_IP" >&2
+    exit 1
+  fi
+fi
+if [[ "$VLLM_IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]] &&
+    image_runtime_digest="$(docker image inspect --format '{{json .}}' "$VLLM_IMAGE" \
+      | python3 "$HERE/ray_image_fingerprint.py" "$VLLM_IMAGE")"; then
+  docker_common+=( -e BENCH_VLLM_IMAGE_RUNTIME_DIGEST="$image_runtime_digest" )
+fi
+docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
+docker run -d "${docker_common[@]}" -e VLLM_HOST_IP="${RAY_NODE_IP:-}" "$VLLM_IMAGE" \
+  -lc "$RAY_SETUP"' && umask 0002
+    if [[ -z "$VLLM_HOST_IP" ]]; then
+      export VLLM_HOST_IP="$(python3 -c "import ray; print(ray.util.get_node_ip_address())")"
+    fi
+    printf "[ray] local address %s
+" "$VLLM_HOST_IP"
+    exec ray start --node-ip-address="$VLLM_HOST_IP" --block "$@"
+  ' -- "${ray_arguments[@]}"
 require_running

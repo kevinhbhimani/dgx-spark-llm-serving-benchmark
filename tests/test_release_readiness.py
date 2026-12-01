@@ -540,6 +540,81 @@ class ServingPolicyTests(unittest.TestCase):
             loaded_policy, _ = _load_serving_policy(str(path), config)
             self.assertEqual(loaded_policy, policy)
 
+    def test_ray_policy_validates_node_identity_and_image_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            policy = self.make_policy()
+            head_ip = "192.0.2.10"
+            policy.update({
+                "schema": "serving-v4",
+                "config": "tp2pp2",
+                "connectx_iface": "",
+                "head_ip": head_ip,
+                "nccl_ib_hca": "",
+                "nccl_ib_gid_index": "",
+                "nccl_net_plugin": "",
+                "max_num_seqs": "",
+                "flashinfer_autotune": "0",
+                "runtime_scope": "ray-cluster",
+                "runtime_facts": [
+                    {
+                        "node_id": f"node-{index}",
+                        "node_ip": address,
+                        "declared_image": policy["image"],
+                        "ray": policy["ray_version"],
+                        "runtime_env": {
+                            "NCCL_SOCKET_IFNAME": "",
+                            "NCCL_IB_DISABLE": policy["nccl_ib_disable"],
+                            "NCCL_IB_HCA": "",
+                            "NCCL_IB_GID_INDEX": "",
+                            "NCCL_NET_PLUGIN": "",
+                        },
+                    }
+                    for index, address in enumerate(
+                        (head_ip, "192.0.2.11", "192.0.2.12", "192.0.2.13")
+                    )
+                ],
+            })
+            path = Path(temporary) / "serving_policy.json"
+            config = ExperimentConfig(
+                require_provenance=True, out_dir=temporary, config_label="tp2pp2",
+                model=policy["model"], model_revision=policy["revision"],
+                tokenizer=policy["tokenizer"], tokenizer_revision=policy["tokenizer_revision"],
+            )
+
+            def save_policy() -> None:
+                digest = hashlib.sha256(json.dumps(
+                    policy["runtime_facts"], sort_keys=True, separators=(",", ":"),
+                ).encode()).hexdigest()
+                policy.update(cluster_runtime=digest, runtime_facts_sha256=digest)
+                policy["serving_fingerprint"] = serving_policy_fingerprint(policy)
+                config.serving_fingerprint = policy["serving_fingerprint"]
+                path.write_text(json.dumps(policy), encoding="utf-8")
+
+            save_policy()
+            self.assertEqual(_load_serving_policy(str(path), config)[0], policy)
+            config_digest = "sha256:" + "a" * 64
+            manifest_digest = "sha256:" + "b" * 64
+            image_runtime_digest = "sha256:" + "c" * 64
+            policy["image"] = config_digest
+            for node in policy["runtime_facts"]:
+                node.update(declared_image=manifest_digest, image_runtime_digest=image_runtime_digest)
+            policy["runtime_facts"][0]["declared_image"] = config_digest
+            save_policy()
+            self.assertEqual(_load_serving_policy(str(path), config)[0], policy)
+            policy["runtime_facts"][3]["image_runtime_digest"] = "sha256:" + "d" * 64
+            save_policy()
+            with self.assertRaisesRegex(RuntimeError, "runtime policy differs"):
+                _load_serving_policy(str(path), config)
+            policy["runtime_facts"][3]["image_runtime_digest"] = image_runtime_digest
+            policy["runtime_facts"][3]["node_ip"] = head_ip
+            save_policy()
+            with self.assertRaisesRegex(RuntimeError, "distinct Ray node_ip"):
+                _load_serving_policy(str(path), config)
+            policy["runtime_facts"].pop()
+            save_policy()
+            with self.assertRaisesRegex(RuntimeError, "requires 4 Ray GPU node records"):
+                _load_serving_policy(str(path), config)
+
     def test_release_policy_file_is_mandatory(self):
         cfg = SimpleNamespace(require_provenance=True)
         with self.assertRaisesRegex(RuntimeError, "requires"):

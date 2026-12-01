@@ -71,12 +71,21 @@ class CampaignScheduleTests(unittest.TestCase):
                 self.assertEqual(
                     campaign_schedule.main([str(path), "3", "--labels", "zzz"]), 2)
 
+    def test_four_node_configs_rotate_without_changing_sizes(self) -> None:
+        models = [_entry("a", "org/a", ["pp4", "single", "tp2pp2", "tp4"])]
+        groups = campaign_schedule.build_groups(models, 2)
+        self.assertEqual(
+            groups[0]["steps"],
+            [(1, config, "a") for config in ("single", "tp4", "pp4", "tp2pp2")]
+            + [(2, config, "a") for config in ("tp4", "pp4", "tp2pp2", "single")],
+        )
+
     def test_shipped_matrix_launch_count(self):
         import yaml
         models = yaml.safe_load((ROOT / "configs/models.yaml").read_text())["models"]
         groups = campaign_schedule.build_groups(models, 3)
         curves = sum(len(entry["configs"]) for entry in models)
-        self.assertEqual(curves, 52)
+        self.assertEqual(curves, 44)
         self.assertEqual(sum(len(g["steps"]) for g in groups), curves * 3)
 
 

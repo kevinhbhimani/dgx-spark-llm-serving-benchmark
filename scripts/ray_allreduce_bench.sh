@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Two-node all-reduce microbenchmark through the Ray cluster (no SSH or MPI
+# Cluster-wide all-reduce microbenchmark through the Ray cluster (no SSH or MPI
 # needed); scripts/run_job.sh uses it as the RDMA gate. Run on the head node
-# with Ray up on both nodes (scripts/start_ray.sh head|worker) and NO model
+# with Ray up on each node and NO model
 # being served.
 #
 # Writes result CSVs under $OUT_DIR/results/ and diagnostic streams under
@@ -13,12 +13,6 @@ reject_solo_execution "all-reduce benchmarking" || exit 2
 source "$HERE/../utils/campaign_output.sh"
 campaign_resolve_out_dir
 campaign_reject_existing_implicit_out_dir || exit 1
-require_local_connectx_ip "$HEAD_IP" "all-reduce benchmark head role" || exit 1
-if [[ "${1:-}" == "--fingerprint-only" ]]; then
-  validate_local_topology_links >/dev/null || exit 1
-else
-  validate_local_topology_links || exit 1
-fi
 acquire_campaign_lock || exit 1
 
 PORT="${ALLREDUCE_PORT:-29517}"
@@ -49,22 +43,22 @@ then
   exit 2
 fi
 
-if [[ -z "${CLUSTER_RUNTIME_FINGERPRINT:-}" ]]; then
-  cluster_runtime_json="$(docker exec -i "$VLLM_CONTAINER" python3 - \
-    "$HEAD_IP" "$WORKER_IP" "$VLLM_IMAGE" "$RAY_VERSION" \
-    "$TOPOLOGY_SHA256" "$HEAD_NODE_ID" "$WORKER_NODE_ID" \
-    "$HEAD_CX_IFACE" "$WORKER_CX_IFACE" "$NO_IFACE_MATCH" \
-    < "$HERE/cluster_runtime_fingerprint.py")"
-  CLUSTER_RUNTIME_FINGERPRINT="$(printf '%s' "$cluster_runtime_json" \
-    | sha256sum | awk '{print $1}')"
+cluster_runtime_json="$(collect_ray_runtime "${RAY_CLUSTER_NODE_COUNT:-0}")"
+load_ray_runtime "$cluster_runtime_json" || exit 1
+if [[ -z "$RAY_WORKER_IPS" ]]; then
+  echo "[microbench] at least two Ray GPU nodes are required" >&2
+  exit 1
 fi
+observed_runtime_sha256="$(printf '%s' "$cluster_runtime_json" | sha256sum | awk '{print $1}')"
+if [[ -n "${CAMPAIGN_RAY_RUNTIME_SHA256:-}" && "$observed_runtime_sha256" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
+  echo "[microbench] Ray membership or runtime changed during the campaign" >&2
+  exit 1
+fi
+CLUSTER_RUNTIME_FINGERPRINT="$observed_runtime_sha256"
 SOURCE_FINGERPRINT="$(sha256sum "$HERE/ray_allreduce_bench.py" \
   "$HERE/ray_allreduce_bench.sh" | sha256sum | awk '{print $1}')"
 ARTIFACT_FINGERPRINT="$(printf '%s\n' "$CLUSTER_RUNTIME_FINGERPRINT" \
-  "$SOURCE_FINGERPRINT" "$PORT" "$TOPOLOGY_SHA256" "$NO_IFACE_MATCH" \
-  "$HEAD_CX_IFACE" "$WORKER_CX_IFACE" "$NCCL_IB_DISABLE" \
-  "${NCCL_IB_HCA:-}" "${NCCL_IB_GID_INDEX:-}" "${NCCL_NET_PLUGIN:-}" \
-  "$MIN_1G_BUSBW" "$MAX_8B_LATENCY" | sha256sum | awk '{print $1}')"
+  "$SOURCE_FINGERPRINT" "$PORT" "$NCCL_IB_DISABLE"   "$MIN_1G_BUSBW" "$MAX_8B_LATENCY" | sha256sum | awk '{print $1}')"
 if [[ "${1:-}" == "--fingerprint-only" ]]; then
   printf '%s\n' "$ARTIFACT_FINGERPRINT"
   exit 0
@@ -79,15 +73,13 @@ RAW="$CAMPAIGN_LOGS_DIR/$(basename "${RESULT%.csv}")_raw.log"
 DIAG="$CAMPAIGN_LOGS_DIR/$(basename "${RESULT%.csv}")_nccl.log"
 trap 'rm -f "$TMP"' EXIT
 docker exec -i \
-  -e NCCL_SOCKET_IFNAME="$HEAD_CX_IFACE" -e GLOO_SOCKET_IFNAME="$HEAD_CX_IFACE" \
   -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG" \
-  "$VLLM_CONTAINER" python3 -u - "$HEAD_IP" "$WORKER_IP" \
-  "$HEAD_CX_IFACE" "$WORKER_CX_IFACE" "$PORT" \
+  "$VLLM_CONTAINER" python3 -u - "$HEAD_IP $RAY_WORKER_IPS" "$PORT" \
   "$MIN_1G_BUSBW" "$MAX_8B_LATENCY" \
   < "$HERE/ray_allreduce_bench.py" 2> >(tee "$DIAG" >&2) | tee "$RAW"
 
 # Ray may print cluster messages on stdout; retain the raw stream but keep the
-# published CSV limited to data. The Python driver verifies both full sweeps.
+# published CSV limited to data. The Python driver verifies every rank sweep.
 grep -E '^(bytes,|[0-9]+,)' "$RAW" > "$TMP"
 validator_python="${PYTHON:-$HERE/../.venv/bin/python}"
 if [[ -z "${PYTHON:-}" && ! -x "$validator_python" ]]; then validator_python=python3; fi

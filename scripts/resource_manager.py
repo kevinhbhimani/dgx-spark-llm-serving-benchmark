@@ -138,36 +138,47 @@ def check_local(mode: str) -> int:
 
 
 def check_ray_nodes(
-    head_ip: str, worker_ip: str, mode: str, allow_missing_worker: bool
+    mode: str, expected_nodes: int | None
 ) -> int:
     try:
         import ray
 
         ray.init(address="auto", log_to_driver=False)
+        ray_nodes = ray.nodes()
         active_nodes = {
             node["NodeManagerAddress"]
-            for node in ray.nodes()
+            for node in ray_nodes
             if node.get("Alive") and node.get("NodeManagerAddress")
         }
-        required_nodes = {head_ip}
-        if not allow_missing_worker:
-            required_nodes.add(worker_ip)
-        missing = required_nodes - active_nodes
-        if missing:
+        if not active_nodes:
+            raise RuntimeError("Ray reports no active nodes")
+        gpu_count = sum(
+            node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
+            for node in ray_nodes
+        )
+        if expected_nodes is not None and (
+            gpu_count != expected_nodes if expected_nodes else gpu_count < 2
+        ):
             raise RuntimeError(
-                "Ray is missing required active node(s): " + ", ".join(sorted(missing))
+                f"Ray reports {gpu_count} GPU nodes; expected "
+                f"{expected_nodes or 'at least two'}"
             )
 
         inspect = ray.remote(num_cpus=0)(matching_processes)
-        processes_by_node: dict[str, list[str]] = {}
-        for node_ip in sorted(active_nodes):
-            processes_by_node[node_ip] = ray.get(
-                inspect.options(resources={f"node:{node_ip}": 0.001}).remote(mode),
-                timeout=30,
-            )
+        node_ips = sorted(active_nodes)
+        inspections = [
+            inspect.options(resources={f"node:{node_ip}": 0.001}).remote(mode)
+            for node_ip in node_ips
+        ]
+        try:
+            processes_by_node = dict(zip(node_ips, ray.get(inspections, timeout=30), strict=True))
+        except Exception:
+            for inspection in inspections:
+                ray.cancel(inspection, force=True)
+            raise
     except Exception as exc:  # Availability checks fail closed on Ray errors.
         print(
-            f"[resources] UNKNOWN: cannot inspect Ray nodes from {worker_ip}: {exc}",
+            f"[resources] UNKNOWN: cannot inspect Ray nodes: {exc}",
             file=sys.stderr,
         )
         return 2
@@ -186,21 +197,11 @@ def check_ray_nodes(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("all", "serving"), default="all")
-    parser.add_argument("--worker", action="store_true")
-    parser.add_argument("--allow-missing-worker", action="store_true")
-    parser.add_argument("--head-ip", default="")
-    parser.add_argument("--worker-ip", default="")
+    parser.add_argument("--ray", action="store_true")
+    parser.add_argument("--expected-nodes", type=int)
     args = parser.parse_args()
-
-    if args.worker:
-        if not args.head_ip or not args.worker_ip:
-            parser.error("--worker requires --head-ip and --worker-ip")
-        return check_ray_nodes(
-            args.head_ip,
-            args.worker_ip,
-            args.mode,
-            args.allow_missing_worker,
-        )
+    if args.ray:
+        return check_ray_nodes(args.mode, args.expected_nodes)
     return check_local(args.mode)
 
 

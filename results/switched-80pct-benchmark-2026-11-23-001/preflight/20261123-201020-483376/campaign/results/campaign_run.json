@@ -1,0 +1,46 @@
+{
+  "campaign_date": null,
+  "campaign_directory": "campaign",
+  "campaign_name": "campaign",
+  "created_at_utc": "2026-11-23T20:10:35.335980+00:00",
+  "identity": {
+    "files": {
+      "experiment.yaml": "99beffecffa15012c105e28ffc95cab527958db482d9a8e78254aac68d336805",
+      "models.yaml": "fd3cc0ab0996e6ef4e30e47c8fb8395fd5c2b2f610b165231352e9a7d40bfece",
+      "switch-cluster.yaml": "77fb2aad45220271d55e0fa54f7d95693a2626af63fac1db7c5d93e39e34ef12"
+    },
+    "sha256": "130171d7ab5ec2a91d59a538f4201533c26e8cdd5f61dd6f7befe7772fafa5f3",
+    "values": {
+      "campaign_configs": "",
+      "campaign_labels": "",
+      "concurrencies": "1 4 8 16 32 64",
+      "connectx_iface": "enP2p1s0f0np0,enP2p1s0f1np1,enp1s0f0np0,enp1s0f1np1",
+      "dtype": "auto",
+      "flashinfer_autotune": "0",
+      "generation_config": "vllm",
+      "gid_index": "",
+      "git_commit": "7dd7315105947ca05d062e6794e59e9c4e36ff5d",
+      "gpu_util_override": "0.80",
+      "head_cx_iface": "enP2p1s0f0np0,enP2p1s0f1np1,enp1s0f0np0,enp1s0f1np1",
+      "head_ip": "10.65.0.10",
+      "head_node_id": "gx10-00",
+      "hf_cache": "/media/dmihovch/MODELS/huggingface-cache/",
+      "ib_hca": "",
+      "image": "dgx-spark-vllm-ray:2.56.1",
+      "inductor_cache": "0",
+      "models_ondisk": "1",
+      "net_plugin": "",
+      "network_policy": "0",
+      "no_iface_match": "1",
+      "prefix_caching": "0",
+      "ray_version": "2.56.1",
+      "repeats": "3",
+      "single_container": "ray",
+      "topology_sha256": "5a542a1176a792e70a899a637e5b8762ed16ca3a5b06fe60735fa5b643dfdf0e",
+      "worker_cx_iface": "enp1s0f0np0,enp1s0f1np1,enP2p1s0f0np0,enP2p1s0f1np1",
+      "worker_ip": "10.65.0.11",
+      "worker_node_id": "gx10-01"
+    }
+  },
+  "resolved_out_dir": "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/switched-80pct-benchmark-2026-11-23-001/preflight/20261123-201020-483376/campaign"
+}

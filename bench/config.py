@@ -96,12 +96,10 @@ class ExperimentConfig:
     # Release rows must be usable measurements, not merely well-formed files.
     require_zero_request_failures: bool = False
     min_successful_requests: int = 1
-    # Dual-node runs: sample the worker node's GPU power too, via a Ray actor
-    # pinned to node:<ip> inside the serving container (no SSH path exists from
-    # head to worker). Both must be set; scripts/run_all.sh fills them in for
-    # tp2/pp2 labels. Empty means head-node power only, which metrics flag.
+    # Distributed sweeps pass the Ray-discovered worker IPs to power sampling.
     worker_power_container: str = ""
     worker_power_node_ip: str = ""
+    worker_power_node_ips: tuple[str, ...] = ()
     head_node_ip: str = ""
 
     # labeling and output

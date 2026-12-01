@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import shutil
 import stat
 import subprocess
@@ -24,8 +25,14 @@ from typing import Iterator
 RELEASE_FILENAME = "SOURCE_RELEASE.json"
 RECEIPT_FILENAME = ".offline-release.json"
 HISTORY_DIRECTORY = ".offline-releases"
+CACHE_DIRECTORY = ".offline-release-source"
 TRANSACTION_FILENAME = ".offline-transaction.json"
+BUNDLE_TRANSACTION_DIRECTORY = ".offline-bundle-update"
 SOURCE_ARCHIVE = "dgx-spark-benchmark-src.tar.gz"
+SOURCE_METADATA = "commit.md"
+CHECKSUM_FILENAME = "SHA256SUMS"
+BUNDLE_SOURCE_FILES = (SOURCE_ARCHIVE, SOURCE_METADATA, RELEASE_FILENAME, "source_release.py", "install_offline.sh")
+COMMIT_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64}|unknown)")
 HASH_CHUNK_BYTES = 1024 * 1024
 GIT_TIMEOUT_SECONDS = 10
 ENVIRONMENT_CHECK_TIMEOUT_SECONDS = 180
@@ -61,7 +68,7 @@ def excluded_path(name: str) -> bool:
 
 
 def is_packaged_path(root: Path, name: str) -> bool:
-    if excluded_path(name) or name == "commit.md":
+    if excluded_path(name) or name == SOURCE_METADATA:
         return False
     path = root / name
     for candidate in (path, *path.parents):
@@ -84,14 +91,18 @@ def safe_name(name: str) -> str:
     return name
 
 
+def symlink_parent(root: Path, name: str) -> str | None:
+    for parent in reversed(PurePosixPath(name).parents[:-1]):
+        if (root / parent).is_symlink():
+            return parent.as_posix()
+    return None
+
+
 def destination(root: Path, name: str) -> Path:
-    path = root / safe_name(name)
-    for parent in path.parents:
-        if parent == root:
-            break
-        if parent.is_symlink():
-            raise ValueError(f"source path has a symlink parent: {name}")
-    return path
+    name = safe_name(name)
+    if symlink_parent(root, name) is not None:
+        raise ValueError(f"source path has a symlink parent: {name}")
+    return root / name
 
 
 @dataclass(frozen=True)
@@ -165,8 +176,8 @@ def extract_source(archive_path: Path, root: Path) -> tuple[SourceFile, ...]:
 
 def installed_files(root: Path) -> tuple[SourceFile, ...]:
     entries = list(inventory(root))
-    if (root / "commit.md").exists() or (root / "commit.md").is_symlink():
-        entries.append(SourceFile.inspect(root, "commit.md"))
+    if (root / SOURCE_METADATA).exists() or (root / SOURCE_METADATA).is_symlink():
+        entries.append(SourceFile.inspect(root, SOURCE_METADATA))
     return tuple(sorted(entries, key=lambda entry: entry.path))
 
 
@@ -219,6 +230,8 @@ class Release:
     archive_sha256: str
     previous_source_sha256: str = ""
     previous_snapshot_sha256: str = ""
+    source_commit: str = ""
+    is_delta: bool = False
 
     @property
     def source_sha256(self) -> str:
@@ -232,6 +245,8 @@ class Release:
             "archive_sha256": self.archive_sha256,
             "previous_source_sha256": self.previous_source_sha256,
             "previous_snapshot_sha256": self.previous_snapshot_sha256,
+            "source_commit": self.source_commit,
+            "is_delta": self.is_delta,
             "files": [asdict(entry) for entry in self.files],
         }
 
@@ -260,13 +275,17 @@ class Release:
         archive_hash = document.get("archive_sha256")
         previous_hash = document.get("previous_source_sha256", "")
         snapshot_hash = document.get("previous_snapshot_sha256", "")
+        source_commit = document.get("source_commit", "")
+        is_delta = document.get("is_delta", False)
         if names != sorted(set(names)) or not isinstance(archive_hash, str) \
-                or not isinstance(previous_hash, str) or not isinstance(snapshot_hash, str):
+                or not isinstance(previous_hash, str) or not isinstance(snapshot_hash, str) \
+                or not isinstance(source_commit, str) or (source_commit and not COMMIT_PATTERN.fullmatch(source_commit)) \
+                or not isinstance(is_delta, bool) or (is_delta and not previous_hash):
             raise ValueError(f"invalid source release inventory: {path}")
         for digest in (archive_hash, previous_hash, snapshot_hash, str(document.get("source_sha256"))):
             if digest and (len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest)):
                 raise ValueError(f"invalid release digest: {path}")
-        release = cls(tuple(entries), dict(dependencies), archive_hash, previous_hash, snapshot_hash)
+        release = cls(tuple(entries), dict(dependencies), archive_hash, previous_hash, snapshot_hash, source_commit, is_delta)
         if document.get("source_sha256") != release.source_sha256:
             raise ValueError(f"source manifest hash mismatch: {path}")
         return release
@@ -295,16 +314,36 @@ def dependency_files(entries: tuple[SourceFile, ...]) -> dict[str, str]:
     return identities
 
 
-def bundle_release(bundle: Path) -> Release:
+def bundle_checksums(bundle: Path) -> dict[str, str]:
     checksums: dict[str, str] = {}
-    for line in (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+    for line in (bundle / CHECKSUM_FILENAME).read_text(encoding="utf-8").splitlines():
         checksum, name = line.split(maxsplit=1)
         checksums[name.lstrip("*").removeprefix("./")] = checksum
+    return checksums
+
+
+def recorded_commit(root: Path) -> str:
+    metadata = root / SOURCE_METADATA
+    if metadata.is_file() and not metadata.is_symlink():
+        for line in metadata.read_text(encoding="utf-8").splitlines():
+            commit = line.removeprefix("- Commit: ")
+            if commit != line and COMMIT_PATTERN.fullmatch(commit):
+                return commit
+    return "unknown"
+
+
+def bundle_release(bundle: Path, stage: Path | None = None) -> Release:
+    pending = bundle / BUNDLE_TRANSACTION_DIRECTORY
+    if pending.exists() or pending.is_symlink():
+        raise ValueError("interrupted bundle update; apply the same patch again")
+    if stage is None:
+        with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
+            return bundle_release(bundle, Path(temporary))
+    checksums = bundle_checksums(bundle)
     for name in ("BUNDLE_INFO", SOURCE_ARCHIVE):
         if checksums.get(name) != sha256_file(bundle / name):
             raise ValueError(f"bundle checksum mismatch: {name}")
-    with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
-        entries = extract_source(bundle / SOURCE_ARCHIVE, Path(temporary))
+    entries = extract_source(bundle / SOURCE_ARCHIVE, stage)
     dependencies = dependency_files(entries)
     dependencies.update({
         "artifact:" + name: checksum for name, checksum in checksums.items()
@@ -312,9 +351,11 @@ def bundle_release(bundle: Path) -> Release:
     })
     if not any(name.startswith("artifact:vllm-ray-image.tar.") for name in dependencies):
         raise ValueError("bundle image checksum is missing")
-    release = Release(entries, dependencies, checksums[SOURCE_ARCHIVE])
-    if (bundle / RELEASE_FILENAME).exists() and Release.read(bundle / RELEASE_FILENAME) != release:
-        raise ValueError("bundle source manifest differs from its archive")
+    release = Release(entries, dependencies, checksums[SOURCE_ARCHIVE], source_commit=recorded_commit(stage))
+    if (bundle / RELEASE_FILENAME).exists():
+        recorded = Release.read(bundle / RELEASE_FILENAME)
+        if replace(recorded, source_commit=recorded.source_commit or release.source_commit) != release:
+            raise ValueError("bundle source manifest differs from its archive")
     return release
 
 
@@ -331,22 +372,31 @@ def verify_tree(root: Path, release: Release) -> None:
     report_changes(release.files, installed_files(root), "local ")
 
 
-def verify_payload(directory: Path, release: Release, stage: Path) -> None:
+def changed_files(baseline: Release, target_files: tuple[SourceFile, ...]) -> tuple[SourceFile, ...]:
+    previous = {entry.path: entry for entry in baseline.files}
+    return tuple(entry for entry in target_files if previous.get(entry.path) != entry)
+
+
+def verify_payload(directory: Path, release: Release, stage: Path, baseline: Release | None = None) -> None:
     archive = directory / SOURCE_ARCHIVE
     if sha256_file(archive) != release.archive_sha256:
         raise ValueError("source archive checksum mismatch")
-    if extract_source(archive, stage) != release.files:
+    expected = release.files
+    if release.is_delta:
+        if baseline is None or release.previous_source_sha256 != baseline.source_sha256:
+            raise ValueError("source delta requires its baseline manifest")
+        expected = changed_files(baseline, release.files)
+    if extract_source(archive, stage) != expected:
         raise ValueError("source archive differs from its manifest")
     if dependency_files(release.files) != {
         name: release.dependencies.get(name) for name in DEPENDENCY_PATHS
     }:
         raise ValueError("source dependency inputs differ from the runtime bundle")
+    if not release.is_delta and release.source_commit and recorded_commit(stage) != release.source_commit:
+        raise ValueError("source commit differs from its manifest")
 
 
-def source_snapshot(root: Path, output: Path, metadata: Path | None = None) -> None:
-    if output.exists():
-        raise ValueError(f"output path already exists: {output}")
-    entries = inventory(root)
+def git_source_metadata(root: Path) -> tuple[str, str]:
     commit = "unknown"
     worktree_state = "unknown"
     try:
@@ -368,61 +418,106 @@ def source_snapshot(root: Path, output: Path, metadata: Path | None = None) -> N
             text=True, capture_output=True, check=True, timeout=GIT_TIMEOUT_SECONDS,
         ).stdout
         worktree_state = "modified" if status else "clean"
+    return commit, worktree_state
+
+
+def write_source_metadata(stage: Path, commit: str, worktree_state: str) -> SourceFile:
+    (stage / SOURCE_METADATA).write_text(
+        f"# Source release metadata\n\n- Commit: {commit}\n- Git working tree: {worktree_state}\n",
+        encoding="utf-8",
+    )
+    return SourceFile.inspect(stage, SOURCE_METADATA)
+
+
+def copy_source_file(root: Path, stage: Path, entry: SourceFile) -> None:
+    target = destination(stage, entry.path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if entry.kind == "symlink":
+        target.symlink_to(entry.content)
+    else:
+        shutil.copy2(destination(root, entry.path), target)
+
+
+def source_snapshot(root: Path, output: Path, metadata: Path | None = None) -> None:
+    if output.exists():
+        raise ValueError(f"output path already exists: {output}")
+    entries = inventory(root)
+    commit, worktree_state = git_source_metadata(root)
     with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
         stage = Path(temporary)
         for entry in entries:
-            target = destination(stage, entry.path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if entry.kind == "symlink":
-                target.symlink_to(entry.content)
-            else:
-                shutil.copy2(destination(root, entry.path), target)
+            copy_source_file(root, stage, entry)
         if metadata is not None:
-            shutil.copy2(metadata, stage / "commit.md")
+            shutil.copy2(metadata, stage / SOURCE_METADATA)
         else:
-            (stage / "commit.md").write_text(
-                f"# Source release metadata\n\n- Commit: {commit}\n- Git working tree: {worktree_state}\n",
-                encoding="utf-8",
-            )
-        staged = list(inventory(stage))
-        staged.append(SourceFile.inspect(stage, "commit.md"))
+            write_source_metadata(stage, commit, worktree_state)
         for entry in entries:
             if SourceFile.inspect(root, entry.path) != entry:
                 raise ValueError(f"source changed while its snapshot was being copied: {entry.path}")
         if any(SourceFile.inspect(stage, entry.path) != entry for entry in entries):
             raise ValueError("source changed while its snapshot was being copied")
-        write_archive(stage, tuple(sorted(staged, key=lambda entry: entry.path)), output)
+        write_archive(stage, installed_files(stage), output)
 
 
 def build_patch(root: Path, base: Path, output: Path) -> None:
     if output.exists():
         raise ValueError(f"output path already exists: {output}")
-    baseline = bundle_release(base) if (base / "BUNDLE_INFO").exists() else Release.read(base / RELEASE_FILENAME)
+    if (base / "BUNDLE_INFO").exists():
+        baseline = bundle_release(base)
+    else:
+        baseline = Release.read(base / RELEASE_FILENAME)
+        if not baseline.source_commit and not baseline.is_delta:
+            with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
+                verify_payload(base, baseline, Path(temporary))
+                baseline = replace(baseline, source_commit=recorded_commit(Path(temporary)))
+        elif sha256_file(base / SOURCE_ARCHIVE) != baseline.archive_sha256:
+            raise ValueError("baseline source archive checksum mismatch")
+    source_entries = inventory(root)
+    commit, worktree_state = git_source_metadata(root)
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".offline-build-", dir=output.parent) as temporary:
+    with (
+        tempfile.TemporaryDirectory(prefix=".offline-build-", dir=output.parent) as temporary,
+        tempfile.TemporaryDirectory(prefix=".offline-payload-") as payload_directory,
+    ):
         stage = Path(temporary)
-        source_snapshot(root, stage / SOURCE_ARCHIVE)
-        with tempfile.TemporaryDirectory(prefix="offline-source-") as extracted:
-            entries = extract_source(stage / SOURCE_ARCHIVE, Path(extracted))
+        payload = Path(payload_directory)
+        metadata = write_source_metadata(payload, commit, worktree_state)
+        entries = tuple(sorted((*source_entries, metadata), key=lambda entry: entry.path))
         changed_dependencies = [
             name for name, checksum in dependency_files(entries).items()
             if baseline.dependencies.get(name) != checksum
         ]
         if changed_dependencies:
             raise ValueError("runtime rebuild required for: " + ", ".join(changed_dependencies))
-        release = Release(entries, baseline.dependencies, sha256_file(stage / SOURCE_ARCHIVE), baseline.source_sha256)
+        changes = changed_files(baseline, entries)
+        if entries == baseline.files:
+            raise ValueError("source matches the packaged baseline")
+        for entry in changes:
+            if entry.path != SOURCE_METADATA:
+                copy_source_file(root, payload, entry)
+        if any(SourceFile.inspect(payload, entry.path) != entry for entry in changes) \
+                or inventory(root) != source_entries:
+            raise ValueError("source changed while its patch was being built")
+        write_archive(payload, changes, stage / SOURCE_ARCHIVE)
+        release = Release(
+            entries, baseline.dependencies, sha256_file(stage / SOURCE_ARCHIVE), baseline.source_sha256,
+            source_commit=commit, is_delta=True,
+        )
         write_json(stage / RELEASE_FILENAME, release.serialize())
         write_json(stage / "PATCH_INFO.json", {
             "base_source_sha256": baseline.source_sha256,
+            "base_commit": baseline.source_commit or "unknown",
             "target_source_sha256": release.source_sha256,
+            "target_commit": commit,
             "created_utc": datetime.now(timezone.utc).isoformat(),
         })
         shutil.copy2(Path(__file__), stage / "source_release.py")
-        with (stage / "SHA256SUMS").open("w", encoding="utf-8") as checksums:
+        with (stage / CHECKSUM_FILENAME).open("w", encoding="utf-8") as checksums:
             for path in sorted(stage.iterdir()):
-                if path.name != "SHA256SUMS":
+                if path.name != CHECKSUM_FILENAME:
                     checksums.write(f"{sha256_file(path)}  {path.name}\n")
         os.rename(stage, output)
+    report_changes(baseline.files, entries)
     print(f"source update written to {output}")
 
 
@@ -455,6 +550,42 @@ def check_update(root: Path, current: Release, target: Release, restored_release
     runtime_release = target if restored_release is None else restored_release
     if current.dependencies != runtime_release.dependencies:
         raise ValueError("source update requires a different runtime bundle")
+
+
+def complete_source(stage: Path, baseline_tree: Path, current: Release, target: Release) -> None:
+    replacements = {entry.path for entry in changed_files(current, target.files)}
+    for entry in target.files:
+        if entry.path in replacements:
+            continue
+        try:
+            matches = SourceFile.inspect(baseline_tree, entry.path) == entry
+        except (OSError, ValueError):
+            matches = False
+        if not matches:
+            raise ValueError(f"pristine baseline file is unavailable: {entry.path}")
+        copy_source_file(baseline_tree, stage, entry)
+    if installed_files(stage) != target.files or (target.source_commit and recorded_commit(stage) != target.source_commit):
+        raise ValueError("reconstructed source differs from its manifest")
+
+
+def source_cache_path(root: Path, release: Release) -> Path:
+    return root / CACHE_DIRECTORY / f"{release.source_sha256}.tar.gz"
+
+
+def cache_source(root: Path, release: Release, source: Path, *, is_archive: bool = False) -> None:
+    cached = source_cache_path(root, release)
+    if cached.parent.is_symlink():
+        raise ValueError("source cache directory is a symlink")
+    cached.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".offline-cache-", dir=cached.parent) as temporary:
+        candidate = Path(temporary) / SOURCE_ARCHIVE
+        if is_archive:
+            shutil.copyfile(source, candidate)
+            if sha256_file(candidate) != release.archive_sha256:
+                raise ValueError("baseline source archive checksum mismatch")
+        else:
+            write_archive(source, release.files, candidate)
+        os.replace(candidate, cached)
 
 
 def updated_files(current: Release, target: Release, installed: tuple[SourceFile, ...]) -> tuple[SourceFile, ...]:
@@ -529,8 +660,24 @@ def apply_update(root: Path, patch: Path, check_only: bool, restored_release: Re
     target = Release.read(patch / RELEASE_FILENAME)
     check_update(root, current, target, restored_release)
     with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
-        stage = Path(temporary)
-        verify_payload(patch, target, stage)
+        stage = Path(temporary) / "target"
+        stage.mkdir()
+        verify_payload(patch, target, stage, current)
+        if target.is_delta:
+            cached = source_cache_path(root, current)
+            if cached.exists():
+                if cached.parent.is_symlink() or cached.is_symlink():
+                    raise ValueError("cached source path is a symlink")
+                baseline_tree = Path(temporary) / "baseline"
+                baseline_tree.mkdir()
+                if extract_source(cached, baseline_tree) != current.files:
+                    raise ValueError("cached source differs from its manifest; register with the matching bundle")
+                complete_source(stage, baseline_tree, current, target)
+            else:
+                try:
+                    complete_source(stage, root, current, target)
+                except ValueError as exc:
+                    raise ValueError(f"{exc}; register with the matching bundle to cache its source") from exc
         if restored_release is None:
             validate_environment(root, stage)
         verify_tree(root, current)
@@ -540,6 +687,8 @@ def apply_update(root: Path, patch: Path, check_only: bool, restored_release: Re
             return
         with installation_lock(root):
             check_update(root, current, target, restored_release)
+            if Release.read(root / RECEIPT_FILENAME) != current:
+                raise ValueError("installed baseline changed during validation; retry the update")
             history = save_history(root, current)
             before = replace(Release.read(history / RELEASE_FILENAME), previous_snapshot_sha256=history.name)
             entries = updated_files(current, target, before.files)
@@ -548,6 +697,8 @@ def apply_update(root: Path, patch: Path, check_only: bool, restored_release: Re
                 target if restored_release is None else restored_release,
                 previous_source_sha256=current.source_sha256, previous_snapshot_sha256=history.name,
             )
+            if restored_release is None:
+                cache_source(root, target, stage)
             write_json(root / TRANSACTION_FILENAME, {"before": before.serialize(), "after": after.serialize()})
             try:
                 activate_tree(root, stage, before, after)
@@ -562,6 +713,88 @@ def apply_update(root: Path, patch: Path, check_only: bool, restored_release: Re
     print(f"installed source SHA-256: {receipt.source_sha256}")
 
 
+def stage_bundle_update(bundle: Path, patch: Path, target: Release, pending: Path, source_workspace: Path) -> bool:
+    baseline_tree, target_tree = source_workspace / "baseline", source_workspace / "target"
+    for directory in (baseline_tree, target_tree, pending):
+        directory.mkdir()
+    baseline = bundle_release(bundle, baseline_tree)
+    if target.dependencies != baseline.dependencies:
+        raise ValueError("source update requires a different bundle baseline")
+    if target.source_sha256 == baseline.source_sha256:
+        return False
+    if target.previous_source_sha256 != baseline.source_sha256:
+        raise ValueError("source update requires a different bundle baseline")
+    verify_payload(patch, target, target_tree, baseline)
+    if target.is_delta:
+        complete_source(target_tree, baseline_tree, baseline, target)
+    archive = pending / SOURCE_ARCHIVE
+    write_archive(target_tree, target.files, archive)
+    release = Release(target.files, baseline.dependencies, sha256_file(archive), source_commit=recorded_commit(target_tree))
+    write_json(pending / RELEASE_FILENAME, release.serialize())
+    shutil.copy2(target_tree / SOURCE_METADATA, pending / SOURCE_METADATA)
+    shutil.copy2(Path(__file__), pending / "source_release.py")
+    installer = target_tree / "offline/install_offline.sh"
+    if installer.is_file() and not installer.is_symlink():
+        shutil.copy2(installer, pending / "install_offline.sh")
+    checksums = bundle_checksums(bundle)
+    checksums.update({path.name: sha256_file(path) for path in pending.iterdir()})
+    (pending / CHECKSUM_FILENAME).write_text(
+        "".join(f"{digest}  {name}\n" for name, digest in sorted(checksums.items())), encoding="utf-8",
+    )
+    report_changes(baseline.files, target.files)
+    return True
+
+
+def publish_bundle_update(bundle: Path, pending: Path, target: Release, workspace: Path) -> None:
+    if pending.is_symlink():
+        raise ValueError("pending bundle update directory is a symlink")
+    staged = Release.read(pending / RELEASE_FILENAME)
+    if staged.files != target.files or staged.dependencies != target.dependencies or (
+        target.source_commit and staged.source_commit != target.source_commit
+    ):
+        raise ValueError("a different bundle update is pending; apply its patch again")
+    checksums = bundle_checksums(pending)
+    current_checksums = bundle_checksums(bundle)
+    if {name: digest for name, digest in checksums.items() if name not in BUNDLE_SOURCE_FILES} != {
+        name: digest for name, digest in current_checksums.items() if name not in BUNDLE_SOURCE_FILES
+    }:
+        raise ValueError("pending bundle update changes runtime checksums")
+    changed = tuple(name for name in BUNDLE_SOURCE_FILES if (pending / name).exists())
+    if any((pending / name).is_symlink() or sha256_file(pending / name) != checksums.get(name) for name in changed) \
+            or any(name not in changed for name in (SOURCE_ARCHIVE, SOURCE_METADATA, RELEASE_FILENAME, "source_release.py")):
+        raise ValueError("pending bundle update checksum mismatch")
+    # The staged files remain available if the process stops during publication.
+    for name in (*changed, CHECKSUM_FILENAME):
+        candidate = workspace / name
+        shutil.copy2(pending / name, candidate)
+        os.replace(candidate, bundle / name)
+    os.rename(pending, workspace / "published")
+
+
+def apply_bundle(bundle: Path, patch: Path) -> None:
+    if bundle == Path("/"):
+        raise ValueError("bundle directory cannot be /")
+    target = Release.read(patch / RELEASE_FILENAME)
+    if sha256_file(patch / SOURCE_ARCHIVE) != target.archive_sha256:
+        raise ValueError("source archive checksum mismatch")
+    pending = bundle / BUNDLE_TRANSACTION_DIRECTORY
+    descriptor = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix=".offline-bundle-", dir=bundle) as temporary:
+            workspace = Path(temporary)
+            if not pending.exists() and not pending.is_symlink():
+                with tempfile.TemporaryDirectory(prefix="offline-source-") as source_directory:
+                    staged = workspace / "pending"
+                    if stage_bundle_update(bundle, patch, target, staged, Path(source_directory)):
+                        os.rename(staged, pending)
+            if pending.exists() or pending.is_symlink():
+                publish_bundle_update(bundle, pending, target, workspace)
+    finally:
+        os.close(descriptor)
+    print(f"bundle source SHA-256: {target.source_sha256}")
+
+
 def recover_transaction(root: Path) -> None:
     journal = read_mapping(root / TRANSACTION_FILENAME)
     with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
@@ -572,25 +805,33 @@ def recover_transaction(root: Path) -> None:
         after = Release.read(stage / "after.json")
         old = {entry.path: entry for entry in before.files}
         new = {entry.path: entry for entry in after.files}
-        for name in old.keys() | new.keys():
-            path = destination(root, name)
+        affected = old.keys() | new.keys()
+        present: list[SourceFile] = []
+        for name in affected:
+            parent = symlink_parent(root, name)
+            if parent is not None:
+                if parent not in affected:
+                    raise ValueError(f"cannot recover over a local edit: {parent}")
+                continue
+            path = root / name
             if path.is_dir() and not path.is_symlink() and any(
-                candidate.startswith(name + "/") for candidate in old.keys() | new.keys()
+                candidate.startswith(name + "/") for candidate in affected
             ):
                 continue
             if path.exists() or path.is_symlink():
-                if SourceFile.inspect(root, name) not in (old.get(name), new.get(name)):
+                observed = SourceFile.inspect(root, name)
+                if observed not in (old.get(name), new.get(name)):
                     raise ValueError(f"cannot recover over a local edit: {name}")
+                present.append(observed)
         history = root / HISTORY_DIRECTORY / (before.previous_snapshot_sha256 or before.source_sha256)
         saved = Release.read(history / RELEASE_FILENAME)
         extracted = stage / "source"
         extracted.mkdir()
         verify_payload(history, saved, extracted)
-        # Recovery rewrites the baseline because an interrupted file may still
-        # have its pre-update contents while the journal describes the target.
-        activate_tree(root, extracted, after, before, force=True)
+        interrupted = replace(after, files=tuple(sorted(present, key=lambda entry: entry.path)))
+        activate_tree(root, extracted, interrupted, before, force=True)
         recovered = {entry.path: entry for entry in installed_files(root)}
-        if any(recovered.get(name) != old.get(name) for name in old.keys() | new.keys()):
+        if any(recovered.get(name) != old.get(name) for name in affected):
             raise ValueError("recovered source differs from its snapshot")
         verify_tree(root, before)
         receipt = history / RECEIPT_FILENAME
@@ -615,11 +856,16 @@ def main() -> int:
     register.add_argument("--source", type=Path, required=True)
     build = commands.add_parser("build-patch")
     build.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
-    build.add_argument("--base", type=Path, required=True)
+    build.add_argument("--base", type=Path, help="installed bundle directory or previous patch directory")
     build.add_argument("output", type=Path)
     for name in ("check", "apply", "rollback", "verify"):
         command = commands.add_parser(name)
-        command.add_argument("--source", type=Path, required=True)
+        if name == "apply":
+            destination_arguments = command.add_mutually_exclusive_group(required=True)
+            destination_arguments.add_argument("--source", type=Path)
+            destination_arguments.add_argument("--bundle", type=Path)
+        else:
+            command.add_argument("--source", type=Path, required=True)
         if name in ("check", "apply"):
             command.add_argument("--patch", type=Path, default=Path(__file__).resolve().parent)
     arguments = parser.parse_args()
@@ -630,19 +876,31 @@ def main() -> int:
         elif arguments.command == "snapshot":
             source_snapshot(arguments.source.resolve(), arguments.output.resolve(), arguments.metadata)
         elif arguments.command == "build-patch":
-            build_patch(arguments.source.resolve(), arguments.base.resolve(), arguments.output.resolve())
+            source = arguments.source.resolve()
+            base = arguments.base or source / "offline/offline-bundle"
+            build_patch(source, base.resolve(), arguments.output.resolve())
+        elif arguments.command == "apply" and arguments.bundle is not None:
+            apply_bundle(arguments.bundle.resolve(strict=True), arguments.patch.resolve())
         else:
             root = arguments.source.resolve(strict=True)
             if root == Path("/"):
                 raise ValueError("source directory cannot be /")
             if arguments.command == "register":
-                release = bundle_release(arguments.bundle.resolve())
+                bundle = arguments.bundle.resolve()
+                release = bundle_release(bundle)
                 verify_tree(root, release)
                 with installation_lock(root):
+                    if (root / TRANSACTION_FILENAME).exists():
+                        raise ValueError("interrupted source update; run rollback before registering")
                     receipt = root / RECEIPT_FILENAME
-                    if receipt.exists() and Release.read(receipt) != release:
+                    current = Release.read(receipt) if receipt.exists() else None
+                    if current is not None and (current.files != release.files or current.dependencies != release.dependencies):
                         raise ValueError("installation already has a different release receipt")
-                    write_receipt(root, release)
+                    cache_source(root, release, bundle / SOURCE_ARCHIVE, is_archive=True)
+                    if current is None:
+                        write_receipt(root, release)
+                    elif not current.source_commit:
+                        write_json(receipt, {**read_mapping(receipt), "source_commit": release.source_commit})
                 print(f"registered source SHA-256: {release.source_sha256}")
             elif arguments.command == "verify":
                 if (root / TRANSACTION_FILENAME).exists():

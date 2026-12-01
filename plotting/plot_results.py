@@ -8,8 +8,8 @@ The script handles one configuration or several, sorts each series by load,
 coerces empty cells to missing, and skips any figure whose columns are absent.
 
 It also writes a summary table in LaTeX booktabs and Markdown with ``--table``.
-Its data-quality report identifies short measurement windows and dual-node
-rows whose power data covers only the head node.
+Its data-quality report identifies short measurement windows and distributed
+rows with incomplete node power coverage.
 
 Usage:
     python plot_results.py --index 'results/<campaign-dir>'
@@ -37,6 +37,7 @@ from matplotlib.ticker import FuncFormatter, NullFormatter
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from bench.parallelism import parallel_node_count
 from utils.campaign_output import resolve_campaign_output_path, resolve_index_path
 
 
@@ -107,22 +108,13 @@ POSTER_METRICS: tuple[
 _FALLBACK_COLORS = ["#CC79A7", "#E69F00", "#56B4E9", "#F0E442", "#000000"]
 _FALLBACK_MARKERS = ["D", "v", "P", "X", "*"]
 
-# Dual-node configs. When their rows record power_nodes < 2 (or predate the
-# power_nodes column), the local nvidia_smi sampler saw one GB10 only, so
-# per-token energy is a lower bound (real cluster draw is higher) and tokens/W
-# an upper bound. The energy figure and table annotate this instead of silently
-# comparing one-node dual numbers against a true single-node number. Rows with
-# power_nodes == 2 carry both nodes' power and need no caveat.
-DUAL_NODE_CONFIGS = {"tp2", "pp2"}
-
-
 def head_only_power(cfg: str, g: pd.DataFrame) -> bool:
-    """True when a dual-node series' energy columns cover the head node only."""
-    if cfg not in DUAL_NODE_CONFIGS:
+    """Return whether a distributed series lacks full power coverage."""
+    expected_nodes = parallel_node_count(cfg, default=1)
+    if expected_nodes == 1:
         return False
-    if "power_nodes" not in g.columns:
-        return True
-    return not (g["power_nodes"] >= 2).all()
+    return "power_nodes" not in g.columns or not (g["power_nodes"] >= expected_nodes).all()
+
 
 COL_W = 3.5      # one IEEE column, inches
 TEXT_W = 7.0     # full text width, inches
@@ -712,8 +704,7 @@ def report_quality(df: pd.DataFrame) -> None:
 
     Surfaces the two things that most often make this workload's numbers
     misleading: (1) too few successful measurement-started requests for stable
-    latency percentiles, and (2) dual-node runs whose power is sampled on one
-    node only.
+    latency percentiles, and (2) distributed runs with partial node power coverage.
     """
     print("data-quality report")
     have_ms = "measure_s" in df.columns
@@ -734,7 +725,7 @@ def _report_series(msub, cfg, pfx, have_ms):
         imax = g["tok_thru_tps"].idxmax()
         peak = (f"{g.loc[imax, 'tok_thru_tps']:.0f} tok/s @ "
                 f"{lc}={g.loc[imax, lc]:g}")
-    tag = " [head-node power only]" if head_only_power(cfg, g) else ""
+    tag = " [partial node power]" if head_only_power(cfg, g) else ""
     print(f"  {pfx + cfg:16s} {n_pts} pts, window(s)={win_str}, peak={peak}{tag}")
     if have_ms and len(windows) > 1:
         print(f"           mixed measurement windows in this series; windowed "
@@ -1253,14 +1244,14 @@ def fig_energy(df, out, fmts):
     for i, cfg in enumerate(configs_present(df)):
         g, lc, mode = group(df, cfg)
         s = style_for(cfg, i)
-        if cfg in DUAL_NODE_CONFIGS:
-            head_mask = ((~(g["power_nodes"] >= 2)) if "power_nodes" in g.columns
+        if parallel_node_count(cfg, default=1) > 1:
+            head_mask = ((~(g["power_nodes"] >= parallel_node_count(cfg, default=1))) if "power_nodes" in g.columns
                          else pd.Series(True, index=g.index))
         else:
             head_mask = pd.Series(False, index=g.index)
         caveat_present |= bool(head_mask.any())
         lab = s["label"]
-        ls = "--" if cfg in DUAL_NODE_CONFIGS else "-"
+        ls = "--" if parallel_node_count(cfg, default=1) > 1 else "-"
         if "energy_per_token_j" in g.columns:
             axl.plot(g[lc], g["energy_per_token_j"], marker=s["marker"],
                      color=s["color"], linestyle=ls, label=lab)
@@ -1290,8 +1281,8 @@ def fig_energy(df, out, fmts):
     if caveat_present:
         # one caption for the whole figure rather than crowding both panels
         fig.text(0.5, -0.04,
-                 r"$\times$ power sampled on the head node only at marked "
-                 r"dual-node points: per-token energy is a lower bound, "
+                 r"$\times$ incomplete node power coverage at marked points. "
+                 r"Energy per token is a lower bound and "
                  r"tokens/W an upper bound.",
                  ha="center", va="top", fontsize=6.5, color="0.30")
     save(fig, "energy", out, fmts, tight=caveat_present)
@@ -1434,8 +1425,7 @@ def write_summary_table(df, out) -> None:
     reader wants beside the figures: sample size, output-token and request
     throughput, TTFT/ITL/E2E percentiles, goodput, and (when present) per-token
     energy. Rows with fewer than MIN_P99_SAMPLES successful requests are
-    daggered because the table includes p99; dual-node energy carries the
-    head-node-only caveat.
+    daggered because the table includes p99; distributed points include a footnote for partial node power coverage.
     """
     os.makedirs(out, exist_ok=True)
     rows = []
@@ -1530,8 +1520,7 @@ def write_summary_table(df, out) -> None:
     md.append(f"† fewer than {MIN_P99_SAMPLES} requests; p99 is small-sample "
               "noise.")
     if energy_present and any(r["dual"] for r in rows):
-        md.append("* dual-node power sampled on the head node only; per-token "
-                  "energy is a lower bound.")
+        md.append("* Partial node power coverage makes energy per token a lower bound.")
     md_path = os.path.join(out, "summary_table.md")
     with open(md_path, "w") as f:
         f.write("\n".join(md) + "\n")
@@ -1586,8 +1575,7 @@ def write_summary_table(df, out) -> None:
         lines.append(rf"% Means over up to {max_reps} independent launches; "
                      r"$\pm$ is the 95% Student-t half-width.")
     if energy_present and any(r["dual"] for r in rows):
-        lines.append(r"% $^*$ dual-node power sampled on head node only "
-                     r"(per-token energy is a lower bound).")
+        lines.append(r"% $^*$ Partial node power coverage makes energy per token a lower bound.")
     tex_path = os.path.join(out, "summary_table.tex")
     with open(tex_path, "w") as f:
         f.write("\n".join(lines) + "\n")

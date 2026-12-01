@@ -222,7 +222,7 @@ def show(node: str, report: PurgeReport) -> bool:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--worker", default="", help="Ray worker node IP to purge too")
+    parser.add_argument("--worker", action="append", default=[], help="Ray worker node IP to purge too")
     parser.add_argument("--compile-cache", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -259,16 +259,15 @@ def main(argv: list[str]) -> int:
 
         ray.init(address="auto", log_to_driver=False)
         alive = {node["NodeManagerAddress"] for node in ray.nodes() if node.get("Alive")}
-        if args.worker not in alive:
-            print(f"[purge] worker {args.worker} is not a live Ray node", file=sys.stderr)
+        missing = set(args.worker) - alive
+        if missing:
+            print(f"[purge] Ray workers are missing: {sorted(missing)}", file=sys.stderr)
             return 1
-        task = ray.remote(num_cpus=0, resources={f"node:{args.worker}": 0.001})(purge_node)
-        ok = show(f"worker {args.worker}",
-                  ray.get(task.remote(
-                      args.repos, args.compile_cache, args.dry_run,
-                      args.prune_cache_garbage,
-                  ),
-                          timeout=1800)) and ok
+        for worker_ip in args.worker:
+            task = ray.remote(num_cpus=0, resources={f"node:{worker_ip}": 0.001})(purge_node)
+            ok = show(f"worker {worker_ip}", ray.get(task.remote(
+                args.repos, args.compile_cache, args.dry_run, args.prune_cache_garbage,
+            ), timeout=1800)) and ok
     ok = show("head", purge_node(
         args.repos, args.compile_cache, args.dry_run, args.prune_cache_garbage
     )) and ok

@@ -28,21 +28,26 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/connectx_env.sh"
 reject_solo_execution "worker cache mirroring" || exit 2
-require_local_connectx_ip "$HEAD_IP" "worker cache mirror head role" || exit 1
 acquire_resource_lock || exit 1
 
 CONFIG="${1:-tp2}"
-case "$CONFIG" in tp2|pp2|all) ;;
-  single) echo "single-node serving does not use the worker cache" >&2; exit 1 ;;
-  *) echo "usage: mirror_worker_cache.sh [tp2|pp2|all]" >&2; exit 1 ;;
-esac
+if [[ "$CONFIG" == "all" ]]; then
+  CONFIG=distributed
+else
+  read_parallelism "$CONFIG" || exit 2
+  if [[ "$CONFIG" == "single" ]]; then
+    echo "[mirror] single-node serving uses the local cache" >&2
+    exit 2
+  fi
+  export RAY_CLUSTER_NODE_COUNT="$PARALLEL_NODE_COUNT"
+fi
 
 MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
 PYTHON="${PYTHON:-python3}"
 MODEL_LABELS="${MODEL_LABELS:-}"
 
 CONFIGS=("$CONFIG")
-if [[ "$CONFIG" == "all" ]]; then CONFIGS=(tp2 pp2); fi
+
 
 declare -A SEEN
 SPECS=()
@@ -102,19 +107,13 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
-validate_local_topology_links || exit 1
-
-if ! docker exec "$VLLM_CONTAINER" ray status 2>/dev/null | grep -q "Active"; then
-  echo "[mirror] ERROR: Ray cluster is not active in $VLLM_CONTAINER" >&2
-  echo "[mirror] Start Ray with CLUSTER_CONFIG on both configured nodes" >&2
-  exit 1
-fi
-validate_cluster_runtime || exit 1
+runtime_facts="$(collect_ray_runtime "${RAY_CLUSTER_NODE_COUNT:-0}")" || exit 1
+load_ray_runtime "$runtime_facts" || exit 1
 
 wait_for_resources_idle required || exit 1
 
 docker cp "$HERE/mirror_worker_cache.py" "$VLLM_CONTAINER":/tmp/mirror_worker_cache.py
 docker exec -e MIRROR_MARGIN_GB="${MIRROR_MARGIN_GB:-10}" \
-  -e EXPECTED_HEAD="$HEAD_IP" -e EXPECTED_WORKER="$WORKER_IP" \
+  -e "EXPECTED_RAY_IPS=$HEAD_IP $RAY_WORKER_IPS" \
   "$VLLM_CONTAINER" \
   python3 -u /tmp/mirror_worker_cache.py "${MIRROR_SPECS[@]}"

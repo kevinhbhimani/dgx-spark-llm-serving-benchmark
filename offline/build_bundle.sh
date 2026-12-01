@@ -108,8 +108,17 @@ docker buildx version >/dev/null 2>&1 || { echo "[offline] Docker Buildx is requ
 command -v python3 >/dev/null 2>&1 || { echo "[offline] python3 is required" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { echo "[offline] tar is required" >&2; exit 1; }
 command -v sha256sum >/dev/null 2>&1 || { echo "[offline] sha256sum is required" >&2; exit 1; }
-if ! command -v zstd >/dev/null 2>&1; then
-  command -v gzip >/dev/null 2>&1 || { echo "[offline] gzip is required when zstd is unavailable" >&2; exit 1; }
+if command -v zstd >/dev/null 2>&1; then
+  IMAGE_ARCHIVE=vllm-ray-image.tar.zst
+  IMAGE_COMPRESS_COMMAND=(zstd -T0 "-$ZSTD_LEVEL" -c)
+  IMAGE_DECOMPRESS_COMMAND=(zstd -dc)
+elif command -v gzip >/dev/null 2>&1; then
+  IMAGE_ARCHIVE=vllm-ray-image.tar.gz
+  IMAGE_COMPRESS_COMMAND=(gzip -1 -c)
+  IMAGE_DECOMPRESS_COMMAND=(gzip -dc)
+else
+  echo "[offline] gzip is required when zstd is unavailable" >&2
+  exit 1
 fi
 
 if (( INCLUDE_MODELS )); then
@@ -172,9 +181,14 @@ if ! grep -Eq '^Driver:[[:space:]]+docker-container[[:space:]]*$' <<<"$BUILDER_D
   exit 1
 fi
 if ! grep -Eq "Platforms:.*[[:space:],]${TARGET_PLATFORM}([/,*[:space:]]|$)" <<<"$BUILDER_DETAILS"; then
-  echo "[offline] builder $BUILDER_NAME cannot execute $TARGET_PLATFORM" >&2
-  echo "[offline] ARM64 emulation requires an official BuildKit image with bundled QEMU support" >&2
-  exit 1
+  # BuildKit can use its bundled emulator for platforms absent from the worker's list.
+  if (( EMULATED )) && docker exec "buildx_buildkit_${BUILDER_NAME}0" \
+      buildkit-qemu-aarch64 --version >/dev/null; then
+    echo "[offline] using BuildKit's bundled QEMU for $TARGET_PLATFORM"
+  else
+    echo "[offline] builder $BUILDER_NAME cannot execute $TARGET_PLATFORM" >&2
+    exit 1
+  fi
 fi
 
 SOURCE_COMMIT=unknown
@@ -236,42 +250,25 @@ mkdir -p "$BUILD_CONTEXT"
 cp "$BUILD_SOURCE_DIR/offline/Dockerfile.ray" "$BUILD_CONTEXT/Dockerfile.ray"
 cp "$RAY_CONSTRAINTS" "$BUILD_CONTEXT/ray-runtime-constraints.txt"
 
-IMAGE_TAR="$STAGING_DIR/vllm-ray-image.tar"
 echo "[offline] building $DERIVED_IMAGE for $TARGET_PLATFORM"
 docker buildx build --builder "$BUILDER_NAME" --platform "$TARGET_PLATFORM" \
   --build-arg "BASE_IMAGE=$VLLM_IMAGE" \
   --build-arg "RAY_VERSION=$RAY_VERSION" \
   --tag "$DERIVED_IMAGE" \
   --file "$BUILD_CONTEXT/Dockerfile.ray" \
-  --output "type=docker,dest=$IMAGE_TAR" \
-  "$BUILD_CONTEXT"
+  --output type=docker,dest=- \
+  "$BUILD_CONTEXT" | "${IMAGE_COMPRESS_COMMAND[@]}" > "$STAGING_DIR/$IMAGE_ARCHIVE"
 rm -rf -- "$BUILD_CONTEXT"
 
-echo "[offline] loading image archive for architecture inspection"
-docker load --input "$IMAGE_TAR"
-IMAGE_ARCH="$(docker image inspect "${IMAGE_INSPECT_ARGS[@]}" --format '{{.Architecture}}' "$DERIVED_IMAGE")"
-if [[ "$IMAGE_ARCH" != "$TARGET_IMAGE_ARCH" ]]; then
-  echo "[offline] built image architecture is $IMAGE_ARCH, expected $TARGET_IMAGE_ARCH" >&2
+echo "[offline] checking image identity in $IMAGE_ARCHIVE"
+IMAGE_IDENTITY="$("${IMAGE_DECOMPRESS_COMMAND[@]}" "$STAGING_DIR/$IMAGE_ARCHIVE" \
+  | python3 "$BUILD_SOURCE_DIR/offline/image_archive_platform.py")"
+read -r IMAGE_PLATFORM DERIVED_CONFIG_DIGEST DERIVED_MANIFEST_DIGEST <<<"$IMAGE_IDENTITY"
+if [[ "$IMAGE_PLATFORM" != "$TARGET_PLATFORM" ]]; then
+  echo "[offline] built image platform is $IMAGE_PLATFORM, expected $TARGET_PLATFORM" >&2
   exit 1
 fi
-
-if (( EMULATED )); then
-  # BuildKit's emulator is scoped to build RUN instructions, not docker run.
-  echo "[offline] Ray import verified during the emulated image build"
-else
-  echo "[offline] verifying Ray in the derived image"
-  docker run --rm --platform "$TARGET_PLATFORM" --entrypoint python3 "$DERIVED_IMAGE" \
-    -c 'import ray; print("ray", ray.__version__)'
-fi
-
-if command -v zstd >/dev/null 2>&1; then
-  IMAGE_ARCHIVE=vllm-ray-image.tar.zst
-  zstd -T0 "-$ZSTD_LEVEL" "$IMAGE_TAR" -o "$STAGING_DIR/$IMAGE_ARCHIVE"
-else
-  IMAGE_ARCHIVE=vllm-ray-image.tar.gz
-  gzip -1 -c "$IMAGE_TAR" > "$STAGING_DIR/$IMAGE_ARCHIVE"
-fi
-rm -f "$IMAGE_TAR"
+echo "[offline] Ray import verified during the image build"
 
 echo "[offline] downloading client wheels for $TARGET_ARCH Python $TARGET_PYTHON"
 WHEEL_DIR="$STAGING_DIR/wheels"
@@ -302,6 +299,8 @@ fi
 cat > "$STAGING_DIR/BUNDLE_INFO" <<EOF
 bundle_format=2
 derived_image=$DERIVED_IMAGE
+derived_config_digest=$DERIVED_CONFIG_DIGEST
+derived_manifest_digest=$DERIVED_MANIFEST_DIGEST
 base_image=$VLLM_IMAGE
 base_image_id=$BASE_IMAGE_ID
 ray_version=$RAY_VERSION

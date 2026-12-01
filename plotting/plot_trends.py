@@ -54,11 +54,12 @@ from matplotlib.ticker import FuncFormatter, NullFormatter
 from matplotlib.transforms import Bbox, blended_transform_factory
 
 from plot_results import (
-    COL_W, DUAL_NODE_CONFIGS, PANEL_H, TEXT_W, CONFIG_ORDER, CONFIG_STYLE,
+    COL_W, PANEL_H, TEXT_W, CONFIG_ORDER, CONFIG_STYLE,
     _model_values, _peak_row, _series_rows, _slug, _throughput_col,
     collapse_repeats, configs_present, draw_band, group, has,
     head_only_power, load_index, models_present, save, set_load_axis, set_rc,
 )
+from bench.parallelism import parallel_node_count
 from utils.campaign_output import resolve_campaign_output_path, resolve_index_path
 
 # ---- model metadata ----------------------------------------------------------
@@ -829,7 +830,7 @@ def fig_scale_trend(df, out, fmts):
         v = row.get("worker_weight_gb", np.nan)
         if pd.isna(v):
             return np.nan
-        return float(v) * (2.0 if cfg in DUAL_NODE_CONFIGS else 1.0)
+        return float(v) * parallel_node_count(cfg, default=1)
     fig, ax = plt.subplots(figsize=(COL_W * 1.35, PANEL_H + 0.3))
     seen_cfgs = []
     labels = []

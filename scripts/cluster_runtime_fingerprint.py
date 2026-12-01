@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit canonical two-node runtime facts and verify topology identity."""
+"""Emit canonical runtime facts for the GPU nodes discovered by Ray."""
 from __future__ import annotations
 
 import hashlib
@@ -7,6 +7,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 from typing import TypeAlias
@@ -16,9 +17,9 @@ import ray
 
 JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject: TypeAlias = dict[str, JsonValue]
-EXPECTED_ARGUMENT_COUNT = 11
+EXPECTED_ARGUMENT_COUNT = 5
+LOCAL_IMAGE_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 RUNTIME_ENV_NAMES = (
-    "NO_IFACE_MATCH",
     "NCCL_SOCKET_IFNAME",
     "GLOO_SOCKET_IFNAME",
     "NCCL_IB_DISABLE",
@@ -34,7 +35,6 @@ RUNTIME_ENV_NAMES = (
     "TRANSFORMERS_OFFLINE",
 )
 SHARED_RUNTIME_ENV_NAMES = (
-    "NO_IFACE_MATCH",
     "NCCL_IB_DISABLE",
     "NCCL_DEBUG",
     "NCCL_DEBUG_SUBSYS",
@@ -56,77 +56,20 @@ def package_version(package_name: str) -> str:
 
 if len(sys.argv) != EXPECTED_ARGUMENT_COUNT:
     raise SystemExit(
-        "usage: cluster_runtime_fingerprint.py HEAD_IP WORKER_IP IMAGE "
-        "RAY_VERSION TOPOLOGY_SHA256 HEAD_NODE_ID WORKER_NODE_ID "
-        "HEAD_IFACES WORKER_IFACES NO_IFACE_MATCH"
+        "usage: cluster_runtime_fingerprint.py IMAGE RAY_VERSION NCCL_IB_DISABLE NODE_COUNT"
     )
-
-(
-    head_ip,
-    worker_ip,
-    expected_image,
-    expected_ray,
-    expected_topology_sha256,
-    head_node_id,
-    worker_node_id,
-    head_interfaces,
-    worker_interfaces,
-    expected_no_iface_match,
-) = sys.argv[1:]
-if expected_no_iface_match not in {"0", "1"}:
-    raise SystemExit("NO_IFACE_MATCH must be exactly 0 or 1")
-expected_nodes_by_ip: dict[str, str] = {
-    head_ip: head_node_id,
-    worker_ip: worker_node_id,
-}
-expected_interfaces_by_node: dict[str, str] = {
-    head_node_id: head_interfaces,
-    worker_node_id: worker_interfaces,
-}
+expected_image, expected_ray, expected_transport, node_count = sys.argv[1:]
 ray.init(address="auto", log_to_driver=False)
 
 
 @ray.remote(num_cpus=0, num_gpus=0)
-def facts(
-    node_ids_by_ip: dict[str, str],
-    interfaces_by_node: dict[str, str],
-    topology_sha256: str,
-    no_iface_match: str,
-) -> JsonObject:
+def facts(expected_ip: str, expected_node_id: str) -> JsonObject:
     import torch
-    import ray as node_ray
 
-    node_ip = node_ray.util.get_node_ip_address()
-    expected_node_id = node_ids_by_ip.get(node_ip)
-    if expected_node_id is None:
-        raise RuntimeError(f"Ray task ran at undeclared node IP {node_ip}")
-    expected_interfaces = interfaces_by_node[expected_node_id]
-    observed_topology_sha256 = os.environ.get("TOPOLOGY_SHA256", "")
-    observed_node_id = os.environ.get("LOCAL_NODE_ID", "")
-    socket_interfaces = os.environ.get("NCCL_SOCKET_IFNAME", "")
-    gloo_interfaces = os.environ.get("GLOO_SOCKET_IFNAME", "")
-    observed_no_iface_match = os.environ.get("NO_IFACE_MATCH", "0")
-    if observed_no_iface_match != no_iface_match:
-        raise RuntimeError(
-            f"node {node_ip} NO_IFACE_MATCH mismatch: "
-            f"{observed_no_iface_match!r} != {no_iface_match!r}"
-        )
-    if observed_topology_sha256 != topology_sha256:
-        raise RuntimeError(
-            f"node {node_ip} topology digest mismatch: "
-            f"{observed_topology_sha256!r} != {topology_sha256!r}"
-        )
-    if observed_node_id != expected_node_id:
-        raise RuntimeError(
-            f"node {node_ip} ID mismatch: {observed_node_id!r} != "
-            f"{expected_node_id!r}"
-        )
-    if socket_interfaces != expected_interfaces or gloo_interfaces != expected_interfaces:
-        raise RuntimeError(
-            f"node {node_ip} interface mismatch: expected {expected_interfaces!r}, "
-            f"NCCL={socket_interfaces!r}, Gloo={gloo_interfaces!r}"
-        )
-
+    node_ip = ray.util.get_node_ip_address()
+    node_id = ray.get_runtime_context().get_node_id()
+    if (node_ip, node_id) != (expected_ip, expected_node_id):
+        raise RuntimeError(f"runtime probe landed on unexpected Ray node {node_ip} ({node_id})")
     gpu_query = subprocess.run(
         [
             "nvidia-smi",
@@ -167,15 +110,13 @@ def facts(
     runtime_environment: dict[str, str] = {
         name: os.environ.get(name, "") for name in RUNTIME_ENV_NAMES
     }
-    runtime_environment["NO_IFACE_MATCH"] = observed_no_iface_match
     shared_runtime_environment: dict[str, str] = {
         name: runtime_environment[name] for name in SHARED_RUNTIME_ENV_NAMES
     }
-    return {
-        "node_id": observed_node_id,
+    row: JsonObject = {
+        "node_id": node_id,
         "node_ip": node_ip,
-        "topology_sha256": observed_topology_sha256,
-        "expected_interfaces": expected_interfaces,
+        "hostname": os.environ.get("BENCH_HOSTNAME", platform.node()),
         "runtime_env": runtime_environment,
         "shared_runtime_env": shared_runtime_environment,
         "declared_image": os.environ.get("BENCH_VLLM_IMAGE", ""),
@@ -197,40 +138,67 @@ def facts(
         "application_graphics_clock_mhz": application_graphics_clock,
         "default_application_graphics_clock_mhz": default_application_graphics_clock,
     }
+    image_runtime_digest = os.environ.get("BENCH_VLLM_IMAGE_RUNTIME_DIGEST")
+    if image_runtime_digest:
+        row["image_runtime_digest"] = image_runtime_digest
+    return row
 
 
-expected_ips = [head_ip, worker_ip]
-active_gpu_ips = sorted(
-    node["NodeManagerAddress"]
-    for node in ray.nodes()
-    if node.get("Alive") and float(node.get("Resources", {}).get("GPU", 0)) > 0
-)
-if active_gpu_ips != sorted(expected_ips):
-    raise SystemExit(
-        f"expected GPU Ray nodes {sorted(expected_ips)}, found {active_gpu_ips}"
-    )
+gpu_nodes = [
+    node for node in ray.nodes()
+    if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
+]
+head_nodes = [
+    node for node in gpu_nodes
+    if "node:__internal_head__" in node["Resources"]
+]
+if len(head_nodes) != 1 or head_nodes[0]["NodeManagerAddress"] != ray.util.get_node_ip_address():
+    raise SystemExit("run the benchmark on the Ray head with one GPU")
+head_node = head_nodes[0]
+if any(node["Resources"]["GPU"] != 1 for node in gpu_nodes):
+    raise SystemExit("each DGX Spark Ray GPU node must advertise one GPU")
+if len({node["NodeManagerAddress"] for node in gpu_nodes}) != len(gpu_nodes):
+    raise SystemExit("Ray GPU nodes must have distinct IP addresses")
+if int(node_count) and len(gpu_nodes) != int(node_count):
+    raise SystemExit(f"requested {node_count} Ray GPU nodes, found {len(gpu_nodes)}")
 
+ordered_nodes = [head_node, *sorted(
+    (node for node in gpu_nodes if node != head_node),
+    key=lambda node: node["NodeManagerAddress"],
+)]
 references = [
-    facts.options(resources={f"node:{ip}": 0.001}).remote(
-        expected_nodes_by_ip,
-        expected_interfaces_by_node,
-        expected_topology_sha256,
-        expected_no_iface_match,
+    facts.options(resources={f"node:{node['NodeManagerAddress']}": 0.001}).remote(
+        node["NodeManagerAddress"], node["NodeID"]
     )
-    for ip in expected_ips
+    for node in ordered_nodes
 ]
 try:
-    rows = sorted(ray.get(references, timeout=90), key=lambda row: row["node_ip"])
+    rows: list[JsonObject] = ray.get(references, timeout=90)
 except ray.exceptions.GetTimeoutError:
     for reference in references:
         ray.cancel(reference, force=True)
     raise SystemExit("timed out after 90s collecting pinned per-node runtime facts")
 
-for row in rows:
-    if row["declared_image"] != expected_image:
+head_image_runtime_digest = rows[0].get("image_runtime_digest")
+can_compare_image_contents = (
+    LOCAL_IMAGE_ID_PATTERN.fullmatch(expected_image) is not None
+    and isinstance(head_image_runtime_digest, str)
+    and LOCAL_IMAGE_ID_PATTERN.fullmatch(head_image_runtime_digest) is not None
+)
+for index, row in enumerate(rows):
+    environment = row["runtime_env"]
+    if not isinstance(environment, dict) or environment["NCCL_IB_DISABLE"] != expected_transport:
+        raise SystemExit(f"node {row['node_ip']} has unexpected NCCL_IB_DISABLE")
+    declared_image = row["declared_image"]
+    has_matching_image_runtime = (
+        index > 0 and can_compare_image_contents
+        and isinstance(declared_image, str) and LOCAL_IMAGE_ID_PATTERN.fullmatch(declared_image) is not None
+        and row.get("image_runtime_digest") == head_image_runtime_digest
+    )
+    if declared_image != expected_image and not has_matching_image_runtime:
         raise SystemExit(
-            f"node {row['node_ip']} image mismatch: "
-            f"{row['declared_image']!r} != {expected_image!r}"
+            f"node {row['node_ip']} image mismatch: {declared_image!r} != {expected_image!r}. "
+            "Different local IDs require matching image contents recorded at Ray startup."
         )
     if row["declared_ray"] != expected_ray or row["ray"] != expected_ray:
         raise SystemExit(
@@ -239,7 +207,6 @@ for row in rows:
         )
 
 shared_node_facts = (
-    "declared_image",
     "python",
     "ray",
     "vllm",

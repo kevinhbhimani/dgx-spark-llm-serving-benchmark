@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and serialize a two-node cluster topology."""
+"""Read topology records saved by historical serving-v2 campaigns."""
 from __future__ import annotations
 
 import argparse

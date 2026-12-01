@@ -16,7 +16,7 @@ if [[ "$SINGLE_NODE_ONLY" == "1" && "${PURGE_WORKER:-0}" == "1" ]]; then
   echo "[preflight] PURGE_WORKER=1 is invalid with SINGLE_NODE_ONLY=1" >&2
   exit 2
 fi
-validate_execution_environment "${HEAD_IP:-}" "preflight role" || exit 1
+validate_execution_environment "preflight role" 0 || exit 1
 acquire_resource_lock || exit 1
 
 if [[ -z "${PYTHON:-}" ]]; then
@@ -117,10 +117,13 @@ capture_preflight_system_snapshot() {
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     snapshot_args+=(--local-only)
   else
-    snapshot_args+=(--cluster-config "$CLUSTER_CONFIG")
+    local ray_runtime
+    if ray_runtime="$(collect_ray_runtime)"; then
+      snapshot_args+=(--ray-runtime-stdin)
+    fi
   fi
   echo "[preflight] === Capture read-only system snapshot ==="
-  if "$PYTHON" "$HERE/scripts/system_snapshot.py" "${snapshot_args[@]}" 2>&1 \
+  if "$PYTHON" "$HERE/scripts/system_snapshot.py" "${snapshot_args[@]}" <<<"${ray_runtime:-}" 2>&1 \
       | tee "$PREFLIGHT_LOG_DIR/system-snapshot.log"; then
     echo "[preflight] system snapshot collection completed"
   else
@@ -166,7 +169,7 @@ purge_all_campaign_models() {
     return 0
   fi
 
-  local both_nodes_status=0
+  local cluster_status=0
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     MODEL_LABELS="$ALL_CONFIGURED_MODEL_LABELS" PURGE_WORKER=0 \
       PURGE_CACHE_GARBAGE=1 scripts/purge_model_cache.sh
@@ -176,13 +179,13 @@ purge_all_campaign_models() {
       PURGE_CACHE_GARBAGE=1 scripts/purge_model_cache.sh; then
     return 0
   else
-    both_nodes_status=$?
+    cluster_status=$?
   fi
 
-  echo "[preflight] two-node purge failed (exit $both_nodes_status); retrying the head cache"
+  echo "[preflight] cluster cache purge failed (exit $cluster_status); retrying the head cache"
   if MODEL_LABELS="$ALL_CONFIGURED_MODEL_LABELS" PURGE_WORKER=0 \
       PURGE_CACHE_GARBAGE=1 scripts/purge_model_cache.sh; then
-    echo "[preflight] configured head snapshots were purged"
+    echo "[preflight] head snapshots were purged"
   else
     echo "[preflight] head cache purge also failed" >&2
   fi
@@ -194,7 +197,7 @@ finish_preflight() {
   local original_status="$?"
   trap - EXIT INT TERM
 
-  local cache_cleanup_label="Purge all configured model snapshots on head and worker"
+  local cache_cleanup_label="Purge all configured model snapshots on all Ray GPU nodes"
   if [[ "${MODELS_ONDISK:-0}" == "1" ]]; then
     cache_cleanup_label="Retain configured model snapshots"
   elif [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
@@ -234,7 +237,6 @@ run_step "Verify campaign results and logs are writable" "output-writes" \
 
 run_step "Validate campaign plan and client environment" "plan" \
   env OUT_DIR="$CAMPAIGN_PREFLIGHT_OUT_DIR" PLAN_ONLY=1 \
-  CAMPAIGN_LABELS= CAMPAIGN_CONFIGS= \
   "$HERE/scripts/run_job.sh"
 
 if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
@@ -245,7 +247,7 @@ if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
   PREFLIGHT_RESULTS+=("SKIP: send/recv benchmark disabled (SINGLE_NODE_ONLY=1)")
   PREFLIGHT_RESULTS+=("SKIP: worker cache mirroring disabled (SINGLE_NODE_ONLY=1)")
 else
-  run_step "Verify ConnectX routes, links, and RDMA ports" "connectx" \
+  run_step "Verify local ConnectX interfaces and RDMA ports" "connectx" \
     "$HERE/scripts/verify_connectx.sh"
 fi
 
@@ -259,6 +261,6 @@ run_step "Run campaign gates, including all-reduce, and forced canary" \
   env OUT_DIR="$CAMPAIGN_PREFLIGHT_OUT_DIR" PLAN_ONLY=0 CANARY_FIRST=1 \
   STOP_AFTER_CANARY=1 \
   ALLOW_CANARY_FAILURES=0 PURGE_WEIGHTS=1 \
-  CAMPAIGN_LABELS= CAMPAIGN_CONFIGS= "$HERE/scripts/run_job.sh"
+  "$HERE/scripts/run_job.sh"
 
 exit 0

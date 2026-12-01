@@ -1,3 +1,5 @@
+# Serving labels encode vLLM parallel sizes: single, tpN, ppN, or tpNppM.
+# Each distributed launch requires TP × PP live Ray GPU nodes.
 # Model matrix for the RDMA campaign (methodology steady-exact-v4).
 #
 # scripts/run_job.sh walks this list IN ORDER, one model at a time:

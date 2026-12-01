@@ -16,7 +16,7 @@ weights are excluded unless `--include-models` is set.
 | `install_offline.sh` | Installer for each target node |
 | `BUNDLE_INFO` | Image, Ray, platform, Python, and requirements metadata |
 | `SHA256SUMS` | Checksums for bundle files except `SHA256SUMS` itself |
-| `SOURCE_RELEASE.json` | Source file hashes, modes, symlink targets, source identity, and dependency artifact identities |
+| `SOURCE_RELEASE.json` | Source commit, file hashes, modes, symlink targets, and dependency artifact identities |
 | `source_release.py` | Source update builder, validator, installer, and rollback command |
 | `commit.md` | Build source commit, branch, timestamp, and working-tree status |
 
@@ -44,11 +44,11 @@ The default output directory is `offline/offline-bundle/`. The builder refuses
 to overwrite an existing output path. The target defaults to `linux/arm64`
 and Python 3.12. Set `TARGET_PLATFORM=linux/amd64` for an x86_64 target.
 
-Git-backed builds require clean committed files within the packaged source
-scope. Results, secrets, virtual environments, and bundle outputs are excluded.
-The builder snapshots source before pulling the serving image. Image build
-inputs and the client lock are read from that snapshot. Git-free source trees
-are identified by their file manifest and record an unknown source commit.
+The builder snapshots the working tree before pulling the serving image and
+records the Git commit and working-tree state. Results, secrets, virtual
+environments, and bundle outputs are excluded. Image build inputs and the
+client lock are read from the snapshot. Git-free source trees record an unknown
+source commit.
 
 For an x86_64 Docker host targeting DGX Spark, pass `--emulated`:
 
@@ -58,9 +58,9 @@ offline/build_bundle.sh --emulated [--include-models] [OUTPUT_DIR]
 
 `--emulated` requires an x86_64 Docker host and `TARGET_PLATFORM=linux/arm64`.
 It also requires a Docker client with `docker image inspect --platform` and
-daemon API 1.49 or later. Emulated builds explicitly inspect the target
-platform's image ID and architecture. Unqualified inspection can return empty
-metadata when only the foreign platform is stored. See
+daemon API 1.49 or later. Emulated builds explicitly inspect the base image's
+ID and architecture for the target platform. Unqualified inspection can return
+empty metadata when only the foreign platform is stored. See
 [Docker image inspection](https://docs.docker.com/reference/cli/docker/image/inspect/)
 and the [containerd inspection fix](https://github.com/moby/moby/pull/54040).
 The Docker daemon's architecture determines the build mode, including when a
@@ -74,17 +74,19 @@ and leaves the selected Buildx builder unchanged. The
 requires a compatible builder driver.
 
 The script checks the builder's advertised target platforms before pulling
-vLLM. Official BuildKit images include
-[QEMU user-mode emulators](https://docs.docker.com/build/building/multi-platform/).
-The script does not install host-wide `binfmt` handlers. A builder without
-ARM64 support fails with an error. Emulated installation can take longer than
-native installation, especially when a dependency builds from source.
+vLLM. When `--emulated` is set and the builder omits ARM64 from that list,
+the script checks for `buildkit-qemu-aarch64` inside the builder container.
+BuildKit can use its [bundled QEMU emulator](https://docs.docker.com/build/building/multi-platform/)
+for ARM64 build steps without a host-wide `binfmt` handler. If neither check
+passes, the script exits before pulling vLLM. Emulated installation can take
+longer than native installation, especially when a dependency builds from source.
 
 The Dockerfile imports Ray during the image build. Import failure stops both
-build modes. Native builds also verify the loaded image with `docker run`.
-Emulated builds rely on the Dockerfile check because BuildKit's emulator does
-not enable host `docker run`. Both modes check the base and saved image
-architectures and download client wheels for the target Python and platform.
+build modes. Buildx streams the derived image directly into the compressed
+bundle archive. The builder checks the platform and records the config digest
+and OCI manifest digest in `BUNDLE_INFO` without loading the derived image into
+Docker. Legacy archives have a config digest only. The base image pull and the
+Buildx cache still use storage on the Docker host.
 
 ### Include model weights
 
@@ -107,7 +109,7 @@ MODEL_CACHE_DIR=/media/external-drive/huggingface \
 The cache root must contain a non-empty `hub/` directory. The builder excludes
 `hub/token` and `hub/.locks`; it does not validate snapshot completeness.
 On an x86_64 builder, add `--emulated` to the bundle command. This option does
-not change `scripts/predownload.sh`, which uses cluster topology and the
+not change `scripts/predownload.sh`, which uses the local model matrix and the
 serving image. An existing complete model cache can be archived on either
 architecture.
 To move the cache separately, omit `--include-models` and copy the cache to
@@ -128,15 +130,16 @@ rsync -avP --partial "$BUNDLE_DIR/" /media/external-drive/offline-bundle/
 ```
 
 Each target node requires Docker, Python 3.12, `tar`, `sha256sum`, and the
-compression tool named by the image archive (`zstd` or `gzip`). Run the
-installer from the copied bundle directory:
+compression tool named by the image archive (`zstd` or `gzip`). Run the copy of
+`install_offline.sh` beside `SHA256SUMS` in the transferred bundle.
 
 ```bash
-./install_offline.sh
+/media/external-drive/offline-bundle/install_offline.sh
 ```
 
 The installer checks checksums, host architecture, and Python major and minor
-version. It loads the image, extracts the source to
+version. It loads the image and checks its local Docker ID against the config
+and manifest digests when both are available. It extracts the source to
 `$HOME/dgx-spark-llm-serving-benchmark`, creates `.venv`, installs the
 wheelhouse without an index, and runs `scripts/check_environment.py`. Set
 `SRC_DIR` to choose another source directory. When installing model weights,
@@ -145,28 +148,27 @@ set. Set `HF_CACHE` to that path in each node's `.env` before running benchmark
 scripts so the source uses the extracted cache.
 
 New bundles register `.offline-release.json` in the installed source directory.
-The receipt records the source identity, runtime artifact identities, and
-installation time. `.offline-client-environment.json` records the validated
-client environment. Local source additions, edits, moves, and deletions do not
-block registration or verification. Verification lists local differences from
-the recorded release.
+The receipt records the source commit, source identity, runtime artifact
+identities, and installation time. Registration also caches the packaged source
+under `.offline-release-source/` for subsequent patch validation.
+`.offline-client-environment.json` records the validated client environment.
+Verification lists local differences from the recorded release.
 
-The source archive omits `.env` files and Git history. Configure each node's
-repo-local `.env` with `CLUSTER_CONFIG` when the default topology file does not
-match the local systems. Use the same canonical topology content on both nodes
-and configure the declared addresses on the hosts before starting Ray. Follow
-[cluster setup](../docs/cluster-setup.md) and
-[RDMA readiness](../docs/rdma-readiness.md) for hardware configuration.
+The source archive omits `.env` files and Git history. Configure the local
+`HF_CACHE` and any per-host fabric settings after installation. Workers join
+by the Ray head address. See [cluster setup](../docs/cluster-setup.md) and
+[RDMA readiness](../docs/rdma-readiness.md).
 
 ## Source-only updates
 
 Source updates reuse the original image, wheelhouse, virtual environment, and
-model cache. Each update contains a complete source archive and identifies its
-required baseline. Changes to `requirements.txt`, `requirements.lock`,
-`offline/Dockerfile.ray`, `scripts/runtime_defaults.sh`, or
+model cache. The patch archive contains added and changed files. The target
+manifest records deletions by omitting the removed paths. Changes to
+`requirements.txt`, `requirements.lock`, `offline/Dockerfile.ray`, `scripts/runtime_defaults.sh`, or
 `scripts/ray-runtime-constraints.txt` require a runtime rebuild.
 
-On the build host, create an update against the original bundle:
+On the build host, create a patch against the source currently in the bundle.
+`--base` defaults to `offline/offline-bundle/` in the source checkout.
 
 ```bash
 python3 offline/source_release.py build-patch \
@@ -174,12 +176,12 @@ python3 offline/source_release.py build-patch \
   /media/external-drive/source-update
 ```
 
-For a subsequent update, pass the previous source-update directory to `--base`.
-The output path must not exist. The command performs no image build, package
-download, model download, or hardware operation. Source snapshots include
-uncommitted changes and extra files, including backup cluster configurations.
-The generated source metadata records the Git commit and working-tree state.
-Git-free build trees record an unknown commit.
+Pass the previous patch directory to `--base` when building a patch for nodes
+that already applied it. The output path must not exist. The builder compares
+the current source with the baseline file manifest, which includes any
+uncommitted files packaged with that baseline. `PATCH_INFO.json` records the
+base and target Git commits and source hashes. The hashes identify exact source
+releases, including changes made without a new commit.
 
 Copy the update directory to each node. Stop campaigns and serving processes
 before applying updates. Patching an active campaign changes its source
@@ -191,8 +193,10 @@ SRC_DIR="$HOME/dgx-spark-llm-serving-benchmark"
 (cd "$PATCH_DIR" && sha256sum -c SHA256SUMS)
 ```
 
-For an installation made with an older bundle, register its source against
-that original bundle once. This command does not rebuild artifacts:
+For a node without a release receipt, register it against the bundle that
+matches its installed release. Register it against the same bundle if patch
+validation reports unavailable pristine files. Run registration before updating
+that bundle in place.
 
 ```bash
 python3 "$PATCH_DIR/source_release.py" register \
@@ -210,9 +214,9 @@ python3 "$PATCH_DIR/source_release.py" verify --source "$SRC_DIR"
 `check` validates the release receipt, archive contents, dependency inputs,
 file modes, symlinks, and the staged source's client environment. It lists local
 differences and the update's added, changed, and deleted paths without changing
-the installation. Local source differences do not block updates. Updates replace
-paths changed by the release and retain other local files, edits, moves, and
-deletions. A changed release path can replace a local file or directory.
+the installation. Updates replace paths changed by the release and retain other
+local files, edits, moves, and deletions. A changed release path can replace a
+local file or directory.
 `.env*`, results, caches, virtual environments, Git metadata, and `.offline-*`
 installation state remain excluded from source snapshots. Model availability
 and serving behavior remain subject to the benchmark preflights. A changed model
@@ -237,27 +241,69 @@ differ from the recorded release.
 Retained source history contains no wheels, container images, or model weights.
 Recovery refuses to overwrite source edits that match neither recorded release.
 
+### Update the bundle for future installations
+
+Apply the patch to the bundle directory once any older installations that need
+it have registered. Stop any installations using that bundle before applying.
+
+```bash
+python3 "$PATCH_DIR/source_release.py" apply --bundle /media/external-drive/offline-bundle
+```
+
+This refreshes the source archive, commit metadata, and checksums in place.
+Future installations use that source release. Apply the same patch again if a
+bundle update is interrupted.
+
 ## Run Ray and all-reduce
 
-On both nodes, set the image and Ray version from the copied bundle metadata.
-Set `BUNDLE_DIR` to the bundle directory on each node:
+On every node, resolve the installed image ID and set the Ray version using
+the copied bundle metadata. Set `BUNDLE_DIR` to the bundle directory on each
+node:
 
 ```bash
 BUNDLE_DIR=/media/external-drive/offline-bundle
-export VLLM_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
+DERIVED_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
+export VLLM_IMAGE="$(docker image inspect --format '{{.Id}}' "$DERIVED_IMAGE")"
 export RAY_VERSION="$(awk -F= '$1 == "ray_version" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
 cd "$HOME/dgx-spark-llm-serving-benchmark"
 source scripts/connectx_env.sh
 ```
 
-Start the Ray head on one node and the worker on the other:
+`VLLM_IMAGE` holds the full local Docker ID used to launch Ray. Docker's classic
+image store can report the config digest. The containerd image store can report
+the OCI manifest digest for the same image. Ray startup records a digest of
+the installed image's platform, ordered filesystem layers, and runtime config.
+The benchmark accepts different local IDs when those digests match. Runtime
+records retain each node's launch ID. Retain the head's local `VLLM_IMAGE` in
+the shell that runs the benchmark.
+
+For a mixed-store cluster, restart Ray on each node after updating the source
+to record the image digest. If the benchmark reports different image contents,
+verify the copied bundle with `(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)`
+and load the archive in the Docker context used to run Ray. The `derived_image`
+tag is reused across builds.
+
+If Ray is already running, compare the container's image ID and launch reference
+on every node. A tag change takes effect the next time the container is created.
 
 ```bash
-scripts/start_ray.sh head
-scripts/start_ray.sh worker
+docker container inspect --format '{{.Image}} {{.Config.Image}}' "${VLLM_CONTAINER:-vllm-spark}"
 ```
 
-After both nodes report `Active`, run this on the head:
+Start one head, then join each worker. Replace the example address with the
+head's reachable IPv4 address.
+
+```bash
+# Head
+RAY_NODE_IP=192.0.2.10 scripts/start_ray.sh head
+
+# Each worker
+scripts/start_ray.sh worker 192.0.2.10:6379
+```
+
+Use separate head addresses and disjoint hosts for independent offline
+clusters. After the GPUs appear in `docker exec vllm-spark ray status`,
+run the cluster-wide all-reduce on the head when two or more GPUs participate.
 
 ```bash
 scripts/ray_allreduce_bench.sh
@@ -276,8 +322,8 @@ SKIP_GIT_CHECK=1 MODELS_ONDISK=1 HF_CACHE="/media/$USER/external-drive/huggingfa
   scripts/run_job.sh
 ```
 
-Disk mode validates the pinned head snapshots locally, mirrors dual-node
-groups over the cluster network, and retains model snapshots throughout
+Disk mode validates the pinned head snapshots locally, mirrors distributed
+model groups to every Ray GPU worker, and retains model snapshots throughout
 canaries and measurements. Set the cache path on each node before starting
 Ray. `MODELS_ONDISK=0` or an unset variable selects JIT acquisition. The
 campaign schedule and measurement methodology are shared by both modes.
@@ -312,7 +358,8 @@ cd "$HOME/dgx-spark-llm-serving-benchmark"
 source .venv/bin/activate
 export PYTHON="$PWD/.venv/bin/python"
 BUNDLE_DIR=/media/external-drive/offline-bundle
-export VLLM_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
+DERIVED_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
+export VLLM_IMAGE="$(docker image inspect --format '{{.Id}}' "$DERIVED_IMAGE")"
 export RAY_VERSION="$(awk -F= '$1 == "ray_version" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
 source scripts/connectx_env.sh
 ```
@@ -335,18 +382,21 @@ RUN_JOB_CACHE_READY=1 HF_HUB_OFFLINE=1 \
   OUT_DIR=results/offline-single scripts/run_models.sh single
 ```
 
-For dual-node runs, validate the required cache on both nodes. `RUN_JOB_CACHE_READY=1`
-also skips the runner's worker-cache mirror, so each node must have the complete
-snapshot cache before launch. Start Ray on both nodes, then run this command on
-the head:
+For distributed runs, validate the cache on every participating node.
+`RUN_JOB_CACHE_READY=1` skips cache mirroring, so each node needs the complete
+snapshot before launch. Start Ray, then run the sweep on its head.
 
 ```bash
 RUN_JOB_CACHE_READY=1 HF_HUB_OFFLINE=1 \
   OUT_DIR=results/offline-tp2 scripts/run_models.sh tp2
 ```
 
-Use `pp2` in place of `tp2` for pipeline parallel. A missing or incomplete
-snapshot stops at the local cache preflight before server launch. The
+Use `pp2` for two-stage pipeline parallelism. For larger clusters, add labels
+such as `pp3`, `tp4`, or `tp2pp2` to the relevant `configs/models.yaml` entries
+or a file selected with `MODELS_YAML`. A distributed run requires exactly
+TP × PP GPU nodes. Set `CAMPAIGN_CONFIGS` to select those labels in the offline
+campaign. Select `single` for a head-only Ray campaign. The cache preflight
+requires the pinned files on each serving node. The
 `run_job.sh` campaign wrapper requires a clean committed Git checkout unless
 `SKIP_GIT_CHECK=1` is set.
 

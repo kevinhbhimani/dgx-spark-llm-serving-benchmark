@@ -31,7 +31,7 @@ class SourcePolicyTests(unittest.TestCase):
 
     def test_campaign_source_gate_checks_hashes_without_git(self: SourcePolicyTests) -> None:
         source = (ROOT / "scripts/run_job.sh").read_text()
-        function = source[source.index("source_tree_ok() {"):source.index("cluster_runtime_ok() {")]
+        function = source[source.index("source_tree_ok() {"):source.index("collect_solo_runtime() {")]
         fingerprint = provenance.source_fingerprint()
         script = 'log() { echo "$*"; }\n' + function + "\nsource_tree_ok\n"
         with tempfile.TemporaryDirectory() as temporary:

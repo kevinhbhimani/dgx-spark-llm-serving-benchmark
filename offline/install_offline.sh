@@ -5,11 +5,20 @@ set -euo pipefail
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$BUNDLE_DIR"
 
+if [[ -e .offline-bundle-update ]]; then
+  echo '[offline] Interrupted bundle update. Apply the same patch again before installing.' >&2
+  exit 1
+fi
+
 command -v docker >/dev/null 2>&1 || { echo "[offline] docker is required" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "[offline] python3 is required" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { echo "[offline] tar is required" >&2; exit 1; }
 command -v sha256sum >/dev/null 2>&1 || { echo "[offline] sha256sum is required" >&2; exit 1; }
-[[ -f SHA256SUMS ]] || { echo "[offline] SHA256SUMS is missing" >&2; exit 1; }
+if [[ ! -f SHA256SUMS ]]; then
+  printf '[offline] SHA256SUMS is missing from %s\n' "$BUNDLE_DIR" >&2
+  echo '[offline] Copy the complete output of build_bundle.sh and run its install_offline.sh.' >&2
+  exit 1
+fi
 [[ -f BUNDLE_INFO ]] || { echo "[offline] BUNDLE_INFO is missing" >&2; exit 1; }
 
 echo "[offline] verifying checksums"
@@ -17,6 +26,8 @@ sha256sum -c SHA256SUMS
 
 bundle_format=""
 derived_image=""
+derived_config_digest=""
+derived_manifest_digest=""
 target_platform=""
 target_arch=""
 target_python=""
@@ -30,6 +41,8 @@ while IFS='=' read -r field value || [[ -n "$field$value" ]]; do
   case "$field" in
     bundle_format) bundle_format="$value" ;;
     derived_image) derived_image="$value" ;;
+    derived_config_digest) derived_config_digest="$value" ;;
+    derived_manifest_digest) derived_manifest_digest="$value" ;;
     target_platform) target_platform="$value" ;;
     target_arch) target_arch="$value" ;;
     target_python) target_python="$value" ;;
@@ -73,6 +86,16 @@ if [[ "$target_arch" != "$EXPECTED_ARCH" ]]; then
 fi
 if [[ ! "$derived_image" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
   echo "[offline] invalid image name in BUNDLE_INFO" >&2
+  exit 1
+fi
+IMAGE_DIGEST_PATTERN='^sha256:[0-9a-f]{64}$'
+if [[ -n "$derived_config_digest" && ! "$derived_config_digest" =~ $IMAGE_DIGEST_PATTERN ]]; then
+  echo "[offline] invalid derived_config_digest in BUNDLE_INFO" >&2
+  exit 1
+fi
+if [[ -n "$derived_manifest_digest" ]] \
+    && [[ ! "$derived_manifest_digest" =~ $IMAGE_DIGEST_PATTERN || -z "$derived_config_digest" ]]; then
+  echo "[offline] invalid derived_manifest_digest or missing derived_config_digest in BUNDLE_INFO" >&2
   exit 1
 fi
 if [[ ! "$ray_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -135,6 +158,20 @@ if [[ "$IMAGE_ARCH" != "$EXPECTED_IMAGE_ARCH" ]]; then
   echo "[offline] loaded image architecture is $IMAGE_ARCH, expected $EXPECTED_IMAGE_ARCH" >&2
   exit 1
 fi
+IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$derived_image")"
+if [[ ! "$IMAGE_ID" =~ $IMAGE_DIGEST_PATTERN ]]; then
+  echo "[offline] loaded image has an invalid local image ID: $IMAGE_ID" >&2
+  exit 1
+fi
+if [[ -n "$derived_config_digest" && "$IMAGE_ID" != "$derived_config_digest" ]]; then
+  if [[ -z "$derived_manifest_digest" ]]; then
+    echo "[offline] legacy archive has no OCI manifest digest for local image ID $IMAGE_ID" >&2
+  elif [[ "$IMAGE_ID" != "$derived_manifest_digest" ]]; then
+    echo "[offline] $derived_image resolves to $IMAGE_ID after loading $image_archive" >&2
+    echo "[offline] expected bundle image ID $derived_config_digest or $derived_manifest_digest" >&2
+    exit 1
+  fi
+fi
 
 SRC_DIR="${SRC_DIR:-$HOME/dgx-spark-llm-serving-benchmark}"
 mkdir -p "$SRC_DIR"
@@ -180,12 +217,12 @@ fi
 
 cat <<EOF
 
-[offline] image loaded: $derived_image
+[offline] image loaded: $derived_image ($IMAGE_ID)
 [offline] source extracted: $SRC_DIR
 [offline] client environment validated
 
 Export on both nodes before running scripts:
-  export VLLM_IMAGE="$derived_image"
+  export VLLM_IMAGE="$IMAGE_ID"
   export RAY_VERSION="$ray_version"
   cd "$SRC_DIR"
   source scripts/connectx_env.sh

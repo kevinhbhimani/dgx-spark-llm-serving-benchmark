@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,8 @@ class OfflineBundleTests(unittest.TestCase):
         self.commands_directory = self.root / "commands"
         for directory in (self.offline_directory, self.scripts_directory, self.commands_directory):
             directory.mkdir(parents=True)
-        for name in ("build_bundle.sh", "Dockerfile.ray", "install_offline.sh", "source_release.py"):
+        for name in ("build_bundle.sh", "Dockerfile.ray", "image_archive_platform.py",
+                     "install_offline.sh", "source_release.py"):
             shutil.copy2(ROOT / "offline" / name, self.offline_directory / name)
         for name in ("load_env.sh", "runtime_defaults.sh", "ray-runtime-constraints.txt"):
             shutil.copy2(ROOT / "scripts" / name, self.scripts_directory / name)
@@ -35,10 +37,13 @@ class OfflineBundleTests(unittest.TestCase):
         self._write_command(
             "docker",
             f"#!{sys.executable}\n" + r'''
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import sys
+import tarfile
 
 arguments = sys.argv[1:]
 with Path(os.environ["COMMAND_LOG"]).open("a", encoding="utf-8") as command_log:
@@ -65,22 +70,38 @@ elif arguments[:2] == ["image", "inspect"]:
     if "{{.Id}}" in arguments:
         print("sha256:" + ("1" if "--platform" in arguments else "0") * 64)
     else:
-        image_kind = "DERIVED" if arguments[-1].startswith("dgx-spark-vllm-ray:") else "BASE"
-        architecture = os.environ.get(image_kind + "_IMAGE_ARCH", "arm64")
+        architecture = os.environ.get("BASE_IMAGE_ARCH", "arm64")
         if "--platform" not in arguments:
             architecture = os.environ.get("UNQUALIFIED_IMAGE_ARCH", architecture)
         print(architecture)
 elif arguments[:2] == ["buildx", "build"]:
     if os.environ.get("FAIL_BUILD") == "1":
         raise SystemExit(17)
-    destination = arguments[arguments.index("--output") + 1].removeprefix("type=docker,dest=")
-    Path(destination).write_bytes(b"synthetic Docker archive fixture\n")
-elif arguments[:1] == ["load"]:
-    if not Path(arguments[arguments.index("--input") + 1]).is_file():
-        raise SystemExit("image archive is missing")
-elif arguments[:1] == ["run"]:
-    if os.environ.get("FAIL_RUN") == "1":
-        raise SystemExit(19)
+    if arguments[arguments.index("--output") + 1] != "type=docker,dest=-":
+        raise SystemExit("expected the Docker archive on stdout")
+    is_legacy_archive = os.environ.get("LEGACY_IMAGE_ARCHIVE") == "1"
+    path_prefix, path_suffix = ("", ".json") if is_legacy_archive else ("blobs/sha256/", "")
+    config = json.dumps({"os": "linux", "architecture": os.environ.get("DERIVED_IMAGE_ARCH", "arm64")}).encode()
+    config_digest = hashlib.sha256(config).hexdigest()
+    config_path = path_prefix + config_digest + path_suffix
+    manifest_config = config_path
+    if os.environ.get("MISSING_IMAGE_CONFIG") == "1":
+        manifest_config = path_prefix + "b" * 64 + path_suffix
+    members = [
+        (config_path, config),
+        ("manifest.json", json.dumps([{"Config": manifest_config, "RepoTags": ["synthetic:fixture"], "Layers": []}]).encode()),
+    ]
+    if not is_legacy_archive:
+        referenced_digest = "0" * 64 if os.environ.get("MISMATCHED_OCI_CONFIG") == "1" else config_digest
+        manifest = json.dumps({"config": {"digest": "sha256:" + referenced_digest}}).encode()
+        manifest_digest = hashlib.sha256(manifest).hexdigest()
+        index = json.dumps({"manifests": [{"digest": "sha256:" + manifest_digest}]}).encode()
+        members.extend((("blobs/sha256/" + manifest_digest, manifest), ("index.json", index)))
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+        for name, contents in reversed(members) if is_legacy_archive else members:
+            member = tarfile.TarInfo(name)
+            member.size = len(contents)
+            archive.addfile(member, io.BytesIO(contents))
 else:
     raise SystemExit("unexpected Docker command: " + repr(arguments))
 ''',
@@ -159,6 +180,8 @@ destination = Path(arguments[arguments.index("--dest") + 1])
             "target_platform=linux/arm64\n",
             (self.output_directory / "BUNDLE_INFO").read_text(encoding="utf-8"),
         )
+        image_archives = [path.name for path in self.output_directory.glob("vllm-ray-image.tar*")]
+        self.assertIn(image_archives, (["vllm-ray-image.tar.zst"], ["vllm-ray-image.tar.gz"]))
         self.assertEqual(list(self.offline_directory.glob(".offline-bundle.*")), [])
 
     def test_native_arm_build_needs_no_flag(self: OfflineBundleTests) -> None:
@@ -166,16 +189,23 @@ destination = Path(arguments[arguments.index("--dest") + 1])
         self.assertEqual(result.returncode, 0, result.stderr)
         self._assert_bundle_complete()
         commands = self._commands()
-        self.assertTrue(any(command[:2] == ["docker", "run"] for command in commands))
+        self.assertFalse(any(command[0] == "docker" and command[1] in {"load", "run"} for command in commands))
         self.assertTrue(any(command[:3] == ["docker", "buildx", "create"] for command in commands))
         self.assertFalse(any("--use" in command for command in commands))
+        config_digest = "sha256:" + hashlib.sha256(b'{"os": "linux", "architecture": "arm64"}').hexdigest()
+        manifest_digest = "sha256:" + hashlib.sha256(
+            json.dumps({"config": {"digest": config_digest}}).encode()
+        ).hexdigest()
+        bundle_metadata = (self.output_directory / "BUNDLE_INFO").read_text(encoding="utf-8")
+        self.assertIn(f"derived_config_digest={config_digest}\n", bundle_metadata)
+        self.assertIn(f"derived_manifest_digest={manifest_digest}\n", bundle_metadata)
 
     def test_emulated_build_targets_arm_without_host_execution(self: OfflineBundleTests) -> None:
         result = self._run_builder(("--emulated",), {"DOCKER_TEST_PLATFORM": "linux/x86_64"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self._assert_bundle_complete()
         commands = self._commands()
-        self.assertFalse(any(command[:2] == ["docker", "run"] for command in commands))
+        self.assertFalse(any(command[0] == "docker" and command[1] in {"load", "run"} for command in commands))
         self.assertFalse(any("--privileged" in command for command in commands))
         build_command = next(command for command in commands if command[:3] == ["docker", "buildx", "build"])
         self.assertEqual(build_command[build_command.index("--platform") + 1], "linux/arm64")
@@ -184,7 +214,7 @@ destination = Path(arguments[arguments.index("--dest") + 1])
         self.assertIn("--only-binary=:all:", wheel_command)
         self.assertIn("manylinux_2_28_aarch64", wheel_command)
         self.assertNotIn("manylinux_2_28_x86_64", wheel_command)
-        self.assertIn("Ray import verified during the emulated image build", result.stdout)
+        self.assertIn("Ray import verified during the image build", result.stdout)
 
     def test_cross_build_without_flag_stops_before_builder_creation(self: OfflineBundleTests) -> None:
         result = self._run_builder(overrides={"DOCKER_TEST_PLATFORM": "linux/amd64"})
@@ -211,7 +241,7 @@ destination = Path(arguments[arguments.index("--dest") + 1])
             command for command in self._commands()
             if command[:3] == ["docker", "image", "inspect"]
         ]
-        self.assertEqual(len(inspections), 6)
+        self.assertEqual(len(inspections), 4)
         for command in inspections:
             self.assertIn("--platform", command)
             self.assertEqual(command[command.index("--platform") + 1], "linux/arm64")
@@ -233,6 +263,7 @@ destination = Path(arguments[arguments.index("--dest") + 1])
             "TARGET_PLATFORM": "linux/amd64",
             "BASE_IMAGE_ARCH": "amd64",
             "DERIVED_IMAGE_ARCH": "amd64",
+            "LEGACY_IMAGE_ARCHIVE": "1",
         })
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("target_platform=linux/amd64\n", (self.output_directory / "BUNDLE_INFO").read_text())
@@ -263,25 +294,38 @@ destination = Path(arguments[arguments.index("--dest") + 1])
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_wrong_base_or_derived_image_architecture_fails(self: OfflineBundleTests) -> None:
-        for image_kind in ("BASE", "DERIVED"):
-            with self.subTest(image_kind=image_kind):
-                result = self._run_builder(overrides={image_kind + "_IMAGE_ARCH": "amd64"})
+        for override, error in (
+            ("BASE_IMAGE_ARCH", "base image architecture is amd64, expected arm64"),
+            ("DERIVED_IMAGE_ARCH", "built image platform is linux/amd64, expected linux/arm64"),
+        ):
+            with self.subTest(override=override):
+                result = self._run_builder(overrides={override: "amd64"})
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("image architecture is amd64, expected arm64", result.stderr)
+                self.assertIn(error, result.stderr)
                 self.assertFalse(self.output_directory.exists())
                 self.assertEqual(list(self.offline_directory.glob(".offline-bundle.*")), [])
 
     def test_failed_build_does_not_publish_bundle(self: OfflineBundleTests) -> None:
-        result = self._run_builder(("--emulated",), {
-            "DOCKER_TEST_PLATFORM": "linux/amd64", "FAIL_BUILD": "1",
-        })
-        self.assertEqual(result.returncode, 17, result.stderr)
+        for arguments, host_platform in (((), "linux/aarch64"), (("--emulated",), "linux/amd64")):
+            with self.subTest(host_platform=host_platform):
+                result = self._run_builder(arguments, {
+                    "DOCKER_TEST_PLATFORM": host_platform, "FAIL_BUILD": "1",
+                })
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertFalse(self.output_directory.exists())
+                self.assertEqual(list(self.offline_directory.glob(".offline-bundle.*")), [])
+
+    def test_missing_manifest_config_does_not_publish_bundle(self: OfflineBundleTests) -> None:
+        result = self._run_builder(overrides={"MISSING_IMAGE_CONFIG": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Docker archive is missing an image config", result.stderr)
         self.assertFalse(self.output_directory.exists())
         self.assertEqual(list(self.offline_directory.glob(".offline-bundle.*")), [])
 
-    def test_native_ray_verification_failure_is_fatal(self: OfflineBundleTests) -> None:
-        result = self._run_builder(overrides={"FAIL_RUN": "1"})
-        self.assertEqual(result.returncode, 19, result.stderr)
+    def test_oci_manifest_referencing_a_different_config_does_not_publish_bundle(self: OfflineBundleTests) -> None:
+        result = self._run_builder(overrides={"MISMATCHED_OCI_CONFIG": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OCI manifest does not identify the image config", result.stderr)
         self.assertFalse(self.output_directory.exists())
 
     def test_existing_output_is_preserved_before_docker_access(self: OfflineBundleTests) -> None:

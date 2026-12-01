@@ -1,7 +1,6 @@
 # Full campaign runbook
 
-This runbook covers the full RDMA campaign on two configured DGX Spark GB10
-systems. It links to
+This runbook covers the RDMA campaign on a DGX Spark Ray cluster. It links to
 [cluster setup](cluster-setup.md) for firmware, cabling, Netplan, and ConnectX
 configuration and to [RDMA readiness](rdma-readiness.md) for result
 interpretation and publication checks. Run commands from the repository root
@@ -9,14 +8,9 @@ unless a step names a different node or directory.
 
 ## Roles and campaign inputs
 
-- The node selected by `head_node` is the Ray head and benchmark client.
-- The other configured node is the Ray worker.
-- `CLUSTER_CONFIG` defines both nodes, their IPv4 addresses, interface names,
-  the Ray port, and the selected head. `scripts/connectx_env.sh` loads the
-  pinned vLLM image and Ray version.
-- `configs/cluster.yaml` is the default topology file.
-  `configs/cluster.example.yaml` uses documentation-only addresses and
-  hostnames. Set `CLUSTER_CONFIG` to use a different topology file.
+- The host running `scripts/start_ray.sh head` runs the campaign client.
+- Workers join by the head's `host:port` address. Ray reports the live GPU
+  nodes. Configure local fabric settings on each host.
 - `configs/models.yaml` defines model revisions, serving configurations, and
   the run-wide `gpu_util_default`. The shipped value is `0.80` for every
   model and serving configuration. `GPU_UTIL` overrides the shared target for
@@ -29,13 +23,13 @@ unless a step names a different node or directory.
 - `configs/experiment.yaml` defines workload lengths, measurement windows, and
   required metrics.
 - `scripts/ray-runtime-constraints.txt` pins the Ray dependency versions used
-  on both nodes. `scripts/start_ray.sh` checks its Ray pin against
+  on every node. `scripts/start_ray.sh` checks its Ray pin against
   `RAY_VERSION` before starting a container.
 
 ## Solo campaign
 
 Set `SINGLE_NODE_ONLY=1` for local readiness and campaign execution on one
-host. The solo path does not read `CLUSTER_CONFIG`, check a peer, or query Ray.
+host. The solo path checks the local host and uses a standalone container.
 The serving container uses the `-solo` suffix. The client connects to
 `127.0.0.1`. Local GPU readiness, cache access, canaries, power sampling,
 metrics, result checks, and local cache cleanup remain active. ConnectX,
@@ -79,15 +73,15 @@ Resume the same `OUT_DIR` on the same host with matching workload, source,
 runtime, serving, and model-selection identity. A solo campaign cannot resume a
 dual campaign directory.
 
-Topology entrypoints default `CLUSTER_CONFIG` to
-`<repo-root>/configs/cluster.yaml` on both systems. Set an override only when
-using a different file. The canonical topology digests must match, and local
-paths may differ:
+## Ray configurations
 
-```bash
-# Optional override when the default file does not describe this cluster.
-# export CLUSTER_CONFIG=/path/to/site/cluster.yaml
-```
+`CAMPAIGN_CONFIGS=single` runs a campaign on a Ray head with no workers.
+Distributed configurations use `tpN`, `ppN`, or `tpNppM` labels in the model
+matrix. Each distributed configuration uses TP × PP live Ray GPU nodes,
+with the same GPU count across the distributed legs of a campaign. Add the
+labels to the relevant model entries and use `MODELS_YAML` for a custom
+matrix. The serial entrypoint applies the same selection to its plan,
+canary, and benchmark stages.
 
 ## Campaign output path
 
@@ -110,9 +104,9 @@ campaign identity differs from the current inputs. A new campaign can claim
 an existing root that contains only preflight artifacts and empty
 `results/` and `logs/` directories.
 
-The campaign identity includes the raw cluster YAML file hash and canonical
-topology digest. New campaigns copy `cluster.yaml` and its raw and canonical
-digests to `OUT_DIR/results/inputs/`. A topology change requires a new `OUT_DIR`.
+The campaign identity records the live Ray runtime fingerprint. The serving
+policy records each GPU node's Ray identity, address, and runtime facts.
+Membership or runtime changes require a fresh `OUT_DIR`.
 
 The default target is 80%. Set `GPU_UTIL` in the selected head's environment
 to override it for planning, validation, memory preflight, and every serving
@@ -139,16 +133,16 @@ under `OUT_DIR/logs/`, and preflight artifacts under
 
 | Task | Run command on | Nodes involved |
 | --- | --- | --- |
-| Firmware, Netplan, configured hostnames, and local ConnectX checks | Both nodes | Each command checks the local node |
+| Firmware, Netplan, hostnames, and local ConnectX checks | Each host | Each command checks the local node |
 | Software checks, client environment, and `PLAN_ONLY=1` | The selected head | Local checkout and Python environment; no cluster work |
-| `scripts/verify_connectx.sh` | Both nodes | Checks local addresses, routes, and peers for every configured rail |
-| `scripts/start_ray.sh head` / `worker` | The selected head / worker | Starts Ray on both nodes |
-| Ray status, RDMA microbenchmarks, canary, and full campaign | The selected head | Ray uses the worker for distributed benchmarks and dual-node serving |
+| `scripts/verify_connectx.sh` | Each host | Checks local IPv4 interfaces and active RDMA ports |
+| `scripts/start_ray.sh head` / `worker <head-address>:6379` | The selected head / worker | Starts Ray on every node |
+| Ray status, RDMA microbenchmarks, canary, and full campaign | The selected head | Ray uses the discovered GPU nodes |
 | `scripts/hardware_smoke.sh` | The selected head | Single-node diagnostic using the selected head's GPU |
 | `scripts/predownload.sh` | The selected head | Acquires selected pinned snapshots before single- or dual-node runs |
-| `scripts/purge_model_cache.sh` | The selected head | Purges both caches while Ray is active; otherwise purges only the head |
-| `scripts/start_ray.sh stop` | Both nodes | Stops the local Ray container on each node |
-| Perftest suite | The selected head client and worker host | Both nodes use separate client and server commands |
+| `scripts/purge_model_cache.sh` | The selected head | Purges caches on all Ray GPU nodes while Ray is active; otherwise purges only the head |
+| `scripts/start_ray.sh stop` | Each host | Stops the local Ray container on each node |
+| Perftest suite | The selected head client and worker host | Each host use separate client and server commands |
 
 Firmware, Netplan, and `/etc/hosts` changes require an administrator. Researchers
 using preconfigured nodes can run the client setup, cache checks, unit suite,
@@ -157,7 +151,7 @@ the Docker daemon, provisioned by the sysadmin before repository setup.
 `DROP_CACHES=1` is unsupported; remove it from the environment and `.env`.
 
 Keep the image digest, Ray version, constraints file, model matrix, and
-experiment configuration identical across the two checkouts. Commit changes
+experiment configuration identical across the participating checkouts. Commit changes
 before running the campaign. `scripts/run_job.sh` stops if benchmark sources
 or inputs under its protected paths have uncommitted, staged, or untracked
 changes.
@@ -174,33 +168,30 @@ baseline registration, validation, installation, and rollback.
 
 The benchmark source fingerprint covers Python modules under `bench/`, the
 planning and manifest modules in `scripts/campaign/`, the dependency-lock
-module in `scripts/contracts/`, the topology loader, and the launch and
+module in `scripts/contracts/`, the launch and
 microbenchmark scripts. The campaign manifest lists Python modules recursively
-under `scripts/` and the saved topology inputs.
+under `scripts/` and the recorded runtime facts.
 New measurements after a source refactor require a fresh `OUT_DIR`. Existing
 partial campaigns retain their recorded fingerprint and must be completed or
 verified with the source revision that produced their rows.
 
-## Prepare the two nodes
+## Prepare the nodes
 
-1. Complete [cluster setup](cluster-setup.md) on both nodes. Confirm every
-   configured fabric interface, peer route, and requested RDMA mapping.
-2. Check out the same committed repository revision on the selected head and
-   worker. Confirm
-   that Docker can access the pinned `VLLM_IMAGE` on both nodes.
+1. Complete [cluster setup](cluster-setup.md) on every node. Confirm every
+   host can reach the head on the selected fabric.
+2. Check out the same committed repository revision on each participating host. Confirm
+   that Docker can access the pinned `VLLM_IMAGE` on every node.
 3. Keep at least 200 GB free in each node's Hugging Face cache. The largest
    shipped snapshot is about 163 GB. `predownload.sh` reserves 10 GiB by
    default; set `PREDOWNLOAD_MIN_FREE_GB` to change that reserve.
 4. Put `HF_TOKEN` in a permission-restricted, repo-local `.env` on the selected
    head when the campaign includes gated repositories. Run `chmod 600 .env`
    after editing the file. The token is used for downloads from Hugging Face.
-   The worker receives model files from the selected head and does not need
+   Each worker receives model files from the selected head and does not need
    Hugging Face access for those files.
-5. Install PyYAML from the locked environment on both hosts before Ray startup.
-   The selected head also needs the full locked client environment. Each node
+5. Install the locked client environment on the head. Each node
    has its own cache. Cache-using script entry points source
    `scripts/connectx_env.sh`, which loads the repo-local `.env`, defaults
-   `CLUSTER_CONFIG` to the repo's `configs/cluster.yaml`, and defaults
    `HF_CACHE` to `$HOME/.cache/huggingface-$UID`. Scripts derive
    `HF_HUB_CACHE=$HF_CACHE/hub` and mount the cache at `/hf-cache` in
    containers. No cache variable needs to be set for the default location. The
@@ -236,7 +227,7 @@ and [cache guide](https://huggingface.co/docs/huggingface_hub/guides/manage-cach
 
 Existing caches can contain detached revisions, incomplete downloads, and
 unreferenced blobs from earlier downloads. The purge wrapper removes this cache
-garbage by default. Start Ray on both nodes and preview the removals on the
+garbage by default. Start Ray on every node and preview the removals on the
 selected head:
 
 ```bash
@@ -298,33 +289,29 @@ commands require permission to access the Docker daemon.
 
 ## Start Ray and check hardware
 
-Run the ConnectX check on both nodes:
+Run the ConnectX check on every node:
 
 ```bash
 scripts/verify_connectx.sh
 ```
 
-Start the Ray containers from the same repository revision. Run the first
-command on the selected head and the second on the worker:
+Start the Ray head, then join each worker. Replace the example IP with the
+head's reachable address.
 
 ```bash
-scripts/start_ray.sh head
-```
+# Head
+RAY_NODE_IP=192.0.2.10 scripts/start_ray.sh head
 
-```bash
-scripts/start_ray.sh worker
-```
+# Each worker
+scripts/start_ray.sh worker 192.0.2.10:6379
 
-Check the cluster from the selected head:
-
-```bash
+# Head
 docker exec vllm-spark ray status
 ```
 
-Ray must report exactly two active nodes. The runtime fingerprint check in
-`run_job.sh` compares the image digest, Python and package versions, normalized
-package list, environment, GPU model, driver, and clock limits across both
-nodes.
+For distributed campaigns, Ray must report the GPU count in the plan.
+`run_job.sh` fingerprints membership, image, packages, transport settings,
+GPU policy, and driver across the participating nodes.
 
 Run the single-node hardware smoke test on the selected head when the image,
 client, power sampler, or plotting path needs an independent check:
@@ -344,7 +331,7 @@ Campaign, launcher, cache, and microbenchmark scripts take a host resource lock
 at `/tmp/dgx-spark-resources_<hostname>.lock`. The lock serializes these
 scripts on that host across output directories and container names. Set
 `RESOURCE_LOCK_FILE` or `CAMPAIGN_LOCK_FILE` to the same path on a filesystem
-mounted by both nodes and supporting `flock` to use one lock across hosts. The
+mounted by every participating host and supporting `flock` to use one lock across hosts. The
 default `/tmp` lock is local to each host.
 
 Resource checks inspect host processes and running Docker containers. When Ray
@@ -362,7 +349,7 @@ or an unconfirmed resource check stops later launches.
 ## Run the full canary preflight
 
 For one end-to-end readiness check, set the campaign output name and run this
-on the selected head after starting Ray on both nodes:
+on the selected head after starting Ray on every node:
 
 ```bash
 OUT_DIR=xyz scripts/preflight.sh
@@ -380,17 +367,15 @@ results/xyz-benchmark-<UTC-date>-001/
   logs/                     server and job logs
   preflight/<run-id>/       all artifacts from one preflight run
     logs/                    preflight stage logs
-      system_snapshot.json   read-only head and worker host/runtime inventory
+      system_snapshot.json   head host and Ray runtime inventory
     hardware-smoke/          smoke results and logs
     campaign/                campaign canary results and logs
 ```
 
 Each preflight run and campaign invocation records a JSON system snapshot in
-its `logs/` directory. The snapshot includes host OS, kernel, package versions,
-selected firmware identifiers, GPU and network interface details, and serving
-container versions on both nodes. Collection uses the current account without
-`sudo`. Worker collection uses noninteractive SSH; unreachable fields are
-recorded as unavailable and do not stop the benchmark.
+its `logs/` directory. The head snapshot contains host and serving container
+details. Ray records the visible GPU node addresses, runtimes, driver and
+clock information, and transport environment.
 
 The preflight checks that the campaign results and logs directories can create,
 write, read, and remove a file before running the hardware stages. The smoke
@@ -404,8 +389,8 @@ preflight directory. The script continues through independent
 stages, reports a final summary, and exits nonzero if any stage fails.
 
 At exit, it purges every model and tokenizer repo listed in
-`configs/models.yaml` from the Hugging Face caches on both nodes, including
-cache garbage. If the two-node purge fails, it retries the selected head's
+`configs/models.yaml` from the Hugging Face caches on every node, including
+cache garbage. If the cluster cache purge fails, it retries the selected head's
 cache and still reports overall failure because worker cleanup could not be
 confirmed. The
 script does not delete unrelated Hugging Face model repos. The campaign
@@ -422,16 +407,16 @@ OUT_DIR=results/rdma-v4-paper-2026-11-12 CANARY_FIRST=1 STOP_AFTER_CANARY=1 \
 This command runs the campaign's hardware preflight and canary, then exits
 before measurements. The preflight checks the committed source tree, locked
 client environment, campaign definition, active Ray cluster, absence of a
-stale vLLM server, and matching two-node runtime. It runs a fresh all-reduce
-gate on every invocation and records or reuses a valid send/recv result while
-both GPUs are idle. The all-reduce gate requires verified RDMA transport on
-both ranks, at least 16 GB/s at 1 GiB, and no more than 100 microseconds for
-the 8-byte collective. A TCP fallback or slow link stops the campaign before
+stale vLLM server, and matching Ray runtimes. It runs a fresh all-reduce
+gate for distributed runs and records or reuses a head-to-worker send/recv
+result. The RDMA gate requires verified transport on all GPU ranks, at least
+16 GB/s of bus bandwidth at 1 GiB, and no more than 100 microseconds for the
+8-byte collective with the default thresholds. A TCP fallback or slow link stops the campaign before
 the canary and measurements. A send/recv failure is logged and does not block
 later campaign work.
 
 The canary acquires every selected model group on the head using the same
-pinned-snapshot step. It mirrors groups that need `tp2` or `pp2` to the worker.
+pinned-snapshot step. It mirrors distributed model groups to every worker.
 It attempts one launch for each model/configuration pair it can acquire, checks
 the streaming response and tokenizer, and purges each model afterward. It logs
 pair failures and continues through later groups. By default, the canary exits
@@ -441,13 +426,13 @@ fails. The command writes
 only when the canary passes.
 
 The marker identifies the commit, model matrix, experiment configuration,
-client environment, `GPU_UTIL` value, image, Ray version, two-node runtime,
+client environment, `GPU_UTIL` value, image, Ray version, cluster runtime,
 and network policy. `scripts/run_job.sh` reuses the marker only when those
 inputs match. The `CANARY_FIRST=1` setting forces another complete canary.
 
 ## Start and resume the full suite
 
-The default matrix has a 176.25-hour minimum scheduled phase time before
+The default matrix has a 165-hour minimum scheduled phase time before
 window extensions, downloads, canaries, and model startup. Each 750-second
 phase includes 120 seconds of warmup, 600 seconds of measurement, and 30
 seconds of cooldown. Run it in `tmux` on the selected head so it continues if
@@ -466,9 +451,9 @@ Run the campaign inside that session:
 OUT_DIR=results/rdma-v4-paper-2026-11-12 scripts/run_job.sh
 ```
 
-The default matrix contains 17 checkpoints, 47 model/configuration pairs,
-141 server launches, and 846 measurement windows (concurrencies 1 4 8 16 32
-64). Each scheduled phase has a 750-second minimum, for 176.25 sequential
+The default matrix contains 16 checkpoints, 44 model/configuration pairs,
+132 server launches, and 792 measurement windows (concurrencies 1 4 8 16 32
+64). Each scheduled phase has a 750-second minimum, for 165 sequential
 hours before extensions, downloads, and model startup.
 
 `run_job.sh` acquires and measures one model group at a time. Every group uses

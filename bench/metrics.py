@@ -17,8 +17,15 @@ figure, not as headline numbers.
 """
 from __future__ import annotations
 import math
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
+
+if TYPE_CHECKING:
+    from .client import RequestRecord
+    from .config import ExperimentConfig
+    from .monitors import PowerSampler, VLLMMetricsScraper, WorkerPowerSampler
 
 
 def _pctls(vals, ps=(50, 90, 95, 99)):
@@ -51,6 +58,7 @@ def temperature_summary(
     head_node_ip: str | None = None,
     worker_node_ip: str | None = None,
     worker_ray_node_id: str | None = None,
+    worker_samplers: Mapping[str, WorkerPowerSampler] | None = None,
 ) -> dict[str, Any]:
     """Summarize per-node GPU temperatures for the request window."""
     def node_summary(sampler: Any | None, role: str, node_ip: str | None,
@@ -94,6 +102,11 @@ def temperature_summary(
             worker_sampler, "worker", worker_node_ip, worker_ray_node_id
         ),
     }
+    if worker_samplers:
+        nodes.pop("worker")
+        for worker_ip, sampler in worker_samplers.items():
+            key = "worker" if len(worker_samplers) == 1 else worker_ip
+            nodes[key] = node_summary(sampler, "worker", worker_ip, sampler.identity_node_id)
     sampled_nodes = sum(node["status"] == "sampled" for node in nodes.values())
     return {
         "schema_version": 1,
@@ -108,8 +121,13 @@ def temperature_summary(
     }
 
 
-def aggregate(records, cfg, window_start, window_end, power=None, vmetrics=None,
-              worker_power=None):
+def aggregate(
+    records: Sequence[RequestRecord], cfg: ExperimentConfig,
+    window_start: float, window_end: float,
+    power: PowerSampler | None = None, vmetrics: VLLMMetricsScraper | None = None,
+    worker_power: PowerSampler | None = None,
+    *, worker_power_by_ip: Mapping[str, WorkerPowerSampler] | None = None,
+) -> dict[str, Any]:
     measure_s = window_end - window_start
     started = [r for r in records if window_start <= r.t_start < window_end]
     ok = [r for r in started if r.success]
@@ -204,41 +222,50 @@ def aggregate(records, cfg, window_start, window_end, power=None, vmetrics=None,
     }
 
     if power is not None:
-        head_e = power.energy_joules(window_start, window_end)
-        head_mp = power.mean_power(window_start, window_end)
-        worker_e = worker_mp = float("nan")
-        if worker_power is not None:
-            worker_e = worker_power.energy_joules(window_start, window_end)
-            worker_mp = worker_power.mean_power(window_start, window_end)
-        have_head = not math.isnan(head_mp) and not math.isnan(head_e)
-        have_worker = not math.isnan(worker_mp) and not math.isnan(worker_e)
-        total_mp = ((head_mp if have_head else 0.0)
-                    + (worker_mp if have_worker else 0.0))
-        total_e = ((head_e if have_head else 0.0)
-                   + (worker_e if have_worker else 0.0))
-        power_nodes = int(have_head) + int(have_worker)
-        def coverage(sampler):
-            if hasattr(sampler, "coverage"):
-                return sampler.coverage(window_start, window_end)
-            # Compatibility for custom sampler adapters: their energy remains
-            # usable for exploratory summaries, while strict release validation
-            # rejects the missing density metadata.
-            return {"sample_count": 0, "max_gap_s": float("nan")}
+        def node_power(sampler: PowerSampler) -> dict[str, float]:
+            mean_power = sampler.mean_power(window_start, window_end)
+            energy = sampler.energy_joules(window_start, window_end)
+            coverage = sampler.coverage(window_start, window_end) if hasattr(sampler, "coverage") else {
+                "sample_count": 0, "max_gap_s": float("nan"),
+            }
+            return {
+                "mean_power_w": mean_power,
+                "energy_j": energy,
+                "sample_count": coverage["sample_count"],
+                "max_gap_s": coverage["max_gap_s"],
+            }
 
-        head_coverage = coverage(power)
-        worker_coverage = (coverage(worker_power) if worker_power is not None else
-                           {"sample_count": 0, "max_gap_s": float("nan")})
+        head_result = node_power(power)
+        workers = worker_power_by_ip or ({"worker": worker_power} if worker_power is not None else {})
+        worker_results = {worker_ip: node_power(sampler) for worker_ip, sampler in workers.items()}
+        sampled = [
+            result for result in (head_result, *worker_results.values())
+            if math.isfinite(result["mean_power_w"]) and math.isfinite(result["energy_j"])
+        ]
+        sampled_workers = [
+            result for result in worker_results.values()
+            if math.isfinite(result["mean_power_w"]) and math.isfinite(result["energy_j"])
+        ]
+        total_mp = sum(result["mean_power_w"] for result in sampled)
+        total_e = sum(result["energy_j"] for result in sampled)
+        power_nodes = len(sampled)
         summary["energy"] = {
-            # totals over every sampled node; head/worker splits alongside so
-            # dual-node rows are never silently head-only again
             "mean_power_w": total_mp if power_nodes else float("nan"),
-            "mean_power_w_head": head_mp if have_head else float("nan"),
-            "mean_power_w_worker": worker_mp if have_worker else float("nan"),
+            "mean_power_w_head": head_result["mean_power_w"],
+            "mean_power_w_worker": (
+                sum(result["mean_power_w"] for result in sampled_workers)
+                if sampled_workers else float("nan")
+            ),
             "power_nodes": power_nodes,
-            "power_samples_head": head_coverage["sample_count"],
-            "power_samples_worker": worker_coverage["sample_count"],
-            "power_max_gap_s_head": head_coverage["max_gap_s"],
-            "power_max_gap_s_worker": worker_coverage["max_gap_s"],
+            "power_samples_head": head_result["sample_count"],
+            "power_samples_worker": min(
+                (result["sample_count"] for result in worker_results.values()), default=0
+            ),
+            "power_max_gap_s_head": head_result["max_gap_s"],
+            "power_max_gap_s_worker": max(
+                (result["max_gap_s"] for result in worker_results.values()), default=float("nan")
+            ),
+            "power_by_worker_ip": worker_results,
             "power_scope": {
                 "nvidia_smi": "gpu_devices",
                 "tegrastats": "configured_rails",

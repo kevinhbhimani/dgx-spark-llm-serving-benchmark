@@ -10,6 +10,7 @@ from typing import Any, Mapping, Protocol
 
 from .artifacts import artifact_metadata
 from .monitors import VLLMMetricsScraper
+from .parallelism import parallel_node_count
 
 
 class ObservabilityConfig(Protocol):
@@ -57,6 +58,8 @@ class ServingPolicyConfig(Protocol):
 
 # Summaries and policies contain heterogeneous nested JSON objects.
 JSONMapping = Mapping[str, Any]
+IMMUTABLE_IMAGE_PATTERN = re.compile(r"(?:.+@)?sha256:[0-9a-fA-F]{64}")
+LOCAL_IMAGE_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 SERVING_V2_FINGERPRINT_FIELDS = (
     "schema",
     "config",
@@ -108,11 +111,22 @@ SERVING_V3_FINGERPRINT_FIELDS = tuple(
 ) + ("execution_scope", "execution_sha256", "hostname", "serving_container")
 
 
+SERVING_V4_FINGERPRINT_FIELDS = tuple(
+    field for field in SERVING_V2_FINGERPRINT_FIELDS
+    if field not in {
+        "worker_ip", "topology_sha256", "head_node_id", "worker_node_id",
+        "head_cx_iface", "worker_cx_iface",
+    }
+)
+
+
 def serving_policy_fingerprint(policy: Mapping[str, object]) -> str:
     """Hash serving fields using the canonical schema-specific field list."""
     schema = policy.get("schema")
     if schema == "serving-v3":
         fields_to_hash = SERVING_V3_FINGERPRINT_FIELDS
+    elif schema == "serving-v4":
+        fields_to_hash = SERVING_V4_FINGERPRINT_FIELDS
     else:
         fields_to_hash = SERVING_V2_FINGERPRINT_FIELDS
     missing = [field for field in fields_to_hash if field not in policy]
@@ -124,6 +138,71 @@ def serving_policy_fingerprint(policy: Mapping[str, object]) -> str:
     fields = {field: policy[field] for field in fields_to_hash}
     encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_ray_serving_policy(policy: Mapping[str, object]) -> None:
+    if any(not isinstance(policy.get(field), str) for field in SERVING_V4_FINGERPRINT_FIELDS):
+        raise RuntimeError("serving-v4 fingerprint fields must be strings")
+    if serving_policy_fingerprint(policy) != policy["serving_fingerprint"]:
+        raise RuntimeError("serving-v4 fields do not reproduce serving_fingerprint")
+    if policy["nccl_ib_disable"] not in {"0", "1"}:
+        raise RuntimeError("serving-v4 NCCL transport mode is invalid")
+    node_count = parallel_node_count(str(policy["config"]))
+    runtime = policy["runtime_facts"]
+    if node_count == 1:
+        if (
+            policy.get("runtime_scope") != "single-host"
+            or not isinstance(runtime, dict)
+            or not runtime.get("hostname")
+            or runtime.get("serving_container") not in {"standalone", "ray"}
+        ):
+            raise RuntimeError("serving-v4 single launch requires local runtime facts")
+        return
+    if (
+        policy.get("runtime_scope") != "ray-cluster"
+        or not isinstance(runtime, list)
+        or len(runtime) != node_count
+        or any(not isinstance(node, dict) for node in runtime)
+    ):
+        raise RuntimeError(f"serving-v4 requires {node_count} Ray GPU node records")
+    for field in ("node_id", "node_ip"):
+        values = [node.get(field) for node in runtime]
+        if any(not isinstance(value, str) or not value for value in values) or len(set(values)) != node_count:
+            raise RuntimeError(f"serving-v4 requires distinct Ray {field} values")
+    if runtime[0]["node_ip"] != policy["head_ip"]:
+        raise RuntimeError("serving-v4 runtime must begin with the Ray head")
+    if runtime[0].get("declared_image") != policy["image"]:
+        raise RuntimeError("serving-v4 image differs on the Ray head")
+    head_image_runtime_digest = runtime[0].get("image_runtime_digest")
+    can_compare_image_contents = (
+        LOCAL_IMAGE_ID_PATTERN.fullmatch(str(policy["image"])) is not None
+        and isinstance(head_image_runtime_digest, str)
+        and LOCAL_IMAGE_ID_PATTERN.fullmatch(head_image_runtime_digest) is not None
+    )
+    for node in runtime:
+        environment = node.get("runtime_env")
+        declared_image = node.get("declared_image")
+        has_matching_image = declared_image == policy["image"] or (
+            can_compare_image_contents
+            and isinstance(declared_image, str) and LOCAL_IMAGE_ID_PATTERN.fullmatch(declared_image) is not None
+            and node.get("image_runtime_digest") == head_image_runtime_digest
+        )
+        if (
+            not isinstance(environment, dict)
+            or not has_matching_image
+            or node.get("ray") != policy["ray_version"]
+            or environment.get("NCCL_IB_DISABLE") != policy["nccl_ib_disable"]
+            or environment.get("NCCL_NET_PLUGIN") != policy["nccl_net_plugin"]
+        ):
+            raise RuntimeError(f"serving-v4 runtime policy differs on {node['node_ip']}")
+    head_environment = runtime[0]["runtime_env"]
+    for variable, field in (
+        ("NCCL_SOCKET_IFNAME", "connectx_iface"),
+        ("NCCL_IB_HCA", "nccl_ib_hca"),
+        ("NCCL_IB_GID_INDEX", "nccl_ib_gid_index"),
+    ):
+        if head_environment.get(variable) != policy[field]:
+            raise RuntimeError(f"serving-v4 {variable} differs on the Ray head")
 
 
 def _validate_solo_serving_policy(policy: Mapping[str, object]) -> None:
@@ -155,8 +234,10 @@ def _validate_solo_serving_policy(policy: Mapping[str, object]) -> None:
     for field in ("execution_sha256", "runtime_facts_sha256", "serving_fingerprint"):
         if re.fullmatch(r"[0-9a-f]{64}", str(policy[field])) is None:
             raise RuntimeError(f"serving-v3 {field} is not a SHA-256 digest")
-    if re.fullmatch(r".+@sha256:[0-9a-fA-F]{64}", str(policy["image"])) is None:
-        raise RuntimeError("serving-v3 image is not pinned by digest")
+    if IMMUTABLE_IMAGE_PATTERN.fullmatch(str(policy["image"])) is None:
+        raise RuntimeError(
+            "serving-v3 image must be a repository digest or full local sha256 image ID"
+        )
     if re.fullmatch(r"[0-9a-fA-F]{40}", str(policy["revision"])) is None:
         raise RuntimeError("serving-v3 model revision is not immutable")
     if policy["tokenizer_revision"] and re.fullmatch(
@@ -242,7 +323,7 @@ def validate_observability(
                 "require_power_data is true but power_backend is none"
             )
         energy = summary.get("energy") or {}
-        expected_nodes = 2 if cfg.config_label in {"tp2", "pp2"} else 1
+        expected_nodes = parallel_node_count(cfg.config_label, default=1)
         if energy.get("power_nodes") != expected_nodes:
             raise RuntimeError(
                 f"required power coverage is incomplete: expected "
@@ -261,7 +342,36 @@ def validate_observability(
         gaps = [energy.get("power_max_gap_s_head")]
         counts = [energy.get("power_samples_head")]
         node_fields = ["mean_power_w_head"]
-        if expected_nodes == 2:
+        policy = summary.get("serving_policy") or {}
+        if expected_nodes > 1 and policy.get("schema") == "serving-v4":
+            workers = {fact["node_ip"]: fact["node_id"] for fact in policy["runtime_facts"][1:]}
+            worker_energy = energy.get("power_by_worker_ip")
+            identities = summary.get("worker_power_identities")
+            if (
+                not isinstance(worker_energy, dict) or set(worker_energy) != set(workers)
+                or not all(isinstance(readings, dict) for readings in worker_energy.values())
+                or not isinstance(identities, list) or len(identities) != len(workers)
+                or any(
+                    not isinstance(identity, dict)
+                    or not isinstance(identity.get("observed_ip"), str)
+                    or identity.get("observed_ip") != identity.get("requested_ip")
+                    for identity in identities
+                )
+            ):
+                raise RuntimeError("worker power identities do not match the Ray serving nodes")
+            observed = {
+                identity["observed_ip"]: identity.get("ray_node_id")
+                for identity in identities
+            }
+            if observed != workers:
+                raise RuntimeError("worker power identities do not match the Ray serving nodes")
+            for worker_ip, readings in worker_energy.items():
+                gaps.append(readings.get("max_gap_s"))
+                counts.append(readings.get("sample_count"))
+                mean_power = readings.get("mean_power_w")
+                if not finite_number(mean_power) or mean_power <= 0:
+                    raise RuntimeError(f"invalid mean power from Ray worker {worker_ip}")
+        elif expected_nodes > 1:
             gaps.append(energy.get("power_max_gap_s_worker"))
             counts.append(energy.get("power_samples_worker"))
             node_fields.append("mean_power_w_worker")
@@ -270,7 +380,7 @@ def validate_observability(
             raise RuntimeError(
                 "required power sampler has fewer than two window samples"
             )
-        if any(not finite_number(gap) or gap > allowed_power_gap
+        if any(not finite_number(gap) or gap < 0 or gap > allowed_power_gap
                for gap in gaps):
             raise RuntimeError(
                 f"required power sampler gap exceeds {allowed_power_gap:g}s"
@@ -470,16 +580,18 @@ def load_serving_policy(
         "gpu_util", "prefix_caching", "generation_config",
         "torchinductor_autograd_cache", "hf_hub_offline",
         "trust_remote_code", "ray_version", "connectx_iface",
-        "nccl_ib_disable", "head_ip", "worker_ip", "power_backend",
+        "nccl_ib_disable", "head_ip", "power_backend",
         "runtime_facts", "runtime_facts_sha256", "serving_fingerprint",
     )
+    if policy.get("schema") in {"serving-v1", "serving-v2"}:
+        legacy_fields += ("worker_ip",)
     missing = [field for field in legacy_fields if field not in policy]
     if missing:
         raise RuntimeError(
             f"serving policy {source} is missing: " + ", ".join(missing)
         )
     if not isinstance(policy["schema"], str) or policy["schema"] not in {
-        "serving-v1", "serving-v2"
+        "serving-v1", "serving-v2", "serving-v4"
     }:
         raise RuntimeError(
             f"unsupported serving policy schema {policy['schema']!r}"
@@ -490,8 +602,10 @@ def load_serving_policy(
         raise RuntimeError("serving policy fingerprint is not a SHA-256 digest")
     if not re.fullmatch(r"[0-9a-f]{64}", runtime_hash):
         raise RuntimeError("serving runtime fingerprint is not a SHA-256 digest")
-    if not re.fullmatch(r".+@sha256:[0-9a-fA-F]{64}", str(policy["image"])):
-        raise RuntimeError("serving policy image is not pinned by digest")
+    if IMMUTABLE_IMAGE_PATTERN.fullmatch(str(policy["image"])) is None:
+        raise RuntimeError(
+            "serving policy image must be a repository digest or full local sha256 image ID"
+        )
 
     runtime_canonical = json.dumps(
         policy["runtime_facts"], sort_keys=True, separators=(",", ":")
@@ -520,7 +634,7 @@ def load_serving_policy(
         f"ray_version={policy['ray_version']}\n",
         f"connectx_iface={policy['connectx_iface']}\n"
         f"nccl_ib_disable={policy['nccl_ib_disable']}\n",
-        f"head_ip={policy['head_ip']}\nworker_ip={policy['worker_ip']}\n"
+        f"head_ip={policy['head_ip']}\nworker_ip={policy.get('worker_ip', '')}\n"
         f"power_backend={policy['power_backend']}\n",
         f"cluster_runtime={runtime_hash}\n",
     ))
@@ -548,6 +662,8 @@ def load_serving_policy(
         raise RuntimeError(
             "serving policy fields do not reproduce serving_fingerprint"
         )
+    if policy["schema"] == "serving-v4":
+        _validate_ray_serving_policy(policy)
     if policy["schema"] == "serving-v2":
         topology_fields = (
             "topology_sha256", "head_node_id", "worker_node_id",

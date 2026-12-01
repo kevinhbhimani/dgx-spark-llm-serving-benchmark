@@ -429,7 +429,7 @@ def _write_paper_table(path: str, stats: list[dict]) -> None:
             cvtxt = f" ({cv:.1f})" if math.isfinite(cv) else ""
             cells.append(f"{mtxt}{cvtxt}")
         lines.append(
-            f"{model} & {CONFIG_NAME[r['config']]} & {r['c']} & "
+            f"{model} & {CONFIG_NAME.get(r['config'], r['config'])} & {r['c']} & "
             + " & ".join(cells) + " \\\\")
     lines += ["\\bottomrule", "\\end{tabular}"]
     with open(path, "w") as f:

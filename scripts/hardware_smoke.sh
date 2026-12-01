@@ -10,7 +10,7 @@
 #
 # It uses its own container name, port, and output directory, and the campaign's
 # GPU memory target. Nothing it writes is a paper result. The host and
-# interface values in CLUSTER_CONFIG must match this system.
+# The smoke test uses the local GPU.
 #
 # Env: OUT_DIR (default results/smoke-<UTC-date>-001; a bare name prefixes this
 #      default and selects the next sequence number), SMOKE_LABEL (default
@@ -52,7 +52,7 @@ fi
 export PYTHON PYTHONNOUSERSITE=1
 
 source scripts/connectx_env.sh
-validate_execution_environment "${HEAD_IP:-}" "hardware smoke role" || exit 1
+validate_execution_environment "hardware smoke role" 0 || exit 1
 CAMPAIGN_VLLM_CONTAINER="$VLLM_CONTAINER"
 SMOKE_VLLM_CONTAINER="${SMOKE_VLLM_CONTAINER:-vllm-spark-smoke}"
 if [[ "$SMOKE_VLLM_CONTAINER" == "$CAMPAIGN_VLLM_CONTAINER" ]]; then
