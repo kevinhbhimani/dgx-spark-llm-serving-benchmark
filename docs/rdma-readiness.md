@@ -46,6 +46,55 @@ Review and commit the source/configuration changes before hardware collection.
 The campaign's source gate rejects uncommitted benchmark changes so each row
 refers to a recoverable commit.
 
+## Cluster compatibility policy
+
+Participating machines may use the same chip from different manufacturers.
+Vendor, board, BIOS, and firmware identifiers do not have to match.
+
+| Condition | Preflight behavior |
+| --- | --- |
+| Different Python, Ray, vLLM, PyTorch, CUDA runtime, installed package hashes, or shared runtime settings | Stop before experiments. Align the container environment or client virtual environment. |
+| Different declared images without verified matching contents | Stop before experiments. Use the selected immutable image. Different local IDs are accepted when their recorded image-content fingerprints match. |
+| Different firmware, kernels, Docker versions or stores, GPU identifiers, drivers, power limits, or clock caps | Warn with per-node values and continue to the operational gates. |
+| Missing or unreadable host inventory | Record unknown values or collection errors, warn when startup inventory is missing or per-node inventory differs, and continue. |
+| Failed runtime probe, unavailable required node/device/link, failed required collective gate, or failed serving canary | Return a failure status with the observed error or failed check. Retain diagnostic logs. |
+
+`scripts/start_ray.sh` collects kernel, DMI/BIOS, RDMA firmware, GPU firmware,
+and Docker server/storage facts without requesting root. Each container keeps
+that startup inventory in `BENCH_HOST_PLATFORM`. The runtime JSON and system
+snapshots retain it for every Ray GPU node. A container started without this
+inventory records `host_platform: null`. GPU runtime facts are queried live.
+Setup differences are appended to
+`results/cluster_setup_differences.jsonl` under the installed source directory.
+Each record includes a UTC timestamp, campaign output path when selected,
+severity, field, and per-node values. The file records accepted local image-ID
+and interface-setting differences as well as blocking environment mismatches.
+Package mismatch records include the installed package lists. All detected
+environment mismatches are recorded before the probe exits.
+The file is separate from campaign/stage logs and covers checks before campaign
+directory creation. Concurrent checks append under a file lock. Include the
+records for the campaign when transferring its diagnostic artifacts.
+Stderr carries a short notice with the affected fields and file path; stdout
+remains the canonical runtime JSON. A failure to save differences returns a
+failure status and prints the unsaved diagnostics to stderr.
+Preflight stage logs are under `OUT_DIR/preflight/<run-id>/logs/`.
+Campaign inventories and stage logs are under `OUT_DIR/logs/`.
+
+A version difference alone does not establish incompatibility. The checks
+contain no firmware, driver, or Docker version exclusion list. A version-specific
+exclusion requires a cited vendor compatibility document, its affected version
+ranges and required feature, and recorded node facts showing that the restriction
+applies. An observed runtime or collective failure establishes that the required
+operation failed under the recorded conditions. It does not establish firmware
+as the cause. Retain the command, node versions, error output, and relevant
+Ray/NCCL or serving logs with an incompatibility report.
+
+Warnings remain part of the recorded experimental conditions. Passing operational
+checks does not establish equal performance across manufacturers or firmware
+versions. Report platform differences when comparing results. Existing campaign
+identity and resume checks still reject changes to the recorded runtime within
+a campaign.
+
 ## Hardware gates
 
 Configure each machine using [cluster-setup.md](cluster-setup.md). Run the

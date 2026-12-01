@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Load a repo-local .env file for script entrypoints.
+# Load installed offline defaults and repo-local .env settings for entrypoints.
 # Supports normal shell syntax such as `export VAR=value` and `$HOME` expansion.
 
 resolve_single_node_mode() {
@@ -34,8 +34,9 @@ export DGX_SPARK_ENV_LOADED=1
 
 _load_env_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 _load_env_file="${ENV_FILE:-$_load_env_root/.env}"
+_load_env_runtime_file="$_load_env_root/.offline-runtime.env"
 
-if [[ -f "$_load_env_file" ]]; then
+if [[ -f "$_load_env_runtime_file" || -f "$_load_env_file" ]]; then
   case $- in
     *a*) _load_env_had_allexport=1 ;;
     *) _load_env_had_allexport=0 ;;
@@ -54,8 +55,14 @@ if [[ -f "$_load_env_file" ]]; then
   _load_env_snapshot="$(export -p | sed 's/^declare -x /export /')"
 
   set -a
-  # shellcheck disable=SC1090
-  source "$_load_env_file"
+  if [[ -f "$_load_env_runtime_file" ]]; then
+    # shellcheck disable=SC1090
+    source "$_load_env_runtime_file"
+  fi
+  if [[ -f "$_load_env_file" ]]; then
+    # shellcheck disable=SC1090
+    source "$_load_env_file"
+  fi
 
   if [[ "$_load_env_had_allexport" != "1" ]]; then
     set +a
@@ -66,6 +73,6 @@ if [[ -f "$_load_env_file" ]]; then
   fi
 fi
 
-unset _load_env_root _load_env_file _load_env_had_allexport _load_env_had_nounset \
+unset _load_env_root _load_env_file _load_env_runtime_file _load_env_had_allexport _load_env_had_nounset \
       _load_env_snapshot
 resolve_git_check_mode || return 2

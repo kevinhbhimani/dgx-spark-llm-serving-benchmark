@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from scripts.cluster_setup_differences import SETUP_DIFFERENCE_PREFIX
+
 
 ROOT = Path(__file__).resolve().parents[1]
 RuntimeCollector = Callable[[str, str], dict[str, object]]
@@ -26,6 +28,10 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
         expected_count: int | None = None,
         driver_address: str = "192.0.2.10",
         image_runtime_digests: tuple[str, ...] = (),
+        node_facts: tuple[dict[str, object], ...] = (),
+        host_platforms: tuple[str, ...] = (),
+        diagnostics: io.StringIO | None = None,
+        probe_error: Exception | None = None,
     ) -> str:
         head_address = "192.0.2.10"
         node_addresses = [head_address, *(f"192.0.2.{index}" for index in range(1, len(container_modes)))]
@@ -42,7 +48,7 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
             }
             for address in reversed(node_addresses)
         ]
-        ray.get.side_effect = lambda references, timeout: references
+        ray.get.side_effect = probe_error or (lambda references, timeout: references)
         ray.exceptions.GetTimeoutError = TimeoutError
         ray.util.get_node_ip_address.return_value = driver_address
 
@@ -56,9 +62,13 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
                     "BENCH_VLLM_IMAGE": images[index],
                     "BENCH_VLLM_IMAGE_RUNTIME_DIGEST": image_runtime_digests[index] if image_runtime_digests else "",
                     "BENCH_RAY_VERSION": "test-version",
+                    "BENCH_HOST_PLATFORM": host_platforms[index] if host_platforms else '{"kernel":"test-kernel"}',
                 }), mock.patch.object(ray.util, "get_node_ip_address", return_value=address):
                     ray.get_runtime_context.return_value.get_node_id.return_value = identifier
-                    return collector(address, identifier)
+                    row = collector(address, identifier)
+                    if node_facts:
+                        row.update(node_facts[index])
+                    return row
 
             remote_collector = mock.Mock()
             remote_collector.options.return_value = remote_collector
@@ -81,6 +91,7 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
                 }), \
                 mock.patch("sys.argv", arguments), \
                 mock.patch("sys.stdout", output), \
+                mock.patch("sys.stderr", diagnostics if diagnostics is not None else io.StringIO()), \
                 mock.patch("subprocess.run", return_value=synthetic_query), \
                 mock.patch("importlib.metadata.version", return_value="test-version"):
             runpy.run_path(str(ROOT / "scripts" / "cluster_runtime_fingerprint.py"))
@@ -144,6 +155,116 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
     def test_rejects_mixed_requested_transports(self) -> None:
         with self.assertRaisesRegex(SystemExit, "unexpected NCCL_IB_DISABLE"):
             self.collect_runtime("0", ("0", "0", "1"))
+
+    def test_platform_differences_warn_and_preserve_each_nodes_values(self) -> None:
+        differences = {
+            "gpu_name": "other-GPU", "compute_capability": "other-capability",
+            "driver": "other-driver",
+            "power_limit_w": "N/A", "max_graphics_clock_mhz": "1500",
+            "application_graphics_clock_mhz": "1500",
+            "default_application_graphics_clock_mhz": "1500",
+        }
+        diagnostics = io.StringIO()
+        rows = json.loads(self.collect_runtime(
+            "0", ("0", "0", "0"), node_facts=({}, {}, differences),
+            diagnostics=diagnostics,
+        ))
+        for key, value in differences.items():
+            with self.subTest(key=key):
+                self.assertEqual(rows[2][key], value)
+                self.assertNotEqual(rows[0][key], value)
+                self.assertIn(f"for {key}:", diagnostics.getvalue())
+                self.assertIn(value, diagnostics.getvalue())
+        self.assertIn("192.0.2.2", diagnostics.getvalue())
+
+    def test_firmware_kernel_and_docker_differences_are_logged(self) -> None:
+        platforms = (
+            {"kernel": "kernel-a",
+             "firmware": {"board_vendor": "manufacturer-a", "bios_version": "firmware-a"},
+             "rdma_firmware": {"device": "rdma-a"},
+             "gpu_firmware": {"status": "ok", "stdout": "gpu-firmware-a"},
+             "docker": {"server_version": "version-a", "storage_driver": "overlay2"}},
+            {"kernel": "kernel-b",
+             "firmware": {"board_vendor": "manufacturer-b", "bios_version": "firmware-b"},
+             "rdma_firmware": {"device": "rdma-b"},
+             "gpu_firmware": {"status": "ok", "stdout": "gpu-firmware-b"},
+             "docker": {"server_version": "version-b", "storage_driver": "overlayfs"}},
+        )
+        diagnostics = io.StringIO()
+        rows = json.loads(self.collect_runtime(
+            "0", ("0", "0"), host_platforms=tuple(json.dumps(value) for value in platforms),
+            diagnostics=diagnostics,
+        ))
+        self.assertEqual([row["host_platform"] for row in rows], list(platforms))
+        self.assertIn('"severity":"warning"', diagnostics.getvalue())
+        for platform_facts in platforms:
+            self.assertIn(json.dumps(platform_facts, sort_keys=True, separators=(",", ":")),
+                          diagnostics.getvalue())
+
+    def test_matching_platforms_only_report_per_node_interface_settings(self) -> None:
+        diagnostics = io.StringIO()
+        self.collect_runtime("0", ("0", "0"), diagnostics=diagnostics)
+        records = [json.loads(line.removeprefix(SETUP_DIFFERENCE_PREFIX))
+                   for line in diagnostics.getvalue().splitlines()]
+        self.assertEqual([record["field"] for record in records], ["runtime_env"])
+
+    def test_all_blocking_differences_are_reported_before_exit(self) -> None:
+        diagnostics = io.StringIO()
+        with self.assertRaisesRegex(SystemExit, "mismatch"):
+            self.collect_runtime(
+                "0", ("0", "0"), diagnostics=diagnostics,
+                node_facts=({}, {"python": "other-python", "torch": "other-torch",
+                                 "pip_freeze_sha256": "changed", "pip_freeze": ["example==2"]}),
+            )
+        records = [json.loads(line.removeprefix(SETUP_DIFFERENCE_PREFIX))
+                   for line in diagnostics.getvalue().splitlines()]
+        errors = {record["field"]: record for record in records if record["severity"] == "error"}
+        self.assertEqual(set(errors), {"python", "torch", "pip_freeze_sha256"})
+        self.assertEqual(errors["pip_freeze_sha256"]["values_by_node"]["192.0.2.1"]["pip_freeze"],
+                         ["example==2"])
+
+    def test_unknown_platform_inventory_is_nonblocking_and_explicit(self) -> None:
+        for inventory in ("", "null", "{}", "[]", "invalid JSON"):
+            with self.subTest(inventory=inventory):
+                diagnostics = io.StringIO()
+                rows = json.loads(self.collect_runtime(
+                    "0", ("0", "0"), host_platforms=(inventory, inventory),
+                    diagnostics=diagnostics,
+                ))
+                self.assertEqual([row["host_platform"] for row in rows], [None, None])
+                self.assertIn("unavailable inventory for host_platform", diagnostics.getvalue())
+
+    def test_user_managed_runtime_differences_remain_blocking(self) -> None:
+        differences: dict[str, object] = {
+            "python": "other-python", "ray": "other-ray", "declared_ray": "other-ray",
+            "vllm": "other-vllm", "torch": "other-torch", "cuda_runtime": "other-cuda",
+            "pip_freeze_sha256": "different-packages",
+            "shared_runtime_env": {"HF_HUB_OFFLINE": "0"},
+        }
+        for key, value in differences.items():
+            with self.subTest(key=key), self.assertRaisesRegex(SystemExit, "mismatch"):
+                self.collect_runtime("0", ("0", "0"), node_facts=({}, {key: value}))
+
+    def test_platform_warnings_do_not_hide_dependency_failures(self) -> None:
+        diagnostics = io.StringIO()
+        with self.assertRaisesRegex(SystemExit, "mismatch for pip_freeze_sha256"):
+            self.collect_runtime(
+                "0", ("0", "0"), diagnostics=diagnostics,
+                node_facts=({}, {"driver": "other-driver", "pip_freeze_sha256": "changed"}),
+            )
+        self.assertIn("for driver:", diagnostics.getvalue())
+
+    def test_operational_probe_failure_exits_with_observed_evidence(self) -> None:
+        with self.assertRaisesRegex(
+            SystemExit, "cluster runtime probe failed: RuntimeError: synthetic CUDA initialization failure"
+        ):
+            self.collect_runtime(
+                "0", ("0", "0"), probe_error=RuntimeError("synthetic CUDA initialization failure"),
+            )
+
+    def test_operational_probe_timeout_exits_with_deadline(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "timed out after 90s"):
+            self.collect_runtime("0", ("0", "0"), probe_error=TimeoutError())
 
 
 if __name__ == "__main__":

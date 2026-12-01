@@ -190,12 +190,14 @@ scripts/
     manifest.py                hash artifacts and write the sealed manifest
   contracts/
     dependency_lock.py         exact dependency pins and normalized package names
-  load_env.sh                 source a repo-local .env for script entrypoints
+  activate.sh                 source the client virtual environment and shared node settings
+  load_env.sh                 source offline defaults and a repo-local .env for script entrypoints
   connectx_env.sh             shared ConnectX and container settings; loads .env
   verify_connectx.sh          local IPv4 interface and RDMA checks
   preflight.sh                sequential readiness checks, forced canary, and cache purge
   start_ray.sh                start a Ray head, join a worker, or stop the local container
   cluster_runtime_fingerprint.py discover Ray GPU nodes and verify shared runtime settings
+  cluster_setup_differences.py save setup differences in a dedicated JSONL log
   launch_server.sh            start vLLM with the selected tensor and pipeline sizes
   hardware_smoke.sh           15-minute end-to-end single-node pipeline check
   ray_allreduce_bench.sh      no-SSH Ray/NCCL all-reduce check (RDMA gate)
@@ -676,14 +678,27 @@ page cache does not recover that memory. Stop the Ray container
 perform any required UVM module reload or reboot before restarting Ray.
 
 Before distributed serving, `run_models.sh` pins one inspection task to
-each Ray node with a 90-second deadline. It requires identical declared image
-digests; Python, Ray, vLLM, PyTorch, and CUDA versions; normalized `pip freeze`
-hashes; NCCL/Gloo/offline/compile environment; GPU model, compute capability,
-driver; and GPU clock caps. The NVIDIA GB10 reports its software power limit as
-`N/A`, so the preflight records that value and compares the exposed maximum
-and application graphics clocks instead of claiming a power-limit check that
-the platform cannot provide. The distributed serving fingerprint includes live Ray node IDs and the
+each Ray node with a 90-second deadline. Python, Ray, vLLM, PyTorch, CUDA
+runtime versions, normalized `pip freeze` hashes, and shared NCCL/offline/compile
+settings must match. Declared images must match, or different local Docker IDs
+must have matching image-content fingerprints recorded at Ray startup.
+
+The cluster can contain machines from different manufacturers using the same
+chip. Firmware, kernel, Docker version and storage backend, GPU identifiers,
+driver, power limits, and clock caps are recorded per node. Differences produce
+warnings and do not block experiments. Missing startup inventory produces a
+warning. `scripts/start_ray.sh` captures host firmware and Docker facts when
+each Ray container starts; containers started without this inventory record it
+as unknown. GPU driver, power, and clock values are queried during preflight.
+Setup differences are appended to `results/cluster_setup_differences.jsonl`
+under the installed source directory, with UTC timestamps, campaign paths,
+severities, and per-node values. Normal logs contain a short notice and the
+dedicated file path. Blocking environment mismatches are recorded in that file.
+The NVIDIA GB10 can report its software power limit as `N/A`.
+The distributed serving fingerprint includes live Ray node IDs and the
 canonical runtime facts. A Ray restart changes membership identity.
+Operational failures remain blocking. See the
+[compatibility and evidence policy](docs/rdma-readiness.md#cluster-compatibility-policy).
 
 Run the no-SSH Ray/NCCL interconnect microbenchmark from the head while all participating
 GPUs are idle. Its completed CSV is written atomically beside the serving

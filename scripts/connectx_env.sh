@@ -184,9 +184,21 @@ validate_local_network() {
   }
 }
 
-collect_ray_runtime() {
-  docker exec -i "$VLLM_CONTAINER" python3 -     "$VLLM_IMAGE" "$RAY_VERSION" "$NCCL_IB_DISABLE" "${1:-0}"     < "$CONNECTX_SCRIPT_DIR/cluster_runtime_fingerprint.py"
-}
+collect_ray_runtime() (
+  local diagnostics_file runtime_json status=0
+  local differences_log="$CONNECTX_REPO_ROOT/results/cluster_setup_differences.jsonl"
+  diagnostics_file="$(mktemp)" || return 1
+  trap 'rm -f "$diagnostics_file"' EXIT
+  runtime_json="$(docker exec -i "$VLLM_CONTAINER" python3 - \
+    "$VLLM_IMAGE" "$RAY_VERSION" "$NCCL_IB_DISABLE" "${1:-0}" \
+    < "$CONNECTX_SCRIPT_DIR/cluster_runtime_fingerprint.py" 2>"$diagnostics_file")" || status=$?
+  if ! python3 "$CONNECTX_SCRIPT_DIR/cluster_setup_differences.py" "$differences_log" "${OUT_DIR:-}" < "$diagnostics_file"; then
+    cat "$diagnostics_file" >&2
+    status=1
+  fi
+  (( status == 0 )) || return "$status"
+  printf '%s\n' "$runtime_json"
+)
 
 load_ray_runtime() {
   local runtime_json="${1:?Ray runtime facts required}" membership

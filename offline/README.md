@@ -144,8 +144,32 @@ and manifest digests when both are available. It extracts the source to
 wheelhouse without an index, and runs `scripts/check_environment.py`. Set
 `SRC_DIR` to choose another source directory. When installing model weights,
 the installer extracts them to `$HOME/.cache/huggingface` unless `HF_CACHE` is
-set. Set `HF_CACHE` to that path in each node's `.env` before running benchmark
-scripts so the source uses the extracted cache.
+set. The installer records the extracted cache's absolute path in the node's
+installed defaults.
+
+The installer saves this machine's verified local image ID and Ray version in
+`SRC_DIR/.offline-runtime.env`. Benchmark entrypoints load that file automatically
+through `scripts/load_env.sh`. Manual image exports and sourcing
+`scripts/connectx_env.sh` are unnecessary. Each node uses its own local image ID;
+classic Docker and containerd stores can expose different IDs for the same image
+contents. Keep `.offline-runtime.env` on the node where it was generated.
+The cluster checks matching image contents when the local IDs differ.
+Exported variables take precedence over `.env` or `ENV_FILE` settings, which take
+precedence over installed defaults. Remove stale image overrides to use the
+installed image. The installer preserves the existing `.env` file.
+
+The installer sources `scripts/activate.sh` after saving the installed defaults.
+That script activates `.venv`, exports its Python interpreter as `PYTHON`,
+sets `PYTHONNOUSERSITE=1`, and loads the installed defaults, `.env`, and shared
+network/container settings. In each new terminal, source this one file:
+
+```bash
+source "$HOME/dgx-spark-llm-serving-benchmark/scripts/activate.sh"
+```
+
+Use the installed source path when `SRC_DIR` differs from the default. The
+installer activates its own process. An executed installer cannot change the
+invoking terminal's environment.
 
 New bundles register `.offline-release.json` in the installed source directory.
 The receipt records the source commit, source identity, runtime artifact
@@ -256,17 +280,11 @@ bundle update is interrupted.
 
 ## Run Ray and all-reduce
 
-On every node, resolve the installed image ID and set the Ray version using
-the copied bundle metadata. Set `BUNDLE_DIR` to the bundle directory on each
-node:
+On every node, use its installed source directory. Scripts load that node's
+verified image ID and Ray version from `.offline-runtime.env`:
 
 ```bash
-BUNDLE_DIR=/media/external-drive/offline-bundle
-DERIVED_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
-export VLLM_IMAGE="$(docker image inspect --format '{{.Id}}' "$DERIVED_IMAGE")"
-export RAY_VERSION="$(awk -F= '$1 == "ray_version" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
 cd "$HOME/dgx-spark-llm-serving-benchmark"
-source scripts/connectx_env.sh
 ```
 
 `VLLM_IMAGE` holds the full local Docker ID used to launch Ray. Docker's classic
@@ -274,12 +292,13 @@ image store can report the config digest. The containerd image store can report
 the OCI manifest digest for the same image. Ray startup records a digest of
 the installed image's platform, ordered filesystem layers, and runtime config.
 The benchmark accepts different local IDs when those digests match. Runtime
-records retain each node's launch ID. Retain the head's local `VLLM_IMAGE` in
-the shell that runs the benchmark.
+records retain each node's launch ID. The head's scripts use its own installed
+defaults when running the benchmark.
 
 For a mixed-store cluster, restart Ray on each node after updating the source
 to record the image digest. If the benchmark reports different image contents,
-verify the copied bundle with `(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)`
+set `BUNDLE_DIR` to the local bundle directory, verify it with
+`(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS)`,
 and load the archive in the Docker context used to run Ray. The `derived_image`
 tag is reused across builds.
 
@@ -350,18 +369,11 @@ When the bundle includes `model-cache.tar`, the installer extracts it into
 `HF_CACHE`. Otherwise copy a complete `hub/` cache to each node. For a custom
 cache location, set the same `HF_CACHE` in each node's `.env`.
 
-Activate the installed client environment and export the image settings in each
-shell:
+Load the installed client environment and node settings in each terminal:
 
 ```bash
 cd "$HOME/dgx-spark-llm-serving-benchmark"
-source .venv/bin/activate
-export PYTHON="$PWD/.venv/bin/python"
-BUNDLE_DIR=/media/external-drive/offline-bundle
-DERIVED_IMAGE="$(awk -F= '$1 == "derived_image" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
-export VLLM_IMAGE="$(docker image inspect --format '{{.Id}}' "$DERIVED_IMAGE")"
-export RAY_VERSION="$(awk -F= '$1 == "ray_version" {print $2}' "$BUNDLE_DIR/BUNDLE_INFO")"
-source scripts/connectx_env.sh
+source scripts/activate.sh
 ```
 
 On each node, validate that its cache contains every pinned snapshot required

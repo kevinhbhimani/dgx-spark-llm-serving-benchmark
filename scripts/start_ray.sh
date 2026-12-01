@@ -161,6 +161,20 @@ if [[ "$VLLM_IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]] &&
       | python3 "$HERE/ray_image_fingerprint.py" "$VLLM_IMAGE")"; then
   docker_common+=( -e BENCH_VLLM_IMAGE_RUNTIME_DIGEST="$image_runtime_digest" )
 fi
+if host_platform_json="$(python3 - "$HERE" <<'PY_HOST_PLATFORM'
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from system_snapshot import host_platform_facts
+
+print(json.dumps(host_platform_facts(), sort_keys=True, separators=(",", ":")))
+PY_HOST_PLATFORM
+)"; then
+  docker_common+=( -e BENCH_HOST_PLATFORM="$host_platform_json" )
+else
+  echo "[ray] WARNING: host platform inventory unavailable; continuing" >&2
+fi
 docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
 docker run -d "${docker_common[@]}" -e VLLM_HOST_IP="${RAY_NODE_IP:-}" "$VLLM_IMAGE" \
   -lc "$RAY_SETUP"' && umask 0002

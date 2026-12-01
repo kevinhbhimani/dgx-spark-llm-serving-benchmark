@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import venv
 
 from bench.config import ExperimentConfig
 from bench.release_contracts import (
@@ -169,6 +170,7 @@ class ImageIdentityTests(unittest.TestCase):
 class OfflineImageIdentityTests(unittest.TestCase):
     def install_bundle(
         self: OfflineImageIdentityTests, image_id: str, config_digest: str = "", manifest_digest: str = "",
+        *, include_models: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory(prefix="offline image tests ") as temporary:
             directory = Path(temporary)
@@ -178,14 +180,29 @@ class OfflineImageIdentityTests(unittest.TestCase):
             installation = directory / "installed"
             for path in (bundle / "wheels", source / "scripts", commands, installation / ".venv" / "bin"):
                 path.mkdir(parents=True)
+            venv.EnvBuilder(with_pip=False, symlinks=True).create(installation / ".venv")
             requirements = source / "requirements.lock"
             requirements.write_text("# Synthetic offline client fixture.\n", encoding="utf-8")
             (source / "scripts" / "check_environment.py").write_text(
+                'import os\nimport sys\n'
+                'assert os.environ["VIRTUAL_ENV"] == sys.prefix\n'
+                'assert os.environ["PYTHON"] == sys.executable\n'
+                'assert os.environ["PYTHONNOUSERSITE"] == "1"\n'
                 'print("synthetic client environment validation")\n', encoding="utf-8"
             )
+            for name in ("load_env.sh", "activate.sh", "connectx_env.sh", "runtime_defaults.sh"):
+                shutil.copy2(ROOT / "scripts" / name, source / "scripts" / name)
+            local_configuration = installation / ".env"
+            local_configuration.write_text("NODE_SETTING=preserved\n", encoding="utf-8")
             with tarfile.open(bundle / "dgx-spark-benchmark-src.tar.gz", "w:gz") as archive:
                 archive.add(source, arcname=".")
             (bundle / "vllm-ray-image.tar.gz").write_bytes(gzip.compress(b"synthetic Docker archive\n"))
+            if include_models:
+                cached_models = directory / "cached-models/hub"
+                cached_models.mkdir(parents=True)
+                (cached_models / "synthetic-fixture").write_text("synthetic cache fixture\n", encoding="utf-8")
+                with tarfile.open(bundle / "model-cache.tar", "w") as archive:
+                    archive.add(cached_models, arcname="hub")
             shutil.copy2(ROOT / "offline" / "install_offline.sh", bundle)
             host_architecture = platform.machine()
             if host_architecture in {"aarch64", "arm64"}:
@@ -201,7 +218,7 @@ class OfflineImageIdentityTests(unittest.TestCase):
                 "requirements_file=requirements.lock\n"
                 f"requirements_sha256={hashlib.sha256(requirements.read_bytes()).hexdigest()}\n"
                 "image_archive=vllm-ray-image.tar.gz\nsource_archive=dgx-spark-benchmark-src.tar.gz\n"
-                "model_cache_archive=none\nray_version=2.56.1\n"
+                f"model_cache_archive={'model-cache.tar' if include_models else 'none'}\nray_version=2.56.1\n"
                 + (f"derived_config_digest={config_digest}\n" if config_digest else "")
                 + (f"derived_manifest_digest={manifest_digest}\n" if manifest_digest else ""),
                 encoding="utf-8",
@@ -228,23 +245,56 @@ class OfflineImageIdentityTests(unittest.TestCase):
             pip.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             for executable in (docker, python, pip):
                 executable.chmod(0o755)
-            (installation / ".venv" / "bin" / "python").symlink_to(sys.executable)
             environment = {
                 **os.environ, "PATH": str(commands) + os.pathsep + os.defpath,
                 "SRC_DIR": str(installation), "REAL_PYTHON": sys.executable,
                 "TEST_IMAGE_ARCH": image_architecture, "TEST_IMAGE_ID": image_id,
+                "HOME": str(directory), "ENV_FILE": str(local_configuration),
+                "DGX_SPARK_ENV_LOADED": "",
             }
-            return subprocess.run(
+            for name in ("VLLM_IMAGE", "RAY_VERSION", "HF_CACHE"):
+                environment.pop(name, None)
+            if include_models:
+                environment["HF_CACHE"] = "installed model cache"
+            result = subprocess.run(
                 ["bash", str(bundle / "install_offline.sh")], env=environment,
                 capture_output=True, text=True, check=False, timeout=COMMAND_TIMEOUT_SECONDS,
             )
+            if result.returncode == 0:
+                self.assertEqual(local_configuration.read_text(encoding="utf-8"), "NODE_SETTING=preserved\n")
+                loaded_environment = subprocess.run(
+                    ["bash", "-c", 'set -eu; source "$1/scripts/activate.sh"; '
+                     'printf "%s\\n" "$VLLM_IMAGE" "$RAY_VERSION" "$NODE_SETTING" '
+                     '"$PYTHON" "$VIRTUAL_ENV" "$PYTHONNOUSERSITE" "$HF_CACHE"',
+                     "offline-runtime-test", str(installation)],
+                    env={"PATH": os.defpath, "HOME": str(directory)}, capture_output=True, text=True,
+                    check=False, timeout=COMMAND_TIMEOUT_SECONDS,
+                )
+                self.assertEqual(loaded_environment.returncode, 0, loaded_environment.stderr)
+                expected_cache = (bundle / "installed model cache" if include_models else
+                                  directory / f".cache/huggingface-{os.getuid()}")
+                self.assertEqual(loaded_environment.stdout.splitlines(), [
+                    image_id, "2.56.1", "preserved", str(installation / ".venv/bin/python"),
+                    str(installation / ".venv"), "1", str(expected_cache),
+                ])
+                if include_models:
+                    self.assertEqual((expected_cache / "hub/synthetic-fixture").read_text(),
+                                     "synthetic cache fixture\n")
+            else:
+                self.assertFalse((installation / ".offline-runtime.env").exists())
+            return result
 
-    def test_installer_exports_local_image_id_without_repository_digest(
+    def test_installer_automatically_loads_local_image_id_without_repository_digest(
         self: OfflineImageIdentityTests,
     ) -> None:
         result = self.install_bundle(LOCAL_IMAGE_ID)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f'export VLLM_IMAGE="{LOCAL_IMAGE_ID}"', result.stdout)
+        self.assertIn(f"image loaded: offline:v1 ({LOCAL_IMAGE_ID})", result.stdout)
+        self.assertIn("load this machine's verified image ID and Ray version automatically", result.stdout)
+        self.assertNotIn("Export on both nodes", result.stdout)
+        self.assertNotIn("source scripts/connectx_env.sh", result.stdout)
+        self.assertIn("client virtual environment and benchmark settings activated for installation", result.stdout)
+        self.assertIn('/scripts/activate.sh"', result.stdout)
 
     def test_installer_rejects_malformed_local_image_id(self: OfflineImageIdentityTests) -> None:
         result = self.install_bundle("sha256:abc")
@@ -252,13 +302,17 @@ class OfflineImageIdentityTests(unittest.TestCase):
         self.assertIn("invalid local image ID", result.stderr)
         self.assertNotIn("[offline] extracting source", result.stdout)
 
+    def test_installer_reloads_the_extracted_cache_path_in_a_new_terminal(self) -> None:
+        result = self.install_bundle(LOCAL_IMAGE_ID, include_models=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_installer_accepts_either_verified_digest(self: OfflineImageIdentityTests) -> None:
         manifest_digest = "sha256:" + "b" * 64
         for image_id in (LOCAL_IMAGE_ID, manifest_digest):
             with self.subTest(image_id=image_id):
                 result = self.install_bundle(image_id, LOCAL_IMAGE_ID, manifest_digest)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(f'export VLLM_IMAGE="{image_id}"', result.stdout)
+                self.assertIn(f"image loaded: offline:v1 ({image_id})", result.stdout)
 
     def test_installer_rejects_a_local_image_outside_the_bundle(self: OfflineImageIdentityTests) -> None:
         manifest_digest = "sha256:" + "b" * 64
@@ -266,6 +320,36 @@ class OfflineImageIdentityTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"expected bundle image ID {LOCAL_IMAGE_ID} or {manifest_digest}", result.stderr)
         self.assertNotIn("[offline] extracting source", result.stdout)
+
+    def test_installed_defaults_preserve_user_override_precedence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="offline runtime environment ") as temporary:
+            root = Path(temporary)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            shutil.copy2(ROOT / "scripts" / "load_env.sh", scripts)
+            (root / ".offline-runtime.env").write_text(
+                f"export VLLM_IMAGE={LOCAL_IMAGE_ID}\nexport RAY_VERSION=2.56.1\n", encoding="utf-8",
+            )
+            (root / ".env").write_text("VLLM_IMAGE=dotenv-image\n", encoding="utf-8")
+            selected_configuration = root / "selected.env"
+            selected_configuration.write_text("RAY_VERSION=2.56.2\n", encoding="utf-8")
+            cases = (
+                ({}, "dotenv-image", "2.56.1"),
+                ({"VLLM_IMAGE": "exported-image"}, "exported-image", "2.56.1"),
+                ({"ENV_FILE": str(root / "missing.env")}, LOCAL_IMAGE_ID, "2.56.1"),
+                ({"ENV_FILE": str(selected_configuration)}, LOCAL_IMAGE_ID, "2.56.2"),
+            )
+            for overrides, expected_image, expected_ray in cases:
+                with self.subTest(overrides=overrides):
+                    result = subprocess.run(
+                        ["bash", "-c", 'set -eu; source "$1/scripts/load_env.sh"; '
+                         'printf "%s\\n" "$VLLM_IMAGE" "$RAY_VERSION"',
+                         "offline-runtime-test", str(root)],
+                        env={"PATH": os.defpath, **overrides}, capture_output=True, text=True,
+                        check=False, timeout=COMMAND_TIMEOUT_SECONDS,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [expected_image, expected_ray])
 
 
 if __name__ == "__main__":

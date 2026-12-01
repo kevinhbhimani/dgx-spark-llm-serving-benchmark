@@ -195,6 +195,7 @@ fi
 
 if [[ "$model_cache_archive" != none ]]; then
   HF_CACHE="${HF_CACHE:-$HOME/.cache/huggingface}"
+  HF_CACHE="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$HF_CACHE")"
   mkdir -p "$HF_CACHE"
   echo "[offline] extracting model cache to $HF_CACHE"
   tar --no-same-owner -xf "$model_cache_archive" -C "$HF_CACHE"
@@ -208,8 +209,20 @@ PYTHONNOUSERSITE=1 PIP_NO_INDEX=1 "$SRC_DIR/.venv/bin/pip" install \
   --no-index --find-links "$BUNDLE_DIR/wheels" \
   -r "$SRC_DIR/$requirements_file"
 
-echo "[offline] validating client environment"
-PYTHONNOUSERSITE=1 "$SRC_DIR/.venv/bin/python" "$SRC_DIR/scripts/check_environment.py" \
+RUNTIME_ENV_FILE="$SRC_DIR/.offline-runtime.env"
+RUNTIME_ENV_TEMP="$(mktemp "$RUNTIME_ENV_FILE.XXXXXX")"
+trap 'rm -f "$RUNTIME_ENV_TEMP"' EXIT
+printf 'export VLLM_IMAGE=%q\nexport RAY_VERSION=%q\n' "$IMAGE_ID" "$ray_version" > "$RUNTIME_ENV_TEMP"
+if [[ "$model_cache_archive" != none ]]; then
+  printf 'export HF_CACHE=%q\n' "$HF_CACHE" >> "$RUNTIME_ENV_TEMP"
+fi
+mv -f -- "$RUNTIME_ENV_TEMP" "$RUNTIME_ENV_FILE"
+trap - EXIT
+
+source "$SRC_DIR/scripts/activate.sh"
+
+echo "[offline] validating activated client environment"
+"$PYTHON" "$SRC_DIR/scripts/check_environment.py" \
   --manifest "$SRC_DIR/.offline-client-environment.json"
 if [[ -f "$BUNDLE_DIR/source_release.py" && -f "$BUNDLE_DIR/SOURCE_RELEASE.json" ]]; then
   python3 "$BUNDLE_DIR/source_release.py" register --bundle "$BUNDLE_DIR" --source "$SRC_DIR"
@@ -220,10 +233,18 @@ cat <<EOF
 [offline] image loaded: $derived_image ($IMAGE_ID)
 [offline] source extracted: $SRC_DIR
 [offline] client environment validated
+[offline] per-node runtime defaults saved: $RUNTIME_ENV_FILE
+[offline] client virtual environment and benchmark settings activated for installation
 
-Export on both nodes before running scripts:
-  export VLLM_IMAGE="$IMAGE_ID"
-  export RAY_VERSION="$ray_version"
+Benchmark scripts load this machine's verified image ID and Ray version automatically.
+Local Docker image IDs can differ between machines and Docker stores.
+Keep .offline-runtime.env on this machine; do not copy its image ID to other nodes.
+Exported variables and .env or ENV_FILE settings override the installed defaults.
+Remove stale VLLM_IMAGE overrides to use this machine's installed image.
+
+Run scripts from this machine's installed source directory:
   cd "$SRC_DIR"
-  source scripts/connectx_env.sh
+In each new terminal, activate the client and all benchmark settings with:
+  source "$SRC_DIR/scripts/activate.sh"
+The installer activates its own process; it cannot change the invoking terminal's environment.
 EOF

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -661,6 +662,7 @@ class ConnectXPreflightTests(unittest.TestCase):
         self: ConnectXPreflightTests,
     ) -> None:
         self.command("docker", '''case "$*" in
+          'info --format '*) echo '{"server_version":"test-version","storage_driver":"test-store"}';;
           'image inspect '*) printf '%s' "$MOCK_IMAGE_INSPECT";;
           'inspect '*) echo true;;
           *'ray status'*) echo 'Active:';;
@@ -681,6 +683,26 @@ class ConnectXPreflightTests(unittest.TestCase):
         self.assertIn("BENCH_RAY_ROLE=head", args)
         self.assertIn(f"BENCH_VLLM_IMAGE={image_id}", args)
         self.assertRegex("\n".join(args), r"BENCH_VLLM_IMAGE_RUNTIME_DIGEST=sha256:[0-9a-f]{64}\n")
+        host_platform_argument = next(value for value in args if value.startswith("BENCH_HOST_PLATFORM="))
+        host_platform = json.loads(host_platform_argument.split("=", 1)[1])
+        self.assertEqual(host_platform["docker"], {
+            "server_version": "test-version", "storage_driver": "test-store",
+        })
+        self.assertIn("firmware", host_platform)
+
+        self.command("python3", '''if [[ "${1:-}" == - && "${2:-}" == "$HOST_SCRIPT_DIR" ]]; then
+          exit 1
+        fi
+        exec "$REAL_PYTHON" "$@"''')
+        result = self.run_script(
+            "start_ray.sh", "head", NCCL_IB_DISABLE="1", VLLM_IMAGE=image_id,
+            MOCK_IMAGE_INSPECT=image_inspect, HOST_SCRIPT_DIR=str(ROOT / "scripts"),
+            REAL_PYTHON=sys.executable,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("WARNING: host platform inventory unavailable; continuing", result.stderr)
+        args = self.calls.read_text().splitlines()
+        self.assertFalse(any(value.startswith("BENCH_HOST_PLATFORM=") for value in args))
 
     def test_separate_heads_have_independent_join_addresses(self) -> None:
         self.command("ip", """

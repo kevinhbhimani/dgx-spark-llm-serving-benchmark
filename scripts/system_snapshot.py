@@ -236,6 +236,45 @@ def firmware_snapshot() -> JsonObject:
     return {name: read_text(path) for name, path in DMI_FIELDS.items()}
 
 
+def docker_snapshot() -> JsonObject:
+    result = command_result([
+        "docker", "info", "--format",
+        '{"server_version":{{json .ServerVersion}},'
+        '"storage_driver":{{json .Driver}},'
+        '"driver_status":{{json .DriverStatus}}}',
+    ])
+    if result.get("status") != "ok":
+        return result
+    stdout = result.get("stdout")
+    if isinstance(stdout, str):
+        try:
+            versions: object = json.loads(stdout)
+        except ValueError:
+            versions = None
+        if isinstance(versions, dict) and is_json_value(versions):
+            return versions
+    return {"status": "unavailable", "error": "docker info returned invalid JSON"}
+
+
+def host_platform_facts() -> JsonObject:
+    try:
+        rdma_firmware: JsonObject | None = {
+            device.name: read_text(str(device / "fw_ver"))
+            for device in sorted(Path("/sys/class/infiniband").iterdir())
+        }
+    except OSError:
+        rdma_firmware = None
+    return {
+        "kernel": platform.release(),
+        "firmware": firmware_snapshot(),
+        "rdma_firmware": rdma_firmware,
+        "gpu_firmware": command_result([
+            "nvidia-smi", "--query-gpu=vbios_version", "--format=csv,noheader",
+        ], timeout=10),
+        "docker": docker_snapshot(),
+    }
+
+
 def network_snapshot() -> JsonObject:
     interfaces: JsonObject = {}
     try:
@@ -314,6 +353,7 @@ def host_snapshot() -> JsonObject:
         "memory": memory_snapshot(),
         "root_filesystem": root_filesystem,
         "firmware": firmware_snapshot(),
+        "docker": docker_snapshot(),
         "gpu_inventory": command_result(
             [
                 "nvidia-smi",
