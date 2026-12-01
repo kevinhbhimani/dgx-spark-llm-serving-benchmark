@@ -723,6 +723,28 @@ send/recv between the head and first worker in address order. Each row records
 the observed NCCL transport. `plotting/plot_interconnect.py` draws both
 primitives by transport.
 
+Run both diagnostics against all live Ray GPU nodes, or pass the same list of
+two or more distinct Ray-advertised IPv4 addresses to each command.
+
+```bash
+export OUT_DIR=results/interconnect-check
+scripts/ray_allreduce_bench.sh --nodes all
+scripts/interconnect_extra_bench.sh --nodes all
+
+nodes=(192.0.2.11 192.0.2.12 192.0.2.13)
+scripts/ray_allreduce_bench.sh --nodes "${nodes[@]}"
+scripts/interconnect_extra_bench.sh --nodes "${nodes[@]}"
+```
+
+Run the commands on the Ray head with the cluster idle. The selected group can
+omit the Ray head. The first selected node in cluster order hosts the NCCL
+rendezvous for the group test. The interconnect command measures each selected
+pair sequentially and writes separate CSVs and logs under
+`$OUT_DIR/results/pairs/` and `$OUT_DIR/logs/pairs/`. A group smaller than the
+cluster writes `allreduce_subset_*.csv`. The NCCL diagnostic logs record the
+rank addresses. Set the all-reduce acceptance thresholds for the cluster size
+and fabric under test. The defaults were calibrated on two nodes.
+
 ## Benchmarking Multiple Models
 
 To characterize several models, list them in `configs/models.yaml` and drive them

@@ -191,31 +191,35 @@ manifest records deletions by omitting the removed paths. Changes to
 `requirements.txt`, `requirements.lock`, `offline/Dockerfile.ray`, `scripts/runtime_defaults.sh`, or
 `scripts/ray-runtime-constraints.txt` require a runtime rebuild.
 
-On the build host, create a patch against the source currently in the bundle.
-`--base` defaults to `offline/offline-bundle/` in the source checkout.
+On the build host, create a patch against the matching bundle. The builder
+reads the current files on disk. Committed, staged, and unstaged changes are
+eligible. The output directory must be new.
 
 ```bash
-python3 offline/source_release.py build-patch \
-  --base /media/external-drive/offline-bundle \
-  /media/external-drive/source-update
+python3 offline/source_release.py build-patch
 ```
 
-Pass the previous patch directory to `--base` when building a patch for nodes
-that already applied it. The output path must not exist. The builder compares
-the current source with the baseline file manifest, which includes any
-uncommitted files packaged with that baseline. `PATCH_INFO.json` records the
-base and target Git commits and source hashes. The hashes identify exact source
-releases, including changes made without a new commit.
+`build-patch` writes to the Git-ignored `offline/source-patch/` directory by
+default. Pass an output path to use another directory. `--base` defaults to
+`offline/offline-bundle/`. Pass a different bundle path or the previous patch
+directory if the nodes already applied that patch. Pass `--include FILE [FILE ...]`
+to limit the patch to exact source paths, including additions and deletions.
+A scoped patch combines the selected working files with the baseline and
+identifies that release by its source hash. `PATCH_INFO.json` records the
+baseline and target identities.
 
 Copy the update directory to each node. Stop campaigns and serving processes
 before applying updates. Patching an active campaign changes its source
-fingerprint and prevents a compatible resume.
+fingerprint and prevents a compatible resume. Run the included applier on each
+node. It checks the copied files before applying the update.
 
 ```bash
-PATCH_DIR=/media/external-drive/source-update
-SRC_DIR="$HOME/dgx-spark-llm-serving-benchmark"
-(cd "$PATCH_DIR" && sha256sum -c SHA256SUMS)
+bash /media/external-drive/source-patch/apply.sh
 ```
+
+The default installation directory is `$HOME/dgx-spark-llm-serving-benchmark`.
+For a different location, pass it as the first argument to `apply.sh` or set
+`SRC_DIR`.
 
 For a node without a release receipt, register it against the bundle that
 matches its installed release. Register it against the same bundle if patch
@@ -223,15 +227,16 @@ validation reports unavailable pristine files. Run registration before updating
 that bundle in place.
 
 ```bash
+PATCH_DIR=/media/external-drive/source-patch
+SRC_DIR="$HOME/dgx-spark-llm-serving-benchmark"
 python3 "$PATCH_DIR/source_release.py" register \
   --bundle /media/external-drive/offline-bundle --source "$SRC_DIR"
 ```
 
-Validate the update, apply it, and verify the installed files:
+To preview a patch or recheck an installation separately, use these commands:
 
 ```bash
 python3 "$PATCH_DIR/source_release.py" check --source "$SRC_DIR"
-python3 "$PATCH_DIR/source_release.py" apply --source "$SRC_DIR"
 python3 "$PATCH_DIR/source_release.py" verify --source "$SRC_DIR"
 ```
 

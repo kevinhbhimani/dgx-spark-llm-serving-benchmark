@@ -212,6 +212,52 @@ print(" ".join([nodes[0]["node_ip"], *(node["node_ip"] for node in nodes[1:])]))
   export HEAD_IP RAY_WORKER_IPS
 }
 
+resolve_benchmark_nodes() {
+  local default_nodes="$1" node_ip
+  shift
+  local available_nodes="$HEAD_IP $RAY_WORKER_IPS"
+  local -a cluster_nodes selected_nodes=()
+  read -r -a cluster_nodes <<<"$available_nodes"
+  case "${1:-}" in
+    ""|--fingerprint-only)
+      if (( $# <= 1 )); then
+        printf '%s\n' "$default_nodes"
+        return 0
+      fi
+      ;;
+    --nodes)
+      shift
+      if (( $# == 1 )) && [[ "$1" == all ]]; then
+        printf '%s\n' "$available_nodes"
+        return 0
+      fi
+      if (( $# >= 2 )); then
+        local requested_nodes=""
+        for node_ip in "$@"; do
+          if [[ ! "$node_ip" =~ ^[0-9.]+$ || " $available_nodes " != *" $node_ip "* ]]; then
+            printf '[microbench] %s is not a live Ray GPU node\n' "$node_ip" >&2
+            return 2
+          fi
+          if [[ "$requested_nodes " == *" $node_ip "* ]]; then
+            printf '[microbench] duplicate node IP %s\n' "$node_ip" >&2
+            return 2
+          fi
+          requested_nodes+=" $node_ip"
+        done
+        for node_ip in "${cluster_nodes[@]}"; do
+          if [[ "$requested_nodes " == *" $node_ip "* ]]; then
+            selected_nodes+=("$node_ip")
+          fi
+        done
+        printf '%s\n' "${selected_nodes[*]}"
+        return 0
+      fi
+      ;;
+  esac
+  echo "usage: $(basename "$0") [--fingerprint-only | --nodes all | --nodes IP IP [IP ...]]" >&2
+  return 2
+}
+
 # One physical head GPU and its local cache are shared by every campaign,
 # regardless of output directory or serving-container name. Every repository
 # command that changes or measures these resources takes this same lock.

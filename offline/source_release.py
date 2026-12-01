@@ -31,6 +31,19 @@ BUNDLE_TRANSACTION_DIRECTORY = ".offline-bundle-update"
 SOURCE_ARCHIVE = "dgx-spark-benchmark-src.tar.gz"
 SOURCE_METADATA = "commit.md"
 CHECKSUM_FILENAME = "SHA256SUMS"
+PATCH_APPLIER = """\
+#!/usr/bin/env bash
+set -euo pipefail
+if (( $# > 1 )) || [[ "${1:-}" == --help ]]; then
+  echo "usage: $0 [installed-source-directory]"
+  if (( $# > 1 )); then exit 2; fi
+  exit 0
+fi
+patch_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source_dir="${1:-${SRC_DIR:-$HOME/dgx-spark-llm-serving-benchmark}}"
+(cd "$patch_dir" && sha256sum -c SHA256SUMS)
+exec python3 "$patch_dir/source_release.py" apply --source="$source_dir"
+"""
 BUNDLE_SOURCE_FILES = (SOURCE_ARCHIVE, SOURCE_METADATA, RELEASE_FILENAME, "source_release.py", "install_offline.sh")
 COMMIT_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64}|unknown)")
 HASH_CHUNK_BYTES = 1024 * 1024
@@ -459,7 +472,32 @@ def source_snapshot(root: Path, output: Path, metadata: Path | None = None) -> N
         write_archive(stage, installed_files(stage), output)
 
 
-def build_patch(root: Path, base: Path, output: Path) -> None:
+def patch_source_entries(
+    root: Path, baseline: Release, included_paths: tuple[str, ...],
+) -> tuple[SourceFile, ...]:
+    if not included_paths:
+        return inventory(root)
+
+    entries = {entry.path: entry for entry in baseline.files if entry.path != SOURCE_METADATA}
+    for name in sorted({safe_name(path) for path in included_paths}):
+        destination(root, name)
+        if not is_packaged_path(root, name):
+            raise ValueError(f"unmanaged source path: {name}")
+        try:
+            entries[name] = SourceFile.inspect(root, name)
+        except (FileNotFoundError, NotADirectoryError) as error:
+            if name not in entries:
+                raise ValueError(f"source path is absent from the checkout and baseline: {name}") from error
+            del entries[name]
+    for name in entries:
+        if any(parent.as_posix() in entries for parent in PurePosixPath(name).parents):
+            raise ValueError(f"selected file paths conflict with the baseline: {name}")
+    return tuple(sorted(entries.values(), key=lambda entry: entry.path))
+
+
+def build_patch(
+    root: Path, base: Path, output: Path, included_paths: tuple[str, ...] = (),
+) -> None:
     if output.exists():
         raise ValueError(f"output path already exists: {output}")
     if (base / "BUNDLE_INFO").exists():
@@ -472,8 +510,13 @@ def build_patch(root: Path, base: Path, output: Path) -> None:
                 baseline = replace(baseline, source_commit=recorded_commit(Path(temporary)))
         elif sha256_file(base / SOURCE_ARCHIVE) != baseline.archive_sha256:
             raise ValueError("baseline source archive checksum mismatch")
-    source_entries = inventory(root)
-    commit, worktree_state = git_source_metadata(root)
+    source_entries = patch_source_entries(root, baseline, included_paths)
+    if included_paths:
+        if source_entries == tuple(entry for entry in baseline.files if entry.path != SOURCE_METADATA):
+            raise ValueError("selected source files match the packaged baseline")
+        commit, worktree_state = "unknown", "unknown"
+    else:
+        commit, worktree_state = git_source_metadata(root)
     output.parent.mkdir(parents=True, exist_ok=True)
     with (
         tempfile.TemporaryDirectory(prefix=".offline-build-", dir=output.parent) as temporary,
@@ -496,7 +539,7 @@ def build_patch(root: Path, base: Path, output: Path) -> None:
             if entry.path != SOURCE_METADATA:
                 copy_source_file(root, payload, entry)
         if any(SourceFile.inspect(payload, entry.path) != entry for entry in changes) \
-                or inventory(root) != source_entries:
+                or patch_source_entries(root, baseline, included_paths) != source_entries:
             raise ValueError("source changed while its patch was being built")
         write_archive(payload, changes, stage / SOURCE_ARCHIVE)
         release = Release(
@@ -512,10 +555,14 @@ def build_patch(root: Path, base: Path, output: Path) -> None:
             "created_utc": datetime.now(timezone.utc).isoformat(),
         })
         shutil.copy2(Path(__file__), stage / "source_release.py")
+        applier = stage / "apply.sh"
+        applier.write_text(PATCH_APPLIER, encoding="utf-8")
+        applier.chmod(0o755)
         with (stage / CHECKSUM_FILENAME).open("w", encoding="utf-8") as checksums:
             for path in sorted(stage.iterdir()):
                 if path.name != CHECKSUM_FILENAME:
                     checksums.write(f"{sha256_file(path)}  {path.name}\n")
+        (stage / ".gitignore").write_text("*\n", encoding="utf-8")
         os.rename(stage, output)
     report_changes(baseline.files, entries)
     print(f"source update written to {output}")
@@ -857,7 +904,9 @@ def main() -> int:
     build = commands.add_parser("build-patch")
     build.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     build.add_argument("--base", type=Path, help="installed bundle directory or previous patch directory")
-    build.add_argument("output", type=Path)
+    build.add_argument("output", nargs="?", type=Path, help="output directory (default: offline/source-patch)")
+    build.add_argument("--include", nargs="+", default=[], metavar="FILE",
+                       help="include only these source paths relative to --source")
     for name in ("check", "apply", "rollback", "verify"):
         command = commands.add_parser(name)
         if name == "apply":
@@ -878,7 +927,8 @@ def main() -> int:
         elif arguments.command == "build-patch":
             source = arguments.source.resolve()
             base = arguments.base or source / "offline/offline-bundle"
-            build_patch(source, base.resolve(), arguments.output.resolve())
+            output = arguments.output or source / "offline/source-patch"
+            build_patch(source, base.resolve(), output.resolve(), tuple(arguments.include))
         elif arguments.command == "apply" and arguments.bundle is not None:
             apply_bundle(arguments.bundle.resolve(strict=True), arguments.patch.resolve())
         else:

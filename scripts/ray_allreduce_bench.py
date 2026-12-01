@@ -15,7 +15,7 @@ Prints one CSV row per size:  bytes,avg_s,min_s,algbw_GBps,busbw_GBps
 (busbw equals algbw for all-reduce at world size 2: 2(n-1)/n = 1).
 
 Usage (inside the container):
-    python3 ray_allreduce_bench.py "HEAD_IP WORKER_IP ..." [PORT [MIN_BW [MAX_LATENCY]]]
+    python3 ray_allreduce_bench.py "RANK0_IP RANK1_IP ..." [PORT [MIN_BW [MAX_LATENCY]]]
 """
 from __future__ import annotations
 import math
@@ -96,16 +96,23 @@ def _worker(
     warmup: int,
 ) -> tuple[str, list[tuple[int, float, float]], str]:
     import datetime
-    import os
+    import tempfile
+    from contextlib import ExitStack
+
     import ray as node_ray
 
     node_ip = node_ray.util.get_node_ip_address()
     if node_ip != expected_ip:
         raise RuntimeError(f"rank {rank} ran on {node_ip}, expected {expected_ip}")
+    with ExitStack() as cleanup:
+        log_directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="nccl-"))
+        debug_path = os.path.join(log_directory, "transport.log")
+        os.environ.update(
+            NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT,NET", NCCL_DEBUG_FILE=debug_path,
+        )
+        import torch
+        import torch.distributed as dist
 
-
-    initialized = False
-    try:
         dist.init_process_group(
             "nccl",
             init_method=f"tcp://{head_ip}:{port}",
@@ -113,7 +120,7 @@ def _worker(
             world_size=world,
             timeout=datetime.timedelta(minutes=10),
         )
-        initialized = True
+        cleanup.callback(dist.destroy_process_group)
         dev = torch.device("cuda:0")
         results = []
         for size in sizes:
@@ -141,31 +148,33 @@ def _worker(
         except OSError:
             evidence = ""
         return transport, results, evidence
-    finally:
-        if initialized:
-            dist.destroy_process_group()
+
 
 def main() -> int:
     if os.environ.get("SINGLE_NODE_ONLY") == "1":
         sys.stderr.write(
-            "[microbench] all-reduce benchmarking requires dual-node execution\n"
+            "[microbench] all-reduce benchmarking requires at least two nodes\n"
         )
         return 2
-    if not 2 <= len(sys.argv) <= 5:
+    arguments = sys.argv[1:]
+    requires_full_cluster = arguments[:1] == ["--require-full-cluster"]
+    if requires_full_cluster:
+        arguments = arguments[1:]
+    if not 1 <= len(arguments) <= 4:
         sys.stderr.write(
-            "usage: ray_allreduce_bench.py 'HEAD_IP WORKER_IP ...' "
+            "usage: ray_allreduce_bench.py [--require-full-cluster] 'RANK0_IP RANK1_IP ...' "
             "[PORT [MIN_BW [MAX_LATENCY]]]\n"
         )
         return 2
-    node_ips = sys.argv[1].split()
+    node_ips = arguments[0].split()
     if len(node_ips) < 2 or len(set(node_ips)) != len(node_ips):
         sys.stderr.write("[microbench] at least two distinct Ray GPU nodes are required\n")
         return 2
     head_ip = node_ips[0]
     try:
-        port = int(sys.argv[2]) if len(sys.argv) > 2 else 29517
-        min_bw = float(sys.argv[3]) if len(sys.argv) > 3 else 16.0
-        max_latency = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0001
+        port = int(arguments[1]) if len(arguments) > 1 else 29517
+        min_bw = float(arguments[2]) if len(arguments) > 2 else 16.0
+        max_latency = float(arguments[3]) if len(arguments) > 3 else 0.0001
     except ValueError as exc:
         sys.stderr.write(f"[microbench] invalid numeric argument: {exc}\n")
         return 2
@@ -182,14 +191,19 @@ def main() -> int:
 
     ray.init(address="auto", log_to_driver=True)
     alive = sorted(
-        node["NodeManagerAddress"] for node in ray.nodes() if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
+        node["NodeManagerAddress"] for node in ray.nodes()
+        if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
     )
-    expected = sorted(node_ips)
-    if alive != expected:
+    if requires_full_cluster and sorted(node_ips) != alive:
+        sys.stderr.write(f"[microbench] expected exactly Ray GPU nodes {sorted(node_ips)}, got {alive}\n")
+        return 1
+    missing_nodes = sorted(set(node_ips).difference(alive))
+    if missing_nodes:
         sys.stderr.write(
-            f"[microbench] expected exactly Ray nodes {expected}, got {alive}\n"
+            f"[microbench] selected Ray GPU nodes unavailable: {missing_nodes}; live GPU nodes: {alive}\n"
         )
         return 1
+    sys.stderr.write(f"[microbench] all-reduce nodes in rank order: {' '.join(node_ips)}\n")
 
     probes = []
     for ip in node_ips:
@@ -219,7 +233,7 @@ def main() -> int:
     remotes = []
     for rank, ip in enumerate(node_ips):
         fn = ray.remote(
-            num_cpus=0, num_gpus=1, resources={f"node:{ip}": 0.001}
+            num_cpus=0, num_gpus=1, max_calls=1, resources={f"node:{ip}": 0.001}
         )(_worker)
         remotes.append(
             fn.remote(
@@ -228,11 +242,13 @@ def main() -> int:
         )
     try:
         all_results = ray.get(remotes, timeout=1800)
-    except GetTimeoutError:
+    except (Exception, KeyboardInterrupt) as error:
         for ref in remotes:
             ray.cancel(ref, force=True)
-        sys.stderr.write("[microbench] all-reduce tasks timed out after 1800s\n")
-        return 1
+        if isinstance(error, GetTimeoutError):
+            sys.stderr.write("[microbench] all-reduce tasks timed out after 1800s\n")
+            return 1
+        raise
     expected_transport = "Socket" if os.environ.get("NCCL_IB_DISABLE", "0") == "1" else "IB"
     for rank, (label, _, evidence) in enumerate(all_results):
         sys.stderr.write(f"[microbench] rank {rank} observed NET/{label}\n{evidence}")

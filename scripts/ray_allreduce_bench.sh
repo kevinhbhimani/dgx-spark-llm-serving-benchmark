@@ -3,6 +3,7 @@
 # needed); scripts/run_job.sh uses it as the RDMA gate. Run on the head node
 # with Ray up on each node and NO model
 # being served.
+# Use --nodes IP IP [IP ...] to measure a subset of the live Ray GPU nodes.
 #
 # Writes result CSVs under $OUT_DIR/results/ and diagnostic streams under
 # $OUT_DIR/logs/.
@@ -49,6 +50,8 @@ if [[ -z "$RAY_WORKER_IPS" ]]; then
   echo "[microbench] at least two Ray GPU nodes are required" >&2
   exit 1
 fi
+all_nodes="$HEAD_IP $RAY_WORKER_IPS"
+selected_nodes="$(resolve_benchmark_nodes "$all_nodes" "$@")" || exit $?
 observed_runtime_sha256="$(printf '%s' "$cluster_runtime_json" | sha256sum | awk '{print $1}')"
 if [[ -n "${CAMPAIGN_RAY_RUNTIME_SHA256:-}" && "$observed_runtime_sha256" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
   echo "[microbench] Ray membership or runtime changed during the campaign" >&2
@@ -57,8 +60,16 @@ fi
 CLUSTER_RUNTIME_FINGERPRINT="$observed_runtime_sha256"
 SOURCE_FINGERPRINT="$(sha256sum "$HERE/ray_allreduce_bench.py" \
   "$HERE/ray_allreduce_bench.sh" | sha256sum | awk '{print $1}')"
-ARTIFACT_FINGERPRINT="$(printf '%s\n' "$CLUSTER_RUNTIME_FINGERPRINT" \
-  "$SOURCE_FINGERPRINT" "$PORT" "$NCCL_IB_DISABLE"   "$MIN_1G_BUSBW" "$MAX_8B_LATENCY" | sha256sum | awk '{print $1}')"
+fingerprint_inputs=("$CLUSTER_RUNTIME_FINGERPRINT" "$SOURCE_FINGERPRINT" "$PORT"
+  "$NCCL_IB_DISABLE" "$MIN_1G_BUSBW" "$MAX_8B_LATENCY")
+driver_flags=(--require-full-cluster)
+result_prefix=allreduce_ray
+if [[ "$selected_nodes" != "$all_nodes" ]]; then
+  fingerprint_inputs+=("$selected_nodes")
+  driver_flags=()
+  result_prefix=allreduce_subset
+fi
+ARTIFACT_FINGERPRINT="$(printf '%s\n' "${fingerprint_inputs[@]}" | sha256sum | awk '{print $1}')"
 if [[ "${1:-}" == "--fingerprint-only" ]]; then
   printf '%s\n' "$ARTIFACT_FINGERPRINT"
   exit 0
@@ -67,14 +78,14 @@ fi
 wait_for_resources_idle required || exit 1
 
 mkdir -p "$CAMPAIGN_RESULTS_DIR" "$CAMPAIGN_LOGS_DIR"
-RESULT="$CAMPAIGN_RESULTS_DIR/allreduce_ray_${ARTIFACT_FINGERPRINT}_$(date +%Y%m%d-%H%M%S).csv"
+RESULT="$CAMPAIGN_RESULTS_DIR/${result_prefix}_${ARTIFACT_FINGERPRINT}_$(date +%Y%m%d-%H%M%S-%N).csv"
 TMP="$RESULT.tmp.$$"
 RAW="$CAMPAIGN_LOGS_DIR/$(basename "${RESULT%.csv}")_raw.log"
 DIAG="$CAMPAIGN_LOGS_DIR/$(basename "${RESULT%.csv}")_nccl.log"
 trap 'rm -f "$TMP"' EXIT
 docker exec -i \
   -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG" \
-  "$VLLM_CONTAINER" python3 -u - "$HEAD_IP $RAY_WORKER_IPS" "$PORT" \
+  "$VLLM_CONTAINER" python3 -u - "${driver_flags[@]}" "$selected_nodes" "$PORT" \
   "$MIN_1G_BUSBW" "$MAX_8B_LATENCY" \
   < "$HERE/ray_allreduce_bench.py" 2> >(tee "$DIAG" >&2) | tee "$RAW"
 
@@ -93,4 +104,4 @@ trap - EXIT
 
 echo "[microbench] wrote $RESULT"
 echo "[microbench] accepted: 1GiB busbw >= $MIN_1G_BUSBW GB/s and 8B min_s <= $MAX_8B_LATENCY s"
-echo "[microbench] busbw at 1GiB approximates sustained link bandwidth; 8B min_s is the collective latency floor"
+echo "[microbench] 1GiB busbw is normalized all-reduce bandwidth; 8B min_s is the collective latency floor"

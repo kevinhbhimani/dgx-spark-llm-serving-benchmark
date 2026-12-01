@@ -107,6 +107,46 @@ class SourceReleaseTests(unittest.TestCase):
         self.assertIn("requirements.lock", {entry.path for entry in target.files})
         self.assertNotIn("obsolete.py", {entry.path for entry in target.files})
 
+    def test_scoped_patch_builds_from_disk_and_applies_in_one_invocation(self: SourceReleaseTests) -> None:
+        (self.source / "configs/experiment.yaml").write_text("synthetic: scoped update\n", encoding="utf-8")
+        (self.source / "new_script.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (self.source / "obsolete.py").unlink()
+        (self.source / "unrelated.py").write_text("synthetic = False\n", encoding="utf-8")
+        builder = Path(source_release.__file__).resolve()
+        patch = self.source / "offline/source-patch"
+        built = subprocess.run(
+            [sys.executable, str(builder), "build-patch", "--source", str(self.source), "--base", str(self.bundle),
+             "--include", "configs/experiment.yaml", "new_script.sh"],
+            cwd=self.root, capture_output=True, text=True, check=False, timeout=15,
+        )
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        with tarfile.open(patch / source_release.SOURCE_ARCHIVE, "r:gz") as archive:
+            self.assertEqual(archive.getnames(), ["commit.md", "configs/experiment.yaml", "new_script.sh"])
+        self.assertEqual((patch / ".gitignore").read_text(encoding="utf-8"), "*\n")
+
+        applier = patch / "apply.sh"
+        self.assertTrue(os.access(applier, os.X_OK))
+        metadata = patch / "PATCH_INFO.json"
+        original_metadata = metadata.read_bytes()
+        metadata.write_bytes(original_metadata + b"\n")
+        rejected = subprocess.run(
+            [str(applier), str(self.installed)], cwd=self.root,
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertEqual((self.installed / "configs/experiment.yaml").read_text(), "synthetic: baseline\n")
+
+        metadata.write_bytes(original_metadata)
+        applied = subprocess.run(
+            [str(applier)], cwd=self.root, env=dict(os.environ, SRC_DIR=str(self.installed)),
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        self.assertEqual((self.installed / "configs/experiment.yaml").read_text(), "synthetic: scoped update\n")
+        self.assertTrue((self.installed / "new_script.sh").is_file())
+        self.assertTrue((self.installed / "obsolete.py").is_file())
+        self.assertFalse((self.installed / "unrelated.py").exists())
+
     def test_bundle_patch_preserves_artifacts_and_becomes_next_baseline(self: SourceReleaseTests) -> None:
         target = self.build_patch()
         runtime_files = [self.bundle / name for name in ("BUNDLE_INFO", "vllm-ray-image.tar.gz", "wheels/client.whl")]

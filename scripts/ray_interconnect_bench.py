@@ -145,16 +145,23 @@ def _worker(
     collective: str,
 ) -> tuple[str, list[tuple[int, float, float]], str]:
     import datetime
-    import os
+    import tempfile
+    from contextlib import ExitStack
+
     import ray as node_ray
 
     node_ip = node_ray.util.get_node_ip_address()
     if node_ip != expected_ip:
         raise RuntimeError(f"rank {rank} ran on {node_ip}, expected {expected_ip}")
+    with ExitStack() as cleanup:
+        log_directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="nccl-"))
+        debug_path = os.path.join(log_directory, "transport.log")
+        os.environ.update(
+            NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT,NET", NCCL_DEBUG_FILE=debug_path,
+        )
+        import torch
+        import torch.distributed as dist
 
-
-    initialized = False
-    try:
         dist.init_process_group(
             "nccl",
             init_method=f"tcp://{head_ip}:{port}",
@@ -162,7 +169,7 @@ def _worker(
             world_size=world,
             timeout=datetime.timedelta(minutes=10),
         )
-        initialized = True
+        cleanup.callback(dist.destroy_process_group)
         dev = torch.device("cuda:0")
         results = []
         for size in SIZES:
@@ -219,9 +226,6 @@ def _worker(
         except OSError:
             evidence = ""
         return _transport_label(debug_path), results, evidence
-    finally:
-        if initialized:
-            dist.destroy_process_group()
 
 
 def _run(
@@ -233,17 +237,19 @@ def _run(
     remotes = []
     for rank, ip in enumerate([head_ip, worker_ip]):
         fn = ray.remote(
-            num_cpus=0, num_gpus=1, resources={f"node:{ip}": 0.001}
+            num_cpus=0, num_gpus=1, max_calls=1, resources={f"node:{ip}": 0.001}
         )(_worker)
         remotes.append(
             fn.remote(rank, 2, head_ip, ip, port, collective)
         )
     try:
         all_results = ray.get(remotes, timeout=1800)
-    except GetTimeoutError:
+    except (Exception, KeyboardInterrupt) as error:
         for ref in remotes:
             ray.cancel(ref, force=True)
-        raise SystemExit(f"[microbench] {collective} tasks timed out after 1800s")
+        if isinstance(error, GetTimeoutError):
+            raise SystemExit(f"[microbench] {collective} tasks timed out after 1800s") from error
+        raise
     for rank, (label, rank_results, evidence) in enumerate(all_results):
         sys.stderr.write(f"[microbench] {collective} rank {rank} observed {label}\n{evidence}")
         if [row[0] for row in rank_results] != SIZES:
@@ -283,13 +289,15 @@ def main() -> int:
 
     ray.init(address="auto", log_to_driver=True)
     alive = sorted(
-        node["NodeManagerAddress"] for node in ray.nodes() if node.get("Alive")
+        node["NodeManagerAddress"] for node in ray.nodes()
+        if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
     )
     expected = sorted([head_ip, worker_ip])
     if head_ip == worker_ip or not set(expected).issubset(alive):
         sys.stderr.write(
             f"[microbench] expected Ray GPU pair {expected}, got {alive}\n")
         return 1
+    sys.stderr.write(f"[microbench] interconnect nodes in rank order: {head_ip} {worker_ip}\n")
 
     probes = []
     for ip in [head_ip, worker_ip]:

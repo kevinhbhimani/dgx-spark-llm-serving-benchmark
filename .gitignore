@@ -4,6 +4,9 @@ __pycache__/
 *$py.class
 
 offline-bundle/
+/offline/source-patch/
+/offline/source-update/
+/offline/src-update/
 # C extensions
 *.so
 

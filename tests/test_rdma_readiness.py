@@ -32,6 +32,48 @@ def load_microbench(name: str) -> ModuleType:
 
 
 class TransportEvidenceTests(unittest.TestCase):
+    def test_workers_initialize_nccl_and_clean_up_channel_logs(self) -> None:
+        node_ip = "10.10.10.1"
+        for name, arguments, expected_transport in (
+            ("ray_allreduce_bench", (0, 3, node_ip, node_ip, 29517, [8], 1, 0), "IB"),
+            ("ray_interconnect_bench", (1, 2, node_ip, node_ip, 29518, "sendrecv"), "roce"),
+        ):
+            with self.subTest(name=name):
+                benchmark = load_microbench(name)
+                torch = ModuleType("torch")
+                distributed = ModuleType("torch.distributed")
+                torch.distributed = distributed
+                torch.device = mock.Mock()
+                torch.ones = mock.Mock()
+                torch.float32 = object()
+                torch.cuda = SimpleNamespace(synchronize=mock.Mock())
+                distributed.destroy_process_group = mock.Mock()
+                distributed.all_reduce = mock.Mock()
+                distributed.barrier = mock.Mock()
+                distributed.send = mock.Mock()
+                distributed.recv = mock.Mock()
+
+                def initialize(backend: str, **options: object) -> None:
+                    self.assertEqual(backend, "nccl")
+                    self.assertEqual(options["world_size"], arguments[1])
+                    self.assertEqual(os.environ["NCCL_DEBUG"], "INFO")
+                    Path(os.environ["NCCL_DEBUG_FILE"]).write_text("via NET/IB\n")
+
+                distributed.init_process_group = initialize
+                with (
+                    mock.patch.dict(sys.modules, {
+                        "ray": benchmark.ray, "torch": torch, "torch.distributed": distributed,
+                    }),
+                    mock.patch.dict(os.environ),
+                    mock.patch.object(benchmark, "SIZES", [8], create=True),
+                ):
+                    transport, rows, evidence = benchmark._worker(*arguments)
+                    self.assertFalse(Path(os.environ["NCCL_DEBUG_FILE"]).parent.exists())
+                self.assertEqual(transport, expected_transport)
+                self.assertEqual([row[0] for row in rows], [8])
+                self.assertEqual(evidence, "via NET/IB\n")
+                distributed.destroy_process_group.assert_called_once()
+
     def test_plugin_discovery_is_not_channel_evidence_and_mixed_is_rejected(self):
         allreduce = load_microbench("ray_allreduce_bench")
         interconnect = load_microbench("ray_interconnect_bench")
@@ -747,6 +789,79 @@ class ConnectXPreflightTests(unittest.TestCase):
         self.assertEqual(tcp.returncode, 0, tcp.stderr)
         self.assertRegex(rdma.stdout.strip(), r"^[0-9a-f]{64}$")
         self.assertNotEqual(rdma.stdout, tcp.stdout)
+
+    def test_microbench_wrappers_select_groups_and_sweep_pairs(self) -> None:
+        from json import dumps
+
+        node_ips = tuple(f"192.0.2.{number}" for number in range(1, 5))
+        membership = dumps([{"node_ip": address} for address in node_ips])
+        self.command("docker", '''
+          case "$*" in
+            'ps --format '*) exit 0;;
+            'inspect -f '*) echo true;;
+            *'python3 - --mode '*) echo '[resources] worker is idle';;
+            *'python3 - '*) printf '%s\\n' "$MOCK_MEMBERSHIP";;
+            *'python3 -u - '*)
+              while [[ "$1" != -u ]]; do shift; done
+              shift 2
+              printf '%s\\n' "$*" >> "$CALL_LOG"
+              echo 'synthetic NCCL log' >&2
+              if (( $# == 3 )); then
+                printf 'collective,transport,bytes,avg_s,min_s,algbw_GBps,busbw_GBps\\n'
+                for collective in allreduce sendrecv; do
+                  for (( exponent=3; exponent<=30; exponent++ )); do
+                    printf '%s,roce,%s,0.001,0.001,1,1\\n' "$collective" "$((1 << exponent))"
+                  done
+                done
+              else
+                echo 'bytes,avg_s,min_s,algbw_GBps,busbw_GBps'
+                for (( exponent=3; exponent<=30; exponent++ )); do
+                  printf '%s,0.001,0.001,1,1\\n' "$((1 << exponent))"
+                done
+              fi;;
+            *) exit 99;;
+          esac
+        ''')
+        environment = {
+            "MOCK_MEMBERSHIP": membership,
+            "OUT_DIR": str(self.root / "microbench"),
+            "CAMPAIGN_LOCK_FILE": str(self.root / "campaign.lock"),
+        }
+        for selection, prefix in (
+            (("all",), "allreduce_ray"),
+            (node_ips[1:][::-1], "allreduce_subset"),
+            (node_ips[2:], "allreduce_subset"),
+        ):
+            with self.subTest(selection=selection):
+                result = self.run_script("ray_allreduce_bench.sh", "--nodes", *selection, **environment)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                call = self.calls.read_text().splitlines()[-1]
+                if selection == ("all",):
+                    self.assertEqual(call.split()[:5], ["--require-full-cluster", *node_ips])
+                else:
+                    self.assertEqual(call.split()[:len(selection)], sorted(selection))
+                self.assertIn(f"{prefix}_", result.stdout)
+
+        self.calls.write_text("")
+        result = self.run_script("interconnect_extra_bench.sh", "--nodes", "all", **environment)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pairs = {
+            (first, second)
+            for index, first in enumerate(node_ips)
+            for second in node_ips[index + 1:]
+        }
+        calls = self.calls.read_text().splitlines()
+        self.assertCountEqual(calls, [f"{first} {second} 29518" for first, second in pairs])
+        results_dir = Path(environment["OUT_DIR"]) / "results" / "pairs"
+        self.assertCountEqual(
+            [path.parent.name for path in results_dir.glob("*/*.csv")],
+            [f"{first}--{second}" for first, second in pairs],
+        )
+        for selection in ((node_ips[0], node_ips[0]), (node_ips[0], "192.0.2.99"), (node_ips[0],)):
+            with self.subTest(invalid_selection=selection):
+                result = self.run_script("interconnect_extra_bench.sh", "--nodes", *selection, **environment)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(self.calls.read_text().splitlines(), calls)
 
     def test_failed_microbench_keeps_diagnostics_without_publishing_csv(self):
         self.command("docker", '''case "$*" in
