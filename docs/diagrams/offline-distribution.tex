@@ -1,0 +1,197 @@
+% Ubuntu 24.04 dependencies:
+% sudo apt install --no-install-recommends texlive-latex-base texlive-pictures texlive-latex-extra latexmk
+% Compile from the repository root:
+% latexmk -pdf -interaction=nonstopmode -halt-on-error -outdir=docs/diagrams/build docs/diagrams/offline-distribution.tex
+% Workflow sources: offline/build_bundle.sh, offline/Dockerfile.ray,
+% offline/install_offline.sh, offline/source_release.py, scripts/activate.sh.
+\documentclass[tikz,border=8pt]{standalone}
+\usetikzlibrary{arrows.meta,backgrounds,calc,fit,positioning}
+
+\definecolor{ink}{HTML}{12243C}
+\definecolor{muted}{HTML}{3E5066}
+\definecolor{blue}{HTML}{005BD8}
+\definecolor{teal}{HTML}{008F85}
+\definecolor{green}{HTML}{007D3F}
+\definecolor{amber}{HTML}{C66A00}
+\definecolor{bluewash}{HTML}{DDEBFF}
+\definecolor{tealwash}{HTML}{D0F2EA}
+\definecolor{greenwash}{HTML}{D8F0D2}
+\definecolor{amberwash}{HTML}{FFE4AC}
+\newcommand{\detailfont}{\fontsize{10}{11.5}\selectfont}
+
+\begin{document}
+\begin{tikzpicture}[
+  font=\sffamily\fontsize{11}{13}\selectfont,
+  text=ink,
+  card/.style={
+    draw=blue, fill=white, rounded corners=3pt,
+    line width=.9pt, align=center, text width=6.2cm,
+    minimum height=1.35cm, inner sep=5pt
+  },
+  install/.style={card, draw=green, text width=7.9cm},
+  check/.style={install, draw=amber, fill=amberwash},
+  flow/.style={-{Stealth[length=2.4mm,width=1.6mm]},
+    draw=muted, line width=.85pt, rounded corners=3pt},
+  optional/.style={flow, dashed, draw=teal},
+  heading/.style={anchor=west, font=\sffamily\bfseries\fontsize{14.4}{17}\selectfont},
+  note/.style={font=\sffamily\fontsize{10}{11.5}\selectfont, text=muted, align=center}
+]
+
+\node[font=\sffamily\bfseries\fontsize{20.74}{24}\selectfont] at (13.45,1.65)
+  {Offline bundle distribution};
+
+\begin{pgfonlayer}{background}
+  \filldraw[fill=bluewash,draw=blue!65,rounded corners=6pt]
+    (-.45,.6) rectangle (7.4,-16.4);
+  \filldraw[fill=tealwash,draw=teal!65,rounded corners=6pt]
+    (8,.6) rectangle (15.9,-16.4);
+  \filldraw[fill=greenwash,draw=green!65,rounded corners=6pt]
+    (17.6,.6) rectangle (27.4,-16.4);
+\end{pgfonlayer}
+
+\node[heading,text=blue] at (0,0) {01 / ONLINE BUILDER};
+\node[heading,text=teal] at (8.45,0) {02 / BUNDLE \& COPY};
+\node[heading,text=green] at (18.05,0) {03 / INSTALL ON EVERY NODE};
+
+\node[note,text width=6.7cm] at (3.45,-.78) {
+  \texttt{offline/build\_bundle.sh}\\
+  \texttt{[--emulated] [--include-models]}
+};
+\node[card] (repository) at (3.45,-2.1) {
+  \textbf{Repository working tree}\\[3pt]
+  {\detailfont Scripts + configs + dependency locks\\
+  Commit + branch + working-tree state}
+};
+\node[card] (source) at (3.45,-4.2) {
+  \textbf{Snapshot source}\\[3pt]
+  {\detailfont\texttt{dgx-spark-benchmark-src.tar.gz}\\
+  Build inputs read from this snapshot}
+};
+\node[card] (image) at (3.45,-6.8) {
+  \textbf{Build container image}\\[3pt]
+  {\detailfont Pinned vLLM + constrained Ray\\
+  Buildx: native ARM64\\
+  or x86\_64 + QEMU\\
+  Verify Ray import}
+};
+\node[card] (wheels) at (3.45,-9.4) {
+  \textbf{Download client wheels}\\[3pt]
+  {\detailfont\texttt{requirements.lock} $\rightarrow$ \texttt{wheels/}\\
+  Target architecture\\
+  Python major.minor}
+};
+\node[card,draw=teal,dashed] (models) at (3.45,-12.05) {
+  \textbf{Optional model cache}\\[3pt]
+  {\detailfont Existing \texttt{hub/} $\rightarrow$ \texttt{model-cache.tar}\\
+  Exclude token + locks}
+};
+\node[note,text width=6.5cm] at (3.45,-14.5) {
+  Source snapshot excludes\\[2pt]
+  \texttt{.git / .env* / results / .venv}
+};
+
+\draw[flow] (repository) -- (source);
+\draw[flow] (source) -- (image);
+\draw[flow] (source.west) -- (-.25,-4.2) -- (-.25,-9.4) -- (wheels.west);
+
+\node[note,text width=6.8cm] at (11.95,-.78)
+  {One target architecture + Python major.minor};
+\node[card,draw=teal,text width=6.55cm,minimum height=7.2cm]
+  (bundle) at (11.95,-6.25) {
+  \textbf{Bundle directory}\\[9pt]
+  {\ttfamily\detailfont
+  \begin{tabular}{@{}l@{}}
+    vllm-ray-image.tar.zst / .gz \\[11pt]
+    wheels/ \\[11pt]
+    dgx-spark-benchmark-src.tar.gz \\[11pt]
+    BUNDLE\_INFO + SHA256SUMS \\[11pt]
+    SOURCE\_RELEASE.json + commit.md \\[11pt]
+    install\_offline.sh \\[3pt]
+    source\_release.py \\[11pt]
+    {[model-cache.tar]}
+  \end{tabular}}
+};
+\draw[flow] (source.east) -- (bundle.west |- source.east);
+\draw[flow] (image.east) -- (bundle.west |- image.east);
+\draw[flow] (wheels.east) -- (bundle.west |- wheels.east);
+\draw[optional] (models.east) -- (7.7,-12.05) -- (7.7,-9.65)
+  -- ([yshift=-3.4cm]bundle.west);
+
+\node[card,draw=teal,text width=6.55cm,minimum height=1.1cm]
+  (transfer) at (11.95,-11.6) {
+  \textbf{Copy complete bundle directory}\\[3pt]
+  {\detailfont USB / removable SSD\\
+  \texttt{rsync -avP --partial}}
+};
+\draw[flow] (bundle) -- (transfer);
+\node[card,draw=teal,text width=2.8cm,minimum height=1cm]
+  (head) at (10.1,-14) {\textbf{Head}};
+\node[card,draw=teal,text width=2.8cm,minimum height=1cm]
+  (workers) at (13.75,-14) {\textbf{Workers 1\ldots N}};
+\coordinate (fanout) at (11.95,-12.95);
+\draw[flow] (transfer.south) -- (fanout) -| (head.north);
+\draw[flow] (fanout) -| (workers.north);
+\node[fit=(head)(workers),draw=teal!85,dashed,rounded corners=4pt,
+  inner sep=7pt] (targets) {};
+
+\node[note,text width=8.3cm] at (22.5,-.78)
+  {Run the transferred \texttt{install\_offline.sh}};
+\node[check] (verify) at (22.5,-2.1) {
+  \textbf{Verify bundle + host}\\[3pt]
+  {\detailfont\texttt{SHA256SUMS + BUNDLE\_INFO}\\
+  Tools + architecture + Python major.minor}
+};
+\node[check] (load) at (22.5,-4.05) {
+  \textbf{Load image into local Docker store}\\[3pt]
+  {\detailfont Decompress $\rightarrow$ \texttt{docker load}\\
+  Verify architecture + config / manifest image ID}
+};
+\node[check] (restore) at (22.5,-6) {
+  \textbf{Extract source + optional model cache}\\[3pt]
+  {\detailfont\texttt{SRC\_DIR} + [\texttt{HF\_CACHE}]\\
+  Verify \texttt{requirements.lock} hash}
+};
+\node[install] (client) at (22.5,-7.95) {
+  \textbf{Create client virtual environment}\\[3pt]
+  {\detailfont\texttt{.venv} + pinned \texttt{requirements.lock}\\
+  \texttt{pip --no-index --find-links wheels/}}
+};
+\node[install] (defaults) at (22.5,-9.9) {
+  \textbf{Save this node's runtime defaults}\\[3pt]
+  {\detailfont\texttt{.offline-runtime.env}\\
+  Local image ID + Ray version + [cache path]}
+};
+\node[check] (activate) at (22.5,-11.85) {
+  \textbf{Activate + validate client}\\[3pt]
+  {\detailfont\texttt{source scripts/activate.sh}\\
+  Isolated Python + exact dependency checks}
+};
+\node[install] (installed) at (22.5,-14.5) {
+  \textbf{Record installation}\\[3pt]
+  {\detailfont\texttt{.offline-client-environment.json}\\
+  \texttt{.offline-release.json}\\
+  \texttt{.offline-release-source/}\\[3pt]
+  New terminal: \texttt{source scripts/activate.sh}}
+};
+
+\draw[flow] (targets.east) -- (16.75,-14) -- (16.75,-2.1) -- (verify.west);
+\node[note,rotate=90,fill=white,inner sep=3pt] at (16.75,-8.3)
+  {Repeat on every offline node};
+\draw[flow] (verify) -- (load);
+\draw[flow] (load) -- (restore);
+\draw[flow] (restore) -- (client);
+\draw[flow] (client) -- (defaults);
+\draw[flow] (defaults) -- (activate);
+\draw[flow] (activate) -- (installed);
+
+\draw[flow] (-.15,-17.05) -- (.5,-17.05);
+\node[note,anchor=west] at (.65,-17.05) {required flow};
+\draw[optional] (3.1,-17.05) -- (3.75,-17.05);
+\node[note,anchor=west] at (3.9,-17.05) {optional cache};
+\filldraw[draw=amber,fill=amberwash] (6.5,-17.17) rectangle (7,-16.93);
+\node[note,anchor=west] at (7.15,-17.05) {required check};
+\node[note,anchor=east] at (27.4,-17.05)
+  {Failed check: exit. Local image IDs may differ; contents must match.};
+
+\end{tikzpicture}
+\end{document}
