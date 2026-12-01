@@ -92,20 +92,20 @@ NCCL_SOCKET_IFNAME=enP7s7
 GLOO_SOCKET_IFNAME=enP7s7
 ```
 
-Set that node's `RAY_NODE_IP` in `.env` to the Ethernet address in the table. The following commands also set the address explicitly. Run each command on its named host, starting with the head:
+Set that node's `RAY_NODE_IP` in `.env` to the Ethernet address in the table. `scripts/start_ray_node.sh` also sets the role, address, and Ray port `6379`. Run each command on its named host, starting with the head:
 
 ```bash
 # gx10-00
-RAY_NODE_IP=10.65.0.129 scripts/start_ray.sh head
+scripts/start_ray_node.sh gx10-00
 
 # gx10-01
-RAY_NODE_IP=10.65.0.130 scripts/start_ray.sh worker 10.65.0.129:6379
+scripts/start_ray_node.sh gx10-01
 
 # gx10-02
-RAY_NODE_IP=10.65.0.131 scripts/start_ray.sh worker 10.65.0.129:6379
+scripts/start_ray_node.sh gx10-02
 
 # gx10-03
-RAY_NODE_IP=10.65.0.132 scripts/start_ray.sh worker 10.65.0.129:6379
+scripts/start_ray_node.sh gx10-03
 ```
 
 Ray containers retain their launch environment. Recreate them on all four hosts after changing these settings. Keep `NCCL_IB_DISABLE=0` in the head's benchmark environment. If `NCCL_IB_HCA` is set, select active RoCE RDMA devices. The successful logs list `rocep1s0f0`, `rocep1s0f1`, `roceP2p1s0f0`, and `roceP2p1s0f1`, each with port `1`. Interface-to-device mappings are recorded separately for each host in the captures.
