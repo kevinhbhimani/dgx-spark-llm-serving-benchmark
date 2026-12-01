@@ -155,6 +155,7 @@ activemq-data/
 .env
 .offline-runtime.env
 /results/cluster_setup_differences.jsonl
+/results/cluster_setup_differences_*.jsonl
 .envrc
 .venv
 env/

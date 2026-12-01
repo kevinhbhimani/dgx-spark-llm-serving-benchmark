@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-import fcntl
+from itertools import count
 import json
 from pathlib import Path
 import sys
@@ -12,13 +12,15 @@ from typing import TypeAlias
 
 SETUP_DIFFERENCE_PREFIX = "[cluster-setup-difference] "
 EXPECTED_ARGUMENT_COUNT = 3
+LOG_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject: TypeAlias = dict[str, JsonValue]
 
 
-def record_differences(log_path: Path, diagnostics: str, campaign_out_dir: str) -> None:
+def record_differences(log_base_path: Path, diagnostics: str, campaign_out_dir: str) -> None:
     records: list[JsonObject] = []
-    captured_at_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    captured_at = datetime.datetime.now(datetime.timezone.utc)
+    captured_at_utc = captured_at.isoformat()
     for line in diagnostics.splitlines():
         if not line.startswith(SETUP_DIFFERENCE_PREFIX):
             print(line, file=sys.stderr)
@@ -34,12 +36,25 @@ def record_differences(log_path: Path, diagnostics: str, campaign_out_dir: str) 
         records.append(record)
     if not records:
         return
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        for record in records:
-            handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-        handle.flush()
+    log_base_path.parent.mkdir(parents=True, exist_ok=True)
+    timestamp = captured_at.strftime(LOG_TIMESTAMP_FORMAT)
+    for collision_index in count():
+        collision_suffix = f"_{collision_index}" if collision_index else ""
+        log_path = log_base_path.with_name(
+            f"{log_base_path.stem}_{timestamp}{collision_suffix}{log_base_path.suffix}"
+        )
+        try:
+            handle = log_path.open("x", encoding="utf-8")
+        except FileExistsError:
+            continue
+        try:
+            with handle:
+                for record in records:
+                    handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+        except OSError:
+            log_path.unlink(missing_ok=True)
+            raise
+        break
     fields = ", ".join(sorted({str(record["field"]) for record in records}))
     severity = "ERROR" if any(record["severity"] == "error" for record in records) else "WARNING"
     print(f"[cluster-setup] {severity}: differences in {fields}; details: {log_path}", file=sys.stderr)
@@ -47,7 +62,7 @@ def record_differences(log_path: Path, diagnostics: str, campaign_out_dir: str) 
 
 def main() -> int:
     if len(sys.argv) != EXPECTED_ARGUMENT_COUNT:
-        raise ValueError("usage: cluster_setup_differences.py LOG_PATH CAMPAIGN_OUT_DIR")
+        raise ValueError("usage: cluster_setup_differences.py LOG_BASE_PATH CAMPAIGN_OUT_DIR")
     record_differences(Path(sys.argv[1]), sys.stdin.read(), sys.argv[2])
     return 0
 

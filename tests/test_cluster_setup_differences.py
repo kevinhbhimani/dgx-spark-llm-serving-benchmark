@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts.cluster_setup_differences import SETUP_DIFFERENCE_PREFIX, record_differences
 
@@ -23,23 +24,33 @@ SYNTHETIC_DIFFERENCE = {
 
 
 class DifferenceLogTests(unittest.TestCase):
-    def test_differences_are_appended_separately_from_other_diagnostics(self) -> None:
+    def test_checks_with_the_same_timestamp_keep_separate_logs(self) -> None:
         event = SETUP_DIFFERENCE_PREFIX + json.dumps(SYNTHETIC_DIFFERENCE)
+        captured_at = datetime.datetime(2026, 12, 1, 18, 34, 56, 123456, tzinfo=datetime.timezone.utc)
         with tempfile.TemporaryDirectory() as temporary:
-            log_path = Path(temporary) / "logs/differences.jsonl"
+            log_base_path = Path(temporary) / "logs/differences.jsonl"
+            first_log = log_base_path.with_name("differences_20261201T183456.123456Z.jsonl")
+            second_log = log_base_path.with_name("differences_20261201T183456.123456Z_1.jsonl")
             output = io.StringIO()
-            with contextlib.redirect_stderr(output):
-                record_differences(log_path, "Ray diagnostic\n" + event, "/campaign/first")
-                record_differences(log_path, event, "/campaign/second")
-            records = [json.loads(line) for line in log_path.read_text().splitlines()]
-        self.assertEqual(len(records), 2)
+            with contextlib.redirect_stderr(output), mock.patch(
+                "scripts.cluster_setup_differences.datetime.datetime"
+            ) as clock:
+                clock.now.return_value = captured_at
+                record_differences(log_base_path, "Ray diagnostic\n" + event + "\n" + event, "/campaign/first")
+                record_differences(log_base_path, event, "/campaign/second")
+            first_records = [json.loads(line) for line in first_log.read_text().splitlines()]
+            second_record = json.loads(second_log.read_text())
+            self.assertCountEqual(log_base_path.parent.iterdir(), [first_log, second_log])
+        records = [*first_records, second_record]
         self.assertEqual([record["campaign_out_dir"] for record in records],
-                         ["/campaign/first", "/campaign/second"])
+                         ["/campaign/first", "/campaign/first", "/campaign/second"])
         for record in records:
             self.assertEqual(record["values_by_node"], SYNTHETIC_DIFFERENCE["values_by_node"])
-            self.assertIsNotNone(datetime.datetime.fromisoformat(record["captured_at_utc"]).tzinfo)
+            self.assertEqual(record["captured_at_utc"], captured_at.isoformat())
         self.assertIn("Ray diagnostic", output.getvalue())
         self.assertIn("WARNING: differences in driver", output.getvalue())
+        self.assertIn(str(first_log), output.getvalue())
+        self.assertIn(str(second_log), output.getvalue())
         self.assertNotIn("driver-a", output.getvalue())
         self.assertNotIn("Ray diagnostic", json.dumps(records))
 
@@ -49,16 +60,16 @@ class DifferenceLogTests(unittest.TestCase):
             output = io.StringIO()
             with contextlib.redirect_stderr(output):
                 record_differences(log_path, "Ray diagnostic\n", "")
-            self.assertFalse(log_path.exists())
+            self.assertFalse(log_path.parent.exists())
             self.assertEqual(output.getvalue(), "Ray diagnostic\n")
 
     def test_malformed_difference_records_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            log_path = Path(temporary) / "differences.jsonl"
+            log_path = Path(temporary) / "logs/differences.jsonl"
             for record in ("invalid JSON", "[]", '{"severity":"warning"}'):
                 with self.subTest(record=record), self.assertRaises(ValueError):
                     record_differences(log_path, SETUP_DIFFERENCE_PREFIX + record, "")
-            self.assertFalse(log_path.exists())
+            self.assertFalse(log_path.parent.exists())
 
 
 class RuntimeCollectionLoggingTests(unittest.TestCase):
@@ -79,7 +90,12 @@ class RuntimeCollectionLoggingTests(unittest.TestCase):
             'raise SystemExit(int(os.environ["SYNTHETIC_EXIT_CODE"]))\n', encoding="utf-8",
         )
         docker.chmod(0o755)
-        self.log_path = self.root / "results/cluster_setup_differences.jsonl"
+        self.log_base_path = self.root / "results/cluster_setup_differences.jsonl"
+
+    def generated_log(self) -> Path:
+        logs = list(self.log_base_path.parent.glob("cluster_setup_differences_*.jsonl"))
+        self.assertEqual(len(logs), 1)
+        return logs[0]
 
     def collect(self, exit_code: int = 0) -> subprocess.CompletedProcess[str]:
         difference = {**SYNTHETIC_DIFFERENCE, "severity": "error" if exit_code else "warning"}
@@ -97,12 +113,17 @@ class RuntimeCollectionLoggingTests(unittest.TestCase):
         )
 
     def test_success_keeps_runtime_stdout_and_a_dedicated_log(self) -> None:
+        self.log_base_path.parent.mkdir()
+        self.log_base_path.write_text("synthetic previous log\n", encoding="utf-8")
         result = self.collect()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout), [{"node_ip": "192.0.2.1"}, {"node_ip": "192.0.2.2"}])
-        record = json.loads(self.log_path.read_text())
+        log_path = self.generated_log()
+        record = json.loads(log_path.read_text())
+        self.assertEqual(self.log_base_path.read_text(), "synthetic previous log\n")
         self.assertEqual(record["values_by_node"], SYNTHETIC_DIFFERENCE["values_by_node"])
         self.assertEqual(record["campaign_out_dir"], str(self.root / "new-campaign"))
+        self.assertIn(str(log_path), result.stderr)
         self.assertNotIn("driver-a", result.stderr)
         self.assertFalse((self.root / "new-campaign").exists())
 
@@ -110,11 +131,11 @@ class RuntimeCollectionLoggingTests(unittest.TestCase):
         result = self.collect(exit_code=3)
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
-        self.assertEqual(json.loads(self.log_path.read_text())["severity"], "error")
+        self.assertEqual(json.loads(self.generated_log().read_text())["severity"], "error")
         self.assertIn("ERROR: differences in driver", result.stderr)
 
     def test_unwritable_difference_log_does_not_report_a_successful_check(self) -> None:
-        self.log_path.mkdir(parents=True)
+        self.log_base_path.parent.touch()
         result = self.collect()
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")

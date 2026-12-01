@@ -64,16 +64,19 @@ and Docker server/storage facts without requesting root. Each container keeps
 that startup inventory in `BENCH_HOST_PLATFORM`. The runtime JSON and system
 snapshots retain it for every Ray GPU node. A container started without this
 inventory records `host_platform: null`. GPU runtime facts are queried live.
-Setup differences are appended to
-`results/cluster_setup_differences.jsonl` under the installed source directory.
+Each Ray runtime check that detects setup differences writes a separate
+`results/cluster_setup_differences_<UTC-timestamp>.jsonl` file under the installed
+source directory. Filenames use UTC dates and times with microsecond precision,
+for example `cluster_setup_differences_20261201T183456.123456Z.jsonl`.
+A numeric suffix before `.jsonl` distinguishes files with the same timestamp.
 Each record includes a UTC timestamp, campaign output path when selected,
 severity, field, and per-node values. The file records accepted local image-ID
 and interface-setting differences as well as blocking environment mismatches.
 Package mismatch records include the installed package lists. All detected
 environment mismatches are recorded before the probe exits.
-The file is separate from campaign/stage logs and covers checks before campaign
-directory creation. Concurrent checks append under a file lock. Include the
-records for the campaign when transferring its diagnostic artifacts.
+The files are separate from campaign/stage logs and cover checks before campaign
+directory creation. Include the files for the campaign when transferring its
+diagnostic artifacts.
 Stderr carries a short notice with the affected fields and file path; stdout
 remains the canonical runtime JSON. A failure to save differences returns a
 failure status and prints the unsaved diagnostics to stderr.

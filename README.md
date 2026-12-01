@@ -690,10 +690,11 @@ warnings and do not block experiments. Missing startup inventory produces a
 warning. `scripts/start_ray.sh` captures host firmware and Docker facts when
 each Ray container starts; containers started without this inventory record it
 as unknown. GPU driver, power, and clock values are queried during preflight.
-Setup differences are appended to `results/cluster_setup_differences.jsonl`
-under the installed source directory, with UTC timestamps, campaign paths,
-severities, and per-node values. Normal logs contain a short notice and the
-dedicated file path. Blocking environment mismatches are recorded in that file.
+Each Ray runtime check that detects setup differences writes a separate
+`results/cluster_setup_differences_<UTC-timestamp>.jsonl` file under the installed
+source directory. Records include UTC timestamps, campaign paths, severities,
+and per-node values. Normal logs contain a short notice and the file path.
+Blocking environment mismatches are recorded in that file.
 The NVIDIA GB10 can report its software power limit as `N/A`.
 The distributed serving fingerprint includes live Ray node IDs and the
 canonical runtime facts. A Ray restart changes membership identity.
