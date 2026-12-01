@@ -74,11 +74,12 @@ and leaves the selected Buildx builder unchanged. The
 requires a compatible builder driver.
 
 The script checks the builder's advertised target platforms before pulling
-vLLM. Official BuildKit images include
-[QEMU user-mode emulators](https://docs.docker.com/build/building/multi-platform/).
-The script does not install host-wide `binfmt` handlers. A builder without
-ARM64 support fails with an error. Emulated installation can take longer than
-native installation, especially when a dependency builds from source.
+vLLM. When `--emulated` is set and the builder omits ARM64 from that list,
+the script checks for `buildkit-qemu-aarch64` inside the builder container.
+BuildKit can use its [bundled QEMU emulator](https://docs.docker.com/build/building/multi-platform/)
+for ARM64 build steps without a host-wide `binfmt` handler. If neither check
+passes, the script exits before pulling vLLM. Emulated installation can take
+longer than native installation, especially when a dependency builds from source.
 
 The Dockerfile imports Ray during the image build. Import failure stops both
 build modes. Buildx streams the derived image directly into the compressed

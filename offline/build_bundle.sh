@@ -181,9 +181,14 @@ if ! grep -Eq '^Driver:[[:space:]]+docker-container[[:space:]]*$' <<<"$BUILDER_D
   exit 1
 fi
 if ! grep -Eq "Platforms:.*[[:space:],]${TARGET_PLATFORM}([/,*[:space:]]|$)" <<<"$BUILDER_DETAILS"; then
-  echo "[offline] builder $BUILDER_NAME cannot execute $TARGET_PLATFORM" >&2
-  echo "[offline] ARM64 emulation requires an official BuildKit image with bundled QEMU support" >&2
-  exit 1
+  # BuildKit can use its bundled emulator for platforms absent from the worker's list.
+  if (( EMULATED )) && docker exec "buildx_buildkit_${BUILDER_NAME}0" \
+      buildkit-qemu-aarch64 --version >/dev/null; then
+    echo "[offline] using BuildKit's bundled QEMU for $TARGET_PLATFORM"
+  else
+    echo "[offline] builder $BUILDER_NAME cannot execute $TARGET_PLATFORM" >&2
+    exit 1
+  fi
 fi
 
 SOURCE_COMMIT=unknown
