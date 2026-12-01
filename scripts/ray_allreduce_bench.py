@@ -4,7 +4,7 @@
 It needs no SSH or MPI between the nodes. This script runs inside
 the serving container on the head node (see scripts/ray_allreduce_bench.sh),
 pins one actor per Ray node, and times torch.distributed all-reduce across the
-ConnectX link for sizes from 8 B to 1 GiB. The numbers feed the paper's
+ConnectX link for sizes from 1 MiB to 32 GiB. The numbers feed the paper's
 communication model for TP2 (per-layer all-reduce latency) and PP2 (per-stage
 activation transfer bandwidth).
 
@@ -15,7 +15,7 @@ Prints one CSV row per size:  bytes,avg_s,min_s,algbw_GBps,busbw_GBps
 (busbw equals algbw for all-reduce at world size 2: 2(n-1)/n = 1).
 
 Usage (inside the container):
-    python3 ray_allreduce_bench.py "RANK0_IP RANK1_IP ..." [PORT [MIN_BW [MAX_LATENCY]]]
+    python3 ray_allreduce_bench.py "RANK0_IP RANK1_IP ..." [PORT [MIN_BW]]
 """
 from __future__ import annotations
 import math
@@ -26,6 +26,9 @@ import time
 
 import ray
 from ray.exceptions import GetTimeoutError
+
+SIZES: list[int] = [1 << exponent for exponent in (20, 25, 28, 30, 32, 33, 34, 35)]
+RANK_SWEEP_TIMEOUT_SECONDS: int = 3600
 
 
 def _transport_label(debug_path: str) -> str:
@@ -139,6 +142,7 @@ def _worker(
                 times.append(time.perf_counter() - t0)
             avg = sum(times) / len(times)
             results.append((size, avg, min(times)))
+            del buf
         transport = _transport_label(debug_path)
         # The wrapper saves stderr beside the CSV, preserving the channel and
         # device evidence that justified this gate for later paper auditing.
@@ -160,10 +164,10 @@ def main() -> int:
     requires_full_cluster = arguments[:1] == ["--require-full-cluster"]
     if requires_full_cluster:
         arguments = arguments[1:]
-    if not 1 <= len(arguments) <= 4:
+    if not 1 <= len(arguments) <= 3:
         sys.stderr.write(
             "usage: ray_allreduce_bench.py [--require-full-cluster] 'RANK0_IP RANK1_IP ...' "
-            "[PORT [MIN_BW [MAX_LATENCY]]]\n"
+            "[PORT [MIN_BW]]\n"
         )
         return 2
     node_ips = arguments[0].split()
@@ -174,19 +178,16 @@ def main() -> int:
     try:
         port = int(arguments[1]) if len(arguments) > 1 else 29517
         min_bw = float(arguments[2]) if len(arguments) > 2 else 16.0
-        max_latency = float(arguments[3]) if len(arguments) > 3 else 0.0001
     except ValueError as exc:
         sys.stderr.write(f"[microbench] invalid numeric argument: {exc}\n")
         return 2
     if not 1 <= port <= 65535:
         sys.stderr.write("[microbench] PORT must be in [1, 65535]\n")
         return 2
-    if (not math.isfinite(min_bw) or min_bw <= 0
-            or not math.isfinite(max_latency) or max_latency <= 0):
+    if not math.isfinite(min_bw) or min_bw <= 0:
         sys.stderr.write("[microbench] thresholds must be finite and positive\n")
         return 2
 
-    sizes = [1 << exponent for exponent in range(3, 31)]
     iters, warmup = 20, 5
 
     ray.init(address="auto", log_to_driver=True)
@@ -237,16 +238,18 @@ def main() -> int:
         )(_worker)
         remotes.append(
             fn.remote(
-                rank, len(node_ips), head_ip, ip, port, sizes, iters, warmup
+                rank, len(node_ips), head_ip, ip, port, SIZES, iters, warmup
             )
         )
     try:
-        all_results = ray.get(remotes, timeout=1800)
+        all_results = ray.get(remotes, timeout=RANK_SWEEP_TIMEOUT_SECONDS)
     except (Exception, KeyboardInterrupt) as error:
         for ref in remotes:
             ray.cancel(ref, force=True)
         if isinstance(error, GetTimeoutError):
-            sys.stderr.write("[microbench] all-reduce tasks timed out after 1800s\n")
+            sys.stderr.write(
+                f"[microbench] all-reduce tasks timed out after {RANK_SWEEP_TIMEOUT_SECONDS}s\n"
+            )
             return 1
         raise
     expected_transport = "Socket" if os.environ.get("NCCL_IB_DISABLE", "0") == "1" else "IB"
@@ -254,7 +257,7 @@ def main() -> int:
         sys.stderr.write(f"[microbench] rank {rank} observed NET/{label}\n{evidence}")
     try:
         results = _validated_results(
-            [(label, rows) for label, rows, _ in all_results], sizes,
+            [(label, rows) for label, rows, _ in all_results], SIZES,
             expected_transport, len(node_ips),
         )
     except ValueError as exc:
@@ -269,16 +272,14 @@ def main() -> int:
         rows[size] = (avg, mn, bus_bandwidth)
         print(f"{size},{avg:.6e},{mn:.6e},{bw:.3f},{bus_bandwidth:.3f}")
 
-    latency = rows.get(8, (math.nan, math.nan, math.nan))[1]
     bandwidth = rows.get(1 << 30, (math.nan, math.nan, math.nan))[2]
+    largest_bandwidth: float = rows[SIZES[-1]][2]
     sys.stderr.write(
-        f"[microbench] 8B min latency {latency * 1e6:.1f} us "
-        f"(limit {max_latency * 1e6:.1f} us); "
-        f"1GiB bus bandwidth {bandwidth:.3f} GB/s "
-        f"(minimum {min_bw:.3f} GB/s)\n"
+        f"[microbench] 1GiB bus bandwidth {bandwidth:.3f} GB/s "
+        f"(minimum {min_bw:.3f} GB/s); "
+        f"32GiB bus bandwidth {largest_bandwidth:.3f} GB/s\n"
     )
-    if (not math.isfinite(latency) or latency > max_latency
-            or not math.isfinite(bandwidth) or bandwidth < min_bw):
+    if not math.isfinite(bandwidth) or bandwidth < min_bw:
         sys.stderr.write(
             "[microbench] interconnect acceptance thresholds were not met\n"
         )

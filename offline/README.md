@@ -325,6 +325,12 @@ RAY_NODE_IP=192.0.2.10 scripts/start_ray.sh head
 scripts/start_ray.sh worker 192.0.2.10:6379
 ```
 
+For the four-node `gx10-00` through `gx10-03` cluster, follow the
+[Ethernet control and RoCE data configuration](../docs/cluster-setup.md#four-node-ethernet-control-and-roce-data).
+Its Ray head endpoint is `10.65.0.129:6379`; workers advertise Ethernet addresses
+`10.65.0.130`, `.131`, and `.132`. NCCL payloads use the QSFP RoCE interfaces.
+The captured worker routes do not reach the head's `10.15.2.2` VLAN address.
+
 Use separate head addresses and disjoint hosts for independent offline
 clusters. After the GPUs appear in `docker exec vllm-spark ray status`,
 run the cluster-wide all-reduce on the head when two or more GPUs participate.

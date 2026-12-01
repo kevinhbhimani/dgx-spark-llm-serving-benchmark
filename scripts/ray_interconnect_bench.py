@@ -54,7 +54,8 @@ import time
 import ray
 from ray.exceptions import GetTimeoutError
 
-SIZES = [1 << exponent for exponent in range(3, 31)]  # 8 B .. 1 GiB
+SIZES: list[int] = [1 << exponent for exponent in (20, 25, 28, 30, 32, 33, 34, 35)]
+RANK_SWEEP_TIMEOUT_SECONDS: int = 3600
 ITERS, WARMUP = 20, 5
 
 # NCCL INFO log markers naming the transport each channel used. The
@@ -218,6 +219,7 @@ def _worker(
             else:
                 raise ValueError(f"unknown collective {collective!r}")
             results.append((size, avg, mn))
+            del buf
         # NCCL selects its transport lazily, on the first collective, so read
         # the log only after the sweep has actually moved data.
         try:
@@ -243,12 +245,14 @@ def _run(
             fn.remote(rank, 2, head_ip, ip, port, collective)
         )
     try:
-        all_results = ray.get(remotes, timeout=1800)
+        all_results = ray.get(remotes, timeout=RANK_SWEEP_TIMEOUT_SECONDS)
     except (Exception, KeyboardInterrupt) as error:
         for ref in remotes:
             ray.cancel(ref, force=True)
         if isinstance(error, GetTimeoutError):
-            raise SystemExit(f"[microbench] {collective} tasks timed out after 1800s") from error
+            raise SystemExit(
+                f"[microbench] {collective} tasks timed out after {RANK_SWEEP_TIMEOUT_SECONDS}s"
+            ) from error
         raise
     for rank, (label, rank_results, evidence) in enumerate(all_results):
         sys.stderr.write(f"[microbench] {collective} rank {rank} observed {label}\n{evidence}")
@@ -333,12 +337,12 @@ def main() -> int:
             bw = size / avg / 1e9
             print(f"{collective},{transport},{size},{avg:.6e},{mn:.6e},"
                   f"{bw:.3f},{bw:.3f}")
-        lat8 = next((mn for sz, _, mn in results if sz == 8), math.nan)
         bw1g = next((sz / avg for sz, avg, _ in results if sz == 1 << 30),
                     math.nan) / 1e9
+        largest_bandwidth: float = results[-1][0] / results[-1][1] / 1e9
         sys.stderr.write(
-            f"[microbench] {collective} ({transport}): 8B one-hop "
-            f"{lat8 * 1e6:.1f} us, 1GiB {bw1g:.2f} GB/s\n")
+            f"[microbench] {collective} ({transport}): "
+            f"1GiB {bw1g:.2f} GB/s, 32GiB {largest_bandwidth:.2f} GB/s\n")
     sys.stderr.write(
         f"[microbench] transport measured: {transport_seen}. To compare, "
         "restart Ray on BOTH nodes under a different NCCL_IB_DISABLE / "

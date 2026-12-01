@@ -86,7 +86,9 @@ ALLREDUCE_FIELDS = (
     "algbw_GBps",
     "busbw_GBps",
 )
-ALLREDUCE_SIZES = tuple(1 << exponent for exponent in range(3, 31))
+ALLREDUCE_SIZES: tuple[int, ...] = tuple(
+    1 << exponent for exponent in (20, 25, 28, 30, 32, 33, 34, 35)
+)
 
 
 def _format_points(points: Iterable[tuple[str, str, int, int]]) -> str:
@@ -797,7 +799,7 @@ def validate_allreduce_csv(path: str | os.PathLike[str]) -> None:
         raise
     if tuple(sizes) != ALLREDUCE_SIZES:
         raise CampaignValidationError(
-            f"allreduce artifact {source} must contain sizes 2^3 through 2^30 "
+            f"allreduce artifact {source} must contain byte sizes {ALLREDUCE_SIZES} "
             "exactly once in order"
         )
 
@@ -819,7 +821,6 @@ def _expected_allreduce_fingerprint(
             runtime_fingerprint, source_fingerprint,
             os.environ.get("ALLREDUCE_PORT", "29517"), str(policy["nccl_ib_disable"]),
             os.environ.get("ALLREDUCE_MIN_1G_BUSBW_GBPS", "16"),
-            os.environ.get("ALLREDUCE_MAX_8B_LATENCY_S", "0.0001"),
         )
     elif policy.get("schema") == "serving-v1":
         values = (

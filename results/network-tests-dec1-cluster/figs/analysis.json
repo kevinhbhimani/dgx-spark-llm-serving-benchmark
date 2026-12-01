@@ -1,0 +1,318 @@
+{
+  "input_sha256": {
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.130/interconnect_extra_588ed46abca344f1e66dce5acda61a22386ba89571bd98279b11df2956f14569_20261201-210743-638037312_nccl.log": "58e6e0c412b5d0f454c4af8bd511cfffa364ec8f9c14954adcaf0d8f25d27815",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.130/interconnect_extra_588ed46abca344f1e66dce5acda61a22386ba89571bd98279b11df2956f14569_20261201-210743-638037312_raw.log": "a7fb7f47b560e56f14a098ce4098e736792871ceb3252435a8347b0a2fa481c6",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.131/interconnect_extra_3401cff86a506d3fcf76fea91a3bcb2f68e5254f9a1d1f94cb339978d58f82eb_20261201-210801-403203024_nccl.log": "719b34103586be67b8f8a79b81ef0384d7a69c74f249bafcd725e45ea684d885",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.131/interconnect_extra_3401cff86a506d3fcf76fea91a3bcb2f68e5254f9a1d1f94cb339978d58f82eb_20261201-210801-403203024_raw.log": "4734d790b902f050216db9921af793afaef06a1f5e7106e5d5bfe08ea3a2dfa6",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.132/interconnect_extra_f2166862209383c777d9cb0fc30569fb50845fc85232f983cdb26d486dd32e58_20261201-210823-755877840_nccl.log": "a4d949f9fb8912d2e49da49feb1e625fd99411ad9f982506681cb01080a7e4d8",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.132/interconnect_extra_f2166862209383c777d9cb0fc30569fb50845fc85232f983cdb26d486dd32e58_20261201-210823-755877840_raw.log": "53b80f424de3168fb3ea42c870f949943d9a30abae053575975142f5b104ae22",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.131/interconnect_extra_747dbb5a22f90e061610233dcfb7ce1d3c85dd8867452e201d5de807586e37df_20261201-210844-861516672_nccl.log": "e9150330fdd326603fb1ed70bec23ce5676b07f558bee2c12d4faad2991baf74",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.131/interconnect_extra_747dbb5a22f90e061610233dcfb7ce1d3c85dd8867452e201d5de807586e37df_20261201-210844-861516672_raw.log": "c1a5269677d6012abb9c2226f1302dc70bae71c7b214e04ada3ab53f26f08536",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.132/interconnect_extra_0cf50aa4302c94e88235a38af1184820f07c6ee361679c989b8ea7254adac901_20261201-210907-610830480_nccl.log": "96e795da37e45f12130493506113893eec701551b12d96a0ba983444ccb6830c",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.132/interconnect_extra_0cf50aa4302c94e88235a38af1184820f07c6ee361679c989b8ea7254adac901_20261201-210907-610830480_raw.log": "e5840fe395102368ebcae21cbbca68ad0c24ac60469fcf6eb207c44dbd1e63ae",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.131--10.65.0.132/interconnect_extra_08a941cb7be0e782c7345612622200736c142c38909d0ca5827fa20c1ea8ddcb_20261201-210929-914300608_nccl.log": "a435d93a25944d5d1805cb477cb3b8593cf4519cfb5146e12fd2f5b36c062cb6",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.131--10.65.0.132/interconnect_extra_08a941cb7be0e782c7345612622200736c142c38909d0ca5827fa20c1ea8ddcb_20261201-210929-914300608_raw.log": "7c1aca55331bbed61af69491141f5e45c76e8266e3def592ab0a727ad82ea8cf",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.130/interconnect_extra_588ed46abca344f1e66dce5acda61a22386ba89571bd98279b11df2956f14569_20261201-210743-638037312.csv": "a7fb7f47b560e56f14a098ce4098e736792871ceb3252435a8347b0a2fa481c6",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.131/interconnect_extra_3401cff86a506d3fcf76fea91a3bcb2f68e5254f9a1d1f94cb339978d58f82eb_20261201-210801-403203024.csv": "4734d790b902f050216db9921af793afaef06a1f5e7106e5d5bfe08ea3a2dfa6",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.132/interconnect_extra_f2166862209383c777d9cb0fc30569fb50845fc85232f983cdb26d486dd32e58_20261201-210823-755877840.csv": "53b80f424de3168fb3ea42c870f949943d9a30abae053575975142f5b104ae22",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.130--10.65.0.131/interconnect_extra_747dbb5a22f90e061610233dcfb7ce1d3c85dd8867452e201d5de807586e37df_20261201-210844-861516672.csv": "c1a5269677d6012abb9c2226f1302dc70bae71c7b214e04ada3ab53f26f08536",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.130--10.65.0.132/interconnect_extra_0cf50aa4302c94e88235a38af1184820f07c6ee361679c989b8ea7254adac901_20261201-210907-610830480.csv": "e5840fe395102368ebcae21cbbca68ad0c24ac60469fcf6eb207c44dbd1e63ae",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.131--10.65.0.132/interconnect_extra_08a941cb7be0e782c7345612622200736c142c38909d0ca5827fa20c1ea8ddcb_20261201-210929-914300608.csv": "7c1aca55331bbed61af69491141f5e45c76e8266e3def592ab0a727ad82ea8cf",
+    "benchmark-2026-12-01-002/logs/allreduce_ray_d5e1501212b434db2495e7c35f108990a9b005f8b4cb0a77716a170d8ffc0b00_20261201-211041-105664512_nccl.log": "696a7a4d49d5e28194ca323ec5fed5bd97d2b8b0234710aa1ffac73c1aadf8a1",
+    "benchmark-2026-12-01-002/logs/allreduce_ray_d5e1501212b434db2495e7c35f108990a9b005f8b4cb0a77716a170d8ffc0b00_20261201-211041-105664512_raw.log": "95a5927373216ce5ddeb8ce77d500f2df49bf476f29185b308bd4a17c8fc057a",
+    "benchmark-2026-12-01-002/results/allreduce_ray_d5e1501212b434db2495e7c35f108990a9b005f8b4cb0a77716a170d8ffc0b00_20261201-211041-105664512.csv": "95a5927373216ce5ddeb8ce77d500f2df49bf476f29185b308bd4a17c8fc057a"
+  },
+  "plotting_source_sha256": {
+    "results/network-tests-dec1-cluster/figs/generate_network_plots.py": "86b4f7b98805943d524813eaf1d853237e29d8f919c187ab9f3510c4fa35f312",
+    "plotting/plot_interconnect.py": "5c76bb26362e6f385dd81c2da668456c3ab681e0c0a667e9c041466bfffca085",
+    "plotting/plot_results.py": "5a8e43ed9d63de21501a7f42c5d1e6f3bad62371686cad80f4bee26b34792c07"
+  },
+  "analysis_source_revision": "88426cc7c86a9bc9b0fa7db9680b881e5b70d731",
+  "summary": {
+    "10.65.0.129--10.65.0.130": {
+      "allreduce": {
+        "8B_average_microseconds": 169.4624,
+        "8B_minimum_microseconds": 25.53593,
+        "1GiB_bus_bandwidth_GBps": 19.999,
+        "1GiB_average_milliseconds": 53.69099,
+        "1GiB_minimum_milliseconds": 44.67624,
+        "peak_bus_bandwidth_GBps_from_average": 20.34490333506237,
+        "peak_message_bytes": 67108864,
+        "maximum_average_to_minimum_ratio": 6.6362337302773
+      },
+      "sendrecv": {
+        "8B_average_microseconds": 42.626000000000005,
+        "8B_minimum_microseconds": 19.95999,
+        "1GiB_bus_bandwidth_GBps": 23.718,
+        "1GiB_average_milliseconds": 45.27046,
+        "1GiB_minimum_milliseconds": 45.03376,
+        "peak_bus_bandwidth_GBps_from_average": 23.71837670746001,
+        "peak_message_bytes": 1073741824,
+        "maximum_average_to_minimum_ratio": 2.135572212210527
+      }
+    },
+    "10.65.0.129--10.65.0.131": {
+      "allreduce": {
+        "8B_average_microseconds": 184.2992,
+        "8B_minimum_microseconds": 27.31197,
+        "1GiB_bus_bandwidth_GBps": 13.94,
+        "1GiB_average_milliseconds": 77.02810000000001,
+        "1GiB_minimum_milliseconds": 50.07901,
+        "peak_bus_bandwidth_GBps_from_average": 19.022498574209695,
+        "peak_message_bytes": 33554432,
+        "maximum_average_to_minimum_ratio": 6.747927740108092
+      },
+      "sendrecv": {
+        "8B_average_microseconds": 53.118390000000005,
+        "8B_minimum_microseconds": 20.176000000000002,
+        "1GiB_bus_bandwidth_GBps": 23.63,
+        "1GiB_average_milliseconds": 45.44073,
+        "1GiB_minimum_milliseconds": 45.23382,
+        "peak_bus_bandwidth_GBps_from_average": 23.62950207886185,
+        "peak_message_bytes": 1073741824,
+        "maximum_average_to_minimum_ratio": 2.6327512886597937
+      }
+    },
+    "10.65.0.129--10.65.0.132": {
+      "allreduce": {
+        "8B_average_microseconds": 50.39202,
+        "8B_minimum_microseconds": 28.24003,
+        "1GiB_bus_bandwidth_GBps": 14.638,
+        "1GiB_average_milliseconds": 73.35521,
+        "1GiB_minimum_milliseconds": 50.67419,
+        "peak_bus_bandwidth_GBps_from_average": 19.602116164731836,
+        "peak_message_bytes": 33554432,
+        "maximum_average_to_minimum_ratio": 3.5858039443655
+      },
+      "sendrecv": {
+        "8B_average_microseconds": 63.95400000000001,
+        "8B_minimum_microseconds": 19.45603,
+        "1GiB_bus_bandwidth_GBps": 23.591,
+        "1GiB_average_milliseconds": 45.51439,
+        "1GiB_minimum_milliseconds": 45.26165,
+        "peak_bus_bandwidth_GBps_from_average": 23.59126034645307,
+        "peak_message_bytes": 1073741824,
+        "maximum_average_to_minimum_ratio": 3.2871043064797907
+      }
+    },
+    "10.65.0.130--10.65.0.131": {
+      "allreduce": {
+        "8B_average_microseconds": 27.43357,
+        "8B_minimum_microseconds": 26.08099,
+        "1GiB_bus_bandwidth_GBps": 15.45,
+        "1GiB_average_milliseconds": 69.49790999999999,
+        "1GiB_minimum_milliseconds": 51.83309,
+        "peak_bus_bandwidth_GBps_from_average": 18.358557924679122,
+        "peak_message_bytes": 33554432,
+        "maximum_average_to_minimum_ratio": 7.404284664957913
+      },
+      "sendrecv": {
+        "8B_average_microseconds": 39.18187,
+        "8B_minimum_microseconds": 19.784489999999998,
+        "1GiB_bus_bandwidth_GBps": 23.624,
+        "1GiB_average_milliseconds": 45.45102,
+        "1GiB_minimum_milliseconds": 45.09054,
+        "peak_bus_bandwidth_GBps_from_average": 23.62415241726148,
+        "peak_message_bytes": 1073741824,
+        "maximum_average_to_minimum_ratio": 1.980433662934956
+      }
+    },
+    "10.65.0.130--10.65.0.132": {
+      "allreduce": {
+        "8B_average_microseconds": 406.7667,
+        "8B_minimum_microseconds": 32.257059999999996,
+        "1GiB_bus_bandwidth_GBps": 13.473,
+        "1GiB_average_milliseconds": 79.69436,
+        "1GiB_minimum_milliseconds": 49.76811,
+        "peak_bus_bandwidth_GBps_from_average": 19.2227539846857,
+        "peak_message_bytes": 33554432,
+        "maximum_average_to_minimum_ratio": 12.610160380394246
+      },
+      "sendrecv": {
+        "8B_average_microseconds": 68.02877000000001,
+        "8B_minimum_microseconds": 19.86447,
+        "1GiB_bus_bandwidth_GBps": 23.542,
+        "1GiB_average_milliseconds": 45.61038,
+        "1GiB_minimum_milliseconds": 45.342479999999995,
+        "peak_bus_bandwidth_GBps_from_average": 23.541611010476124,
+        "peak_message_bytes": 1073741824,
+        "maximum_average_to_minimum_ratio": 3.424645610982825
+      }
+    },
+    "10.65.0.131--10.65.0.132": {
+      "allreduce": {
+        "8B_average_microseconds": 207.6692,
+        "8B_minimum_microseconds": 31.80793,
+        "1GiB_bus_bandwidth_GBps": 12.607,
+        "1GiB_average_milliseconds": 85.16798,
+        "1GiB_minimum_milliseconds": 48.913489999999996,
+        "peak_bus_bandwidth_GBps_from_average": 19.64835092765443,
+        "peak_message_bytes": 33554432,
+        "maximum_average_to_minimum_ratio": 6.528849881145991
+      },
+      "sendrecv": {
+        "8B_average_microseconds": 53.70371,
+        "8B_minimum_microseconds": 20.15202,
+        "1GiB_bus_bandwidth_GBps": 23.481,
+        "1GiB_average_milliseconds": 45.72841,
+        "1GiB_minimum_milliseconds": 45.54083,
+        "peak_bus_bandwidth_GBps_from_average": 23.480847551882956,
+        "peak_message_bytes": 1073741824,
+        "maximum_average_to_minimum_ratio": 3.6561859644926478
+      }
+    },
+    "four_node_allreduce": {
+      "8B_average_microseconds": 290.4229,
+      "8B_minimum_microseconds": 39.39203,
+      "1GiB_bus_bandwidth_GBps": 16.742,
+      "1GiB_average_milliseconds": 96.20148,
+      "1GiB_minimum_milliseconds": 71.87141,
+      "peak_bus_bandwidth_GBps_from_average": 21.74397000441302,
+      "peak_message_bytes": 134217728,
+      "maximum_average_to_minimum_ratio": 7.372630961136047
+    }
+  },
+  "channel_evidence": {
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.130/interconnect_extra_588ed46abca344f1e66dce5acda61a22386ba89571bd98279b11df2956f14569_20261201-210743-638037312_nccl.log": {
+      "IB_channel_lines": 520,
+      "Socket_channel_lines": 0,
+      "GPU_Direct_RDMA_disabled_lines": 84,
+      "observed_ranks": [
+        "[microbench] allreduce rank 0 observed roce",
+        "[microbench] allreduce rank 1 observed roce",
+        "[microbench] sendrecv rank 0 observed roce",
+        "[microbench] sendrecv rank 1 observed roce"
+      ]
+    },
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.131/interconnect_extra_3401cff86a506d3fcf76fea91a3bcb2f68e5254f9a1d1f94cb339978d58f82eb_20261201-210801-403203024_nccl.log": {
+      "IB_channel_lines": 520,
+      "Socket_channel_lines": 0,
+      "GPU_Direct_RDMA_disabled_lines": 84,
+      "observed_ranks": [
+        "[microbench] allreduce rank 0 observed roce",
+        "[microbench] allreduce rank 1 observed roce",
+        "[microbench] sendrecv rank 0 observed roce",
+        "[microbench] sendrecv rank 1 observed roce"
+      ]
+    },
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.132/interconnect_extra_f2166862209383c777d9cb0fc30569fb50845fc85232f983cdb26d486dd32e58_20261201-210823-755877840_nccl.log": {
+      "IB_channel_lines": 520,
+      "Socket_channel_lines": 0,
+      "GPU_Direct_RDMA_disabled_lines": 84,
+      "observed_ranks": [
+        "[microbench] allreduce rank 0 observed roce",
+        "[microbench] allreduce rank 1 observed roce",
+        "[microbench] sendrecv rank 0 observed roce",
+        "[microbench] sendrecv rank 1 observed roce"
+      ]
+    },
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.131/interconnect_extra_747dbb5a22f90e061610233dcfb7ce1d3c85dd8867452e201d5de807586e37df_20261201-210844-861516672_nccl.log": {
+      "IB_channel_lines": 520,
+      "Socket_channel_lines": 0,
+      "GPU_Direct_RDMA_disabled_lines": 84,
+      "observed_ranks": [
+        "[microbench] allreduce rank 0 observed roce",
+        "[microbench] allreduce rank 1 observed roce",
+        "[microbench] sendrecv rank 0 observed roce",
+        "[microbench] sendrecv rank 1 observed roce"
+      ]
+    },
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.132/interconnect_extra_0cf50aa4302c94e88235a38af1184820f07c6ee361679c989b8ea7254adac901_20261201-210907-610830480_nccl.log": {
+      "IB_channel_lines": 520,
+      "Socket_channel_lines": 0,
+      "GPU_Direct_RDMA_disabled_lines": 84,
+      "observed_ranks": [
+        "[microbench] allreduce rank 0 observed roce",
+        "[microbench] allreduce rank 1 observed roce",
+        "[microbench] sendrecv rank 0 observed roce",
+        "[microbench] sendrecv rank 1 observed roce"
+      ]
+    },
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.131--10.65.0.132/interconnect_extra_08a941cb7be0e782c7345612622200736c142c38909d0ca5827fa20c1ea8ddcb_20261201-210929-914300608_nccl.log": {
+      "IB_channel_lines": 520,
+      "Socket_channel_lines": 0,
+      "GPU_Direct_RDMA_disabled_lines": 84,
+      "observed_ranks": [
+        "[microbench] allreduce rank 0 observed roce",
+        "[microbench] allreduce rank 1 observed roce",
+        "[microbench] sendrecv rank 0 observed roce",
+        "[microbench] sendrecv rank 1 observed roce"
+      ]
+    },
+    "benchmark-2026-12-01-002/logs/allreduce_ray_d5e1501212b434db2495e7c35f108990a9b005f8b4cb0a77716a170d8ffc0b00_20261201-211041-105664512_nccl.log": {
+      "IB_channel_lines": 1024,
+      "Socket_channel_lines": 0,
+      "GPU_Direct_RDMA_disabled_lines": 56,
+      "observed_ranks": [
+        "[microbench] rank 0 observed NET/IB",
+        "[microbench] rank 1 observed NET/IB",
+        "[microbench] rank 2 observed NET/IB",
+        "[microbench] rank 3 observed NET/IB"
+      ]
+    }
+  },
+  "plot_commands": [
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.130",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.129--10.65.0.130",
+      "--format",
+      "both"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.131",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.129--10.65.0.131",
+      "--format",
+      "both"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.132",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.129--10.65.0.132",
+      "--format",
+      "both"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.130--10.65.0.131",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.130--10.65.0.131",
+      "--format",
+      "both"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.130--10.65.0.132",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.130--10.65.0.132",
+      "--format",
+      "both"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.131--10.65.0.132",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.131--10.65.0.132",
+      "--format",
+      "both"
+    ]
+  ],
+  "plotting_versions": {
+    "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+    "matplotlib": "3.11.2",
+    "pandas": "3.0.6"
+  },
+  "measurement_source_revision": "unknown; no run manifest supplied",
+  "measurement_repetitions": "one supplied CSV per pair and one group CSV; per-iteration traces unavailable",
+  "transformation": "Pair bandwidth is bytes/avg_s/1e9. Four-node bus bandwidth multiplies that value by 1.5. Latency plots use reported avg_s and min_s without pooling."
+}

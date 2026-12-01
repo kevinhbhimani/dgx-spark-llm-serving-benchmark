@@ -1,0 +1,126 @@
+{
+  "plotting_source_sha256": {
+    "plotting/plot_interconnect.py": "c1605ed68082263a06ef2e9e70eecfb2629185681904808045c9568f01540c37",
+    "plotting/plot_allreduce_four_nodes.py": "751a5d2b047ee658cf5eb790e5bdcc767fba25e48546977d801ec3ca9eeb1107",
+    "results/network-tests-dec1-cluster/figs/generate_network_plots.py": "5859fb34837638b046e3c991dcb360400d2f5ef5898d93b471e6837b5a2a7004"
+  },
+  "node_labels": {
+    "10.65.0.129": "gx10-00",
+    "10.65.0.130": "gx10-01",
+    "10.65.0.131": "gx10-02",
+    "10.65.0.132": "gx10-03"
+  },
+  "hardware_footnotes": {
+    "gx10-03": "Dell Spark"
+  },
+  "commands": [
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.130",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.129--10.65.0.130",
+      "--format",
+      "both",
+      "--title",
+      "gx10-00 \u2194 gx10-01"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.131",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.129--10.65.0.131",
+      "--format",
+      "both",
+      "--title",
+      "gx10-00 \u2194 gx10-02"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.132",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.129--10.65.0.132",
+      "--format",
+      "both",
+      "--title",
+      "gx10-00 \u2194 gx10-03\u00b9",
+      "--footnote",
+      "\u00b9 Dell Spark"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.130--10.65.0.131",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.130--10.65.0.131",
+      "--format",
+      "both",
+      "--title",
+      "gx10-01 \u2194 gx10-02"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.130--10.65.0.132",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.130--10.65.0.132",
+      "--format",
+      "both",
+      "--title",
+      "gx10-01 \u2194 gx10-03\u00b9",
+      "--footnote",
+      "\u00b9 Dell Spark"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_interconnect.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-001/results/pairs/10.65.0.131--10.65.0.132",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs/pairs/10.65.0.131--10.65.0.132",
+      "--format",
+      "both",
+      "--title",
+      "gx10-02 \u2194 gx10-03\u00b9",
+      "--footnote",
+      "\u00b9 Dell Spark"
+    ],
+    [
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/.venv/bin/python",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/plotting/plot_allreduce_four_nodes.py",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/benchmark-2026-12-01-002",
+      "--out",
+      "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/network-tests-dec1-cluster/figs",
+      "--format",
+      "both",
+      "--title",
+      "gx10-00, gx10-01, gx10-02, gx10-03\u00b9",
+      "--footnote",
+      "\u00b9 Dell Spark"
+    ]
+  ],
+  "input_sha256": {
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.130/interconnect_extra_588ed46abca344f1e66dce5acda61a22386ba89571bd98279b11df2956f14569_20261201-210743-638037312_nccl.log": "58e6e0c412b5d0f454c4af8bd511cfffa364ec8f9c14954adcaf0d8f25d27815",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.130/interconnect_extra_588ed46abca344f1e66dce5acda61a22386ba89571bd98279b11df2956f14569_20261201-210743-638037312_raw.log": "a7fb7f47b560e56f14a098ce4098e736792871ceb3252435a8347b0a2fa481c6",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.131/interconnect_extra_3401cff86a506d3fcf76fea91a3bcb2f68e5254f9a1d1f94cb339978d58f82eb_20261201-210801-403203024_nccl.log": "719b34103586be67b8f8a79b81ef0384d7a69c74f249bafcd725e45ea684d885",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.131/interconnect_extra_3401cff86a506d3fcf76fea91a3bcb2f68e5254f9a1d1f94cb339978d58f82eb_20261201-210801-403203024_raw.log": "4734d790b902f050216db9921af793afaef06a1f5e7106e5d5bfe08ea3a2dfa6",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.132/interconnect_extra_f2166862209383c777d9cb0fc30569fb50845fc85232f983cdb26d486dd32e58_20261201-210823-755877840_nccl.log": "a4d949f9fb8912d2e49da49feb1e625fd99411ad9f982506681cb01080a7e4d8",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.129--10.65.0.132/interconnect_extra_f2166862209383c777d9cb0fc30569fb50845fc85232f983cdb26d486dd32e58_20261201-210823-755877840_raw.log": "53b80f424de3168fb3ea42c870f949943d9a30abae053575975142f5b104ae22",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.131/interconnect_extra_747dbb5a22f90e061610233dcfb7ce1d3c85dd8867452e201d5de807586e37df_20261201-210844-861516672_nccl.log": "e9150330fdd326603fb1ed70bec23ce5676b07f558bee2c12d4faad2991baf74",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.131/interconnect_extra_747dbb5a22f90e061610233dcfb7ce1d3c85dd8867452e201d5de807586e37df_20261201-210844-861516672_raw.log": "c1a5269677d6012abb9c2226f1302dc70bae71c7b214e04ada3ab53f26f08536",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.132/interconnect_extra_0cf50aa4302c94e88235a38af1184820f07c6ee361679c989b8ea7254adac901_20261201-210907-610830480_nccl.log": "96e795da37e45f12130493506113893eec701551b12d96a0ba983444ccb6830c",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.130--10.65.0.132/interconnect_extra_0cf50aa4302c94e88235a38af1184820f07c6ee361679c989b8ea7254adac901_20261201-210907-610830480_raw.log": "e5840fe395102368ebcae21cbbca68ad0c24ac60469fcf6eb207c44dbd1e63ae",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.131--10.65.0.132/interconnect_extra_08a941cb7be0e782c7345612622200736c142c38909d0ca5827fa20c1ea8ddcb_20261201-210929-914300608_nccl.log": "a435d93a25944d5d1805cb477cb3b8593cf4519cfb5146e12fd2f5b36c062cb6",
+    "benchmark-2026-12-01-001/logs/pairs/10.65.0.131--10.65.0.132/interconnect_extra_08a941cb7be0e782c7345612622200736c142c38909d0ca5827fa20c1ea8ddcb_20261201-210929-914300608_raw.log": "7c1aca55331bbed61af69491141f5e45c76e8266e3def592ab0a727ad82ea8cf",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.130/interconnect_extra_588ed46abca344f1e66dce5acda61a22386ba89571bd98279b11df2956f14569_20261201-210743-638037312.csv": "a7fb7f47b560e56f14a098ce4098e736792871ceb3252435a8347b0a2fa481c6",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.131/interconnect_extra_3401cff86a506d3fcf76fea91a3bcb2f68e5254f9a1d1f94cb339978d58f82eb_20261201-210801-403203024.csv": "4734d790b902f050216db9921af793afaef06a1f5e7106e5d5bfe08ea3a2dfa6",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.129--10.65.0.132/interconnect_extra_f2166862209383c777d9cb0fc30569fb50845fc85232f983cdb26d486dd32e58_20261201-210823-755877840.csv": "53b80f424de3168fb3ea42c870f949943d9a30abae053575975142f5b104ae22",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.130--10.65.0.131/interconnect_extra_747dbb5a22f90e061610233dcfb7ce1d3c85dd8867452e201d5de807586e37df_20261201-210844-861516672.csv": "c1a5269677d6012abb9c2226f1302dc70bae71c7b214e04ada3ab53f26f08536",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.130--10.65.0.132/interconnect_extra_0cf50aa4302c94e88235a38af1184820f07c6ee361679c989b8ea7254adac901_20261201-210907-610830480.csv": "e5840fe395102368ebcae21cbbca68ad0c24ac60469fcf6eb207c44dbd1e63ae",
+    "benchmark-2026-12-01-001/results/pairs/10.65.0.131--10.65.0.132/interconnect_extra_08a941cb7be0e782c7345612622200736c142c38909d0ca5827fa20c1ea8ddcb_20261201-210929-914300608.csv": "7c1aca55331bbed61af69491141f5e45c76e8266e3def592ab0a727ad82ea8cf",
+    "benchmark-2026-12-01-002/logs/allreduce_ray_d5e1501212b434db2495e7c35f108990a9b005f8b4cb0a77716a170d8ffc0b00_20261201-211041-105664512_nccl.log": "696a7a4d49d5e28194ca323ec5fed5bd97d2b8b0234710aa1ffac73c1aadf8a1",
+    "benchmark-2026-12-01-002/logs/allreduce_ray_d5e1501212b434db2495e7c35f108990a9b005f8b4cb0a77716a170d8ffc0b00_20261201-211041-105664512_raw.log": "95a5927373216ce5ddeb8ce77d500f2df49bf476f29185b308bd4a17c8fc057a",
+    "benchmark-2026-12-01-002/results/allreduce_ray_d5e1501212b434db2495e7c35f108990a9b005f8b4cb0a77716a170d8ffc0b00_20261201-211041-105664512.csv": "95a5927373216ce5ddeb8ce77d500f2df49bf476f29185b308bd4a17c8fc057a"
+  }
+}

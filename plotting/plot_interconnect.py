@@ -13,6 +13,7 @@ to overlay transports, for example the RDMA campaign and the TCP ablation:
 Hue is the transport and linestyle/marker the primitive (all-reduce is TP's
 per-layer collective, send/recv is PP's stage hand-off), so neither dimension
 relies on color alone. The shaded band is min-max across repeated runs.
+Use --title for the node-pair caption and --footnote for hardware annotations.
 """
 from __future__ import annotations
 import argparse
@@ -51,6 +52,10 @@ COLLECTIVE_STYLE = {
 LINE_RATE_GBPS = 25.0
 INTERCONNECT_FIGURE_WIDTH_INCHES: float = 4.8
 INTERCONNECT_FIGURE_ASPECT_RATIO: float = 3.0
+TITLE_HEIGHT_INCHES: float = 0.20
+FOOTNOTE_HEIGHT_INCHES: float = 0.12
+TITLE_FONT_SIZE: float = 7.0
+FOOTNOTE_FONT_SIZE: float = 5.0
 REQUIRED = {"collective", "transport", "bytes", "avg_s"}
 
 
@@ -86,17 +91,24 @@ def load(dirs: list[str]) -> pd.DataFrame:
     return df
 
 
-def fig_interconnect(df: pd.DataFrame, out: str, fmts: list[str]) -> None:
+def fig_interconnect(
+    df: pd.DataFrame,
+    out: str,
+    fmts: list[str],
+    *,
+    title: str | None = None,
+    footnote: str | None = None,
+) -> None:
     agg = (df.groupby(["collective", "transport", "bytes"], as_index=False)
              .agg(avg_s=("avg_s", "mean"), bw=("bw", "mean"),
                   bw_lo=("bw", "min"), bw_hi=("bw", "max"), runs=("bw", "size")))
     transports = sorted(agg["transport"].unique(), key=lambda t: (t != "roce", t))
     collectives = [c for c in COLLECTIVE_STYLE if c in set(agg["collective"])]
 
-    figure_size: tuple[float, float] = (
-        INTERCONNECT_FIGURE_WIDTH_INCHES,
-        INTERCONNECT_FIGURE_WIDTH_INCHES / INTERCONNECT_FIGURE_ASPECT_RATIO,
-    )
+    content_height = INTERCONNECT_FIGURE_WIDTH_INCHES / INTERCONNECT_FIGURE_ASPECT_RATIO
+    footnote_height = FOOTNOTE_HEIGHT_INCHES if footnote else 0.0
+    figure_height = content_height + footnote_height + (TITLE_HEIGHT_INCHES if title else 0.0)
+    figure_size: tuple[float, float] = (INTERCONNECT_FIGURE_WIDTH_INCHES, figure_height)
     fig, ax = plt.subplots(figsize=figure_size, constrained_layout=False)
     for transport in transports:
         color = _style(transport)["color"]
@@ -129,7 +141,11 @@ def fig_interconnect(df: pd.DataFrame, out: str, fmts: list[str]) -> None:
     ax.xaxis.set_minor_formatter(NullFormatter())
     ax.tick_params(labelsize=6.5)
     plt.setp(ax.get_xticklabels(), rotation=30, ha="right")
-    fig.subplots_adjust(left=0.2, right=0.98, bottom=0.42, top=0.76)
+    fig.subplots_adjust(
+        left=0.2, right=0.98,
+        bottom=(content_height * 0.42 + footnote_height) / figure_height,
+        top=(content_height * 0.76 + footnote_height) / figure_height,
+    )
     handles = [Line2D([], [], color=_style(t)["color"], label=_style(t)["label"])
                for t in transports]
     handles += [Line2D([], [], color="0.35", linestyle=COLLECTIVE_STYLE[c]["linestyle"],
@@ -141,8 +157,14 @@ def fig_interconnect(df: pd.DataFrame, out: str, fmts: list[str]) -> None:
         ncol=4,
         frameon=False,
         loc="upper center",
-        bbox_to_anchor=(0.5, 0.98),
+        bbox_to_anchor=(0.5, (content_height * 0.98 + footnote_height) / figure_height),
     )
+    if title:
+        fig.text(0.5, 1.0 - TITLE_HEIGHT_INCHES / figure_height / 2,
+                 title, fontsize=TITLE_FONT_SIZE, ha="center", va="center")
+    if footnote:
+        fig.text(0.2, FOOTNOTE_HEIGHT_INCHES / figure_height / 2,
+                 footnote, fontsize=FOOTNOTE_FONT_SIZE, ha="left", va="center")
     save(fig, "interconnect", out, fmts)
 
     # Plateau and floor per transport/primitive, for the text.
@@ -153,6 +175,10 @@ def fig_interconnect(df: pd.DataFrame, out: str, fmts: list[str]) -> None:
                     f"{g.iloc[0]['avg_s'] * 1e6:.1f} | {g.iloc[-1]['bw']:.2f} |")
     table = ["| primitive | transport | runs | latency @ smallest (µs) | bandwidth @ largest (GB/s) |",
              "|---|---|--:|--:|--:|"] + rows
+    if title:
+        table = [title, "", *table]
+    if footnote:
+        table.extend(["", footnote])
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "interconnect_table.md"), "w") as handle:
         handle.write("\n".join(table) + "\n")
@@ -167,6 +193,8 @@ def main() -> int:
     )
     ap.add_argument("--format", default="both", choices=["pdf", "png", "both"])
     ap.add_argument("--serif", action="store_true")
+    ap.add_argument("--title", help="node-pair caption above the legend")
+    ap.add_argument("--footnote", help="hardware annotation below the plot")
     args = ap.parse_args()
     campaign_roots = [campaign_root_from_input(directory) for directory in args.dirs]
     args.dirs = [str(resolve_campaign_results_dir(directory))
@@ -180,7 +208,7 @@ def main() -> int:
         print("no interconnect_extra_*.csv found; run scripts/interconnect_extra_bench.sh")
         return 0
     figure_formats = ["png", "pdf"] if args.format == "both" else [args.format]
-    fig_interconnect(df, args.out, figure_formats)
+    fig_interconnect(df, args.out, figure_formats, title=args.title, footnote=args.footnote)
     return 0
 
 

@@ -1,0 +1,40 @@
+# Four-node NVFP4 matrix. Each placement requires four live Ray GPU nodes.
+# REPEATS is a runner environment variable, not a models YAML field.
+# Two measurement runs per model/config: the initial run and one variance repeat.
+# Run from the repository root:
+#   SINGLE_NODE_ONLY=0 MODELS_YAML=configs/nodes4-test.yaml REPEATS=2 \
+#     CONCURRENCIES='1 4 8 16 32 64' scripts/run_job.sh
+# This schedules eight measurement launches and 48 measurement points.
+# A full canary pass adds four launches before measurement.
+#
+# Prior TP2/PP2 measurements at these revisions and gpu_util_default=0.80:
+#   results/RDMA-Betelgeuse-Suite-benchmark-2026-10-30-001/results/index.csv
+# Each model completed three repeats at all six concurrencies per placement
+# with zero request failures. TP4/PP4 serving results are unavailable locally.
+# Qwen3-235B had Ray actor and engine startup failures in:
+#   results/benchmark-2026-11-17-002/preflight/20261117-181912-2454615/campaign/logs/
+# Qwen3-Next NVFP4 had a DNS acquisition failure in:
+#   results/solo-benchmark-2026-11-23-001/logs/run_job_20261123-181034.log
+#
+# Target: less than 48 hours. The prior two-node load-phase totals, averaged
+# across three repeats and scaled to two repeats, sum to about 11.6 hours.
+# That estimate excludes acquisition, mirroring, startup, canaries, and prep.
+# Four-node runtime is unmeasured; this matrix does not enforce a deadline.
+
+gpu_util_default: 0.80
+
+models:
+  - name: nvidia/Qwen3-235B-A22B-Instruct-2507-NVFP4
+    label: qwen3-235b-a22b-nvfp4
+    revision: 1c4ec35802abf3a20672be7e5c51a098796f71d6
+    configs: [tp4, pp4]
+    max_model_len: 8704
+    meta: {pretty: "Qwen3-235B-A22B NVFP4", arch: moe, attention: full, quant: nvfp4, params_b: 235.0, active_b: 22.0, nvidia: true}
+
+  - name: nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4
+    label: qwen3-next-80b-nvfp4
+    revision: 8fb2682f136cf94d932a498f18cb1e428832a912
+    configs: [tp4, pp4]
+    max_model_len: 8704
+    trust_remote_code: true
+    meta: {pretty: "Qwen3-Next-80B-A3B NVFP4", arch: moe, attention: linear-hybrid, quant: nvfp4, params_b: 80.0, active_b: 3.0, ladder_base: qwen3-next-80b, nvidia: true}

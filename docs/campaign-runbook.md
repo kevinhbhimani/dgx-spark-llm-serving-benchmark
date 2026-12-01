@@ -410,9 +410,11 @@ client environment, campaign definition, active Ray cluster, absence of a
 stale vLLM server, and matching Ray runtimes. It runs a fresh all-reduce
 gate for distributed runs and records or reuses a head-to-worker send/recv
 result. The RDMA gate requires verified transport on all GPU ranks, at least
-16 GB/s of bus bandwidth at 1 GiB, and no more than 100 microseconds for the
-8-byte collective with the default thresholds. A TCP fallback or slow link stops the campaign before
-the canary and measurements. A send/recv failure is logged and does not block
+16 GB/s of bus bandwidth at 1 GiB with the default threshold. Both diagnostics
+sweep eight payload sizes from 1 MiB through 32 GiB per rank, as listed in the
+[README](../README.md). A TCP fallback or slow
+link stops the campaign before the canary and measurements. A send/recv
+failure is logged and does not block
 later campaign work.
 
 The canary acquires every selected model group on the head using the same

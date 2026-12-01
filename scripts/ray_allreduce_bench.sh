@@ -21,12 +21,9 @@ PORT="${ALLREDUCE_PORT:-29517}"
 # at 19.4-23.6 GB/s at 1 GiB. 16 GB/s (~13% below the lowest healthy run)
 # accepts a healthy RDMA link and rejects the TCP-socket fallback
 # (2.09 GB/s) and any misrouted path. A TCP fallback campaign must lower
-# ALLREDUCE_MIN_1G_BUSBW_GBPS explicitly. RDMA 8-byte latency measured
-# 22-63 us; the 100 us ceiling rejects the socket path, which sits in the
-# millisecond range. Keep in sync with ray_allreduce_bench.py/validate_campaign.py.
+# ALLREDUCE_MIN_1G_BUSBW_GBPS explicitly.
 MIN_1G_BUSBW="${ALLREDUCE_MIN_1G_BUSBW_GBPS:-16}"
-MAX_8B_LATENCY="${ALLREDUCE_MAX_8B_LATENCY_S:-0.0001}"
-if ! python3 - "$PORT" "$MIN_1G_BUSBW" "$MAX_8B_LATENCY" <<'PY_VALIDATE'
+if ! python3 - "$PORT" "$MIN_1G_BUSBW" <<'PY_VALIDATE'
 import math
 import sys
 
@@ -61,7 +58,7 @@ CLUSTER_RUNTIME_FINGERPRINT="$observed_runtime_sha256"
 SOURCE_FINGERPRINT="$(sha256sum "$HERE/ray_allreduce_bench.py" \
   "$HERE/ray_allreduce_bench.sh" | sha256sum | awk '{print $1}')"
 fingerprint_inputs=("$CLUSTER_RUNTIME_FINGERPRINT" "$SOURCE_FINGERPRINT" "$PORT"
-  "$NCCL_IB_DISABLE" "$MIN_1G_BUSBW" "$MAX_8B_LATENCY")
+  "$NCCL_IB_DISABLE" "$MIN_1G_BUSBW")
 driver_flags=(--require-full-cluster)
 result_prefix=allreduce_ray
 if [[ "$selected_nodes" != "$all_nodes" ]]; then
@@ -86,7 +83,7 @@ trap 'rm -f "$TMP"' EXIT
 docker exec -i \
   -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG" \
   "$VLLM_CONTAINER" python3 -u - "${driver_flags[@]}" "$selected_nodes" "$PORT" \
-  "$MIN_1G_BUSBW" "$MAX_8B_LATENCY" \
+  "$MIN_1G_BUSBW" \
   < "$HERE/ray_allreduce_bench.py" 2> >(tee "$DIAG" >&2) | tee "$RAW"
 
 # Ray may print cluster messages on stdout; retain the raw stream but keep the
@@ -103,5 +100,5 @@ mv "$TMP" "$RESULT"
 trap - EXIT
 
 echo "[microbench] wrote $RESULT"
-echo "[microbench] accepted: 1GiB busbw >= $MIN_1G_BUSBW GB/s and 8B min_s <= $MAX_8B_LATENCY s"
-echo "[microbench] 1GiB busbw is normalized all-reduce bandwidth; 8B min_s is the collective latency floor"
+echo "[microbench] accepted: 1GiB busbw >= $MIN_1G_BUSBW GB/s"
+echo "[microbench] measured 1MiB through 32GiB; busbw is normalized all-reduce bandwidth"

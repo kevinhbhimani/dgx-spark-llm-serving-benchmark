@@ -71,8 +71,8 @@ def validate_interconnect_csv(
     for collective, observed in sizes.items():
         if tuple(observed) != ALLREDUCE_SIZES:
             raise CampaignValidationError(
-                f"interconnect artifact {source} must contain {collective} sizes "
-                "2^3 through 2^30 exactly once in order"
+                f"interconnect artifact {source} must contain {collective} byte sizes "
+                f"{ALLREDUCE_SIZES} exactly once in order"
             )
 
 

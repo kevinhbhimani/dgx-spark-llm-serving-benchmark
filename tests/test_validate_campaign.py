@@ -545,30 +545,55 @@ class SharedLockContractTests(unittest.TestCase):
 
 class AllreduceCsvTests(unittest.TestCase):
     @staticmethod
-    def _write_csv(path, *, small_bw="0.000", extra_rows=()):
+    def _write_csv(
+        path: Path, *, bandwidth: str = "2.000",
+        sizes: tuple[int, ...] = validator.ALLREDUCE_SIZES,
+        extra_rows: tuple[str, ...] = (),
+    ) -> None:
         lines = [",".join(validator.ALLREDUCE_FIELDS)]
-        for exponent in range(3, 31):
-            size = 1 << exponent
-            bw = small_bw if exponent < 20 else "2.000"
-            lines.append(f"{size},1.0e-04,5.0e-05,{bw},{bw}")
+        for size in sizes:
+            lines.append(f"{size},1.0e-04,5.0e-05,{bandwidth},{bandwidth}")
         lines.extend(extra_rows)
         path.write_text("\n".join(lines) + "\n")
 
-    def test_zero_bandwidth_small_transfers_are_accepted(self):
+    def test_zero_bandwidth_is_accepted_by_schema_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "allreduce.csv"
-            self._write_csv(path, small_bw="0.000")
-            validator.validate_allreduce_csv(path)  # must not raise
+            self._write_csv(path, bandwidth="0.000")
+            validator.validate_allreduce_csv(path)
 
-    def test_negative_bandwidth_is_rejected(self):
+    def test_negative_bandwidth_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "allreduce.csv"
-            self._write_csv(path, small_bw="-0.001")
+            self._write_csv(path, bandwidth="-0.001")
             with self.assertRaises(validator.CampaignValidationError) as ctx:
                 validator.validate_allreduce_csv(path)
             self.assertIn("non-negative", str(ctx.exception))
 
-    def test_trailing_nondata_lines_are_still_rejected(self):
+    def test_requires_complete_megabyte_to_32_gibibyte_sweep(self) -> None:
+        expected_sizes: tuple[int, ...] = tuple(
+            1 << exponent for exponent in (20, 25, 28, 30, 32, 33, 34, 35)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "allreduce.csv"
+            self._write_csv(path, sizes=expected_sizes)
+            validator.validate_allreduce_csv(path)
+            for sizes in (
+                expected_sizes[1:],
+                expected_sizes[:-1],
+                expected_sizes + (1 << 36,),
+                (1 << 19,) + expected_sizes,
+                expected_sizes + (expected_sizes[-1],),
+                tuple(reversed(expected_sizes)),
+                tuple(1 << exponent for exponent in range(20, 36)),
+                tuple(1 << exponent for exponent in range(3, 31)),
+            ):
+                with self.subTest(sizes=sizes):
+                    self._write_csv(path, sizes=sizes)
+                    with self.assertRaisesRegex(validator.CampaignValidationError, "byte sizes"):
+                        validator.validate_allreduce_csv(path)
+
+    def test_trailing_nondata_lines_are_still_rejected(self) -> None:
         # Log contamination (e.g. NCCL worker output) must fail, not pass.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "allreduce.csv"

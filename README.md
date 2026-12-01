@@ -709,15 +709,33 @@ results and is keyed to the exact cluster runtime and benchmark source:
 scripts/ray_allreduce_bench.sh
 ```
 
-The default acceptance floor is 16 GB/s at 1 GiB and the default 8-byte
-collective-latency ceiling is 100 µs. The floor is calibrated to the measured
-NCCL RDMA plateau of 19.4-23.6 GB/s at 1 GiB on this two-node cluster
+Both interconnect diagnostics measure eight payload sizes per rank:
+1 MiB, 32 MiB, 256 MiB, 1 GiB, 4 GiB, 8 GiB, 16 GiB, and 32 GiB.
+Each size uses 5 warmup and 20 measured iterations. Each
+collective's rank sweep has a 60-minute driver timeout. The
+send/recv diagnostic measures sequential ping-pong and reports half the
+round-trip time as one-way time. Payloads below 1 MiB and the 8-byte latency
+gate are removed. `ALLREDUCE_MAX_8B_LATENCY_S` no longer applies.
+
+NVIDIA's [nccl-tests source](https://github.com/NVIDIA/nccl-tests/blob/master/src/common.cu)
+limits the requested maximum by available device memory. NVIDIA's
+[Cluster Readiness Engine configuration](https://github.com/NVIDIA/cluster-readiness-engine/blob/main/api/v1alpha1/certification_types.go)
+documents 16 GiB by default and 32 GiB for GB200/GB300. The 32 GiB endpoint
+here is a benchmark setting. It is not a universal NCCL maximum or a
+hardware-validated GB10 limit. Each rank requires a 32 GiB tensor plus
+allocator, NCCL, and system memory. An allocation failure fails the sweep;
+the drivers do not reduce the maximum or publish an incomplete CSV.
+Existing 8 B–1 GiB artifacts retain their original measurement conditions
+and do not satisfy the current sweep's completeness check.
+
+The default acceptance floor is 16 GB/s at 1 GiB. The floor is calibrated to
+the measured NCCL RDMA plateau of 19.4-23.6 GB/s at 1 GiB on this two-node cluster
 (dual-cable ConnectX, 2026-10-12), set ~13% below the lowest healthy run so a
 healthy RDMA link passes while the TCP-socket fallback (2.09 GB/s) and a
 misrouted path fail. The command fails without publishing an artifact if
-either threshold is missed. A campaign run over the TCP fallback must set
-`ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8` and `ALLREDUCE_MAX_8B_LATENCY_S=0.005`
-explicitly. Both values are included in the artifact fingerprint.
+the bandwidth threshold is missed. A campaign run over the TCP fallback must
+set `ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8` explicitly. The threshold is included in
+the artifact fingerprint.
 
 `scripts/interconnect_extra_bench.sh` measures all-reduce and point-to-point
 send/recv between the head and first worker in address order. Each row records
@@ -1182,7 +1200,7 @@ scripts/start_ray.sh stop
 NCCL_IB_DISABLE=1 scripts/start_ray.sh head
 NCCL_IB_DISABLE=1 scripts/start_ray.sh worker 192.0.2.10:6379  # on each worker
 # On the selected head: same harness, TCP all-reduce thresholds, subset matrix.
-NCCL_IB_DISABLE=1 ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8 ALLREDUCE_MAX_8B_LATENCY_S=0.005 \
+NCCL_IB_DISABLE=1 ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8 \
   OUT_DIR=results/tcp-ablation-2026-11-12 \
   CAMPAIGN_LABELS="llama3.1-8b llama3.1-8b-fp8 llama3.1-8b-nvfp4" \
   CAMPAIGN_CONFIGS="tp2 pp2" \
@@ -1672,8 +1690,7 @@ log and does not gate a result.
   `NCCL_IB_HCA` to the full device list when some are missing.
 - A campaign run over the TCP fallback (`NCCL_IB_DISABLE=1`) fails the
   allreduce gate: the default floor of 16 GB/s at 1 GiB is calibrated for
-  RDMA. Set `ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8` and
-  `ALLREDUCE_MAX_8B_LATENCY_S=0.005` for the fallback campaign.
+  RDMA. Set `ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8` for the fallback campaign.
 - `PREFLIGHT FAILED` for local memory, or `low free memory` before a tp2/pp2
   launch: both preflights already drop clean file pages from the Hugging Face
   cache without applying anonymous-memory pressure. A remaining

@@ -149,10 +149,11 @@ each system after collection.
 When Ray reports the required GPU count and the GPUs are idle,
 `scripts/run_job.sh` runs a fresh all-reduce gate across every GPU node.
 In RDMA mode the gate requires `NET/IB` on every rank. The defaults are
-at least 16 GB/s bus bandwidth at 1 GiB and at most 100 microseconds for the
-8-byte collective. These thresholds were calibrated on two Sparks. Record the
-selected cluster size and thresholds. The separate interconnect diagnostic
-measures the head and the first worker in address order.
+at least 16 GB/s bus bandwidth at 1 GiB. This threshold was calibrated on two
+Sparks. Both diagnostics sweep eight payload sizes from 1 MiB through 32 GiB
+per rank, as listed in the [README](../README.md). Record the selected cluster
+size and threshold. The separate interconnect
+diagnostic measures the head and the first worker in address order.
 
 Run the microbenchmarks separately for diagnostics when needed:
 
