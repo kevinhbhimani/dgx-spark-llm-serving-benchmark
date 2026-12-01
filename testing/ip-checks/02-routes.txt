@@ -1,0 +1,26 @@
+10.65.0.0/26 dev enP2p1s0f0np0 proto kernel scope link src 10.65.0.32 metric 105 
+10.65.0.0/26 dev enP2p1s0f1np1 proto kernel scope link src 10.65.0.42 metric 106 
+10.65.0.0/26 dev enp1s0f0np0 proto kernel scope link src 10.65.0.12 metric 107 
+10.65.0.0/26 dev enp1s0f1np1 proto kernel scope link src 10.65.0.22 metric 108 
+10.65.0.128/26 dev enP7s7 proto kernel scope link src 10.65.0.131 metric 104 
+172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1 linkdown 
+local 10.65.0.12 dev enp1s0f0np0 table local proto kernel scope host src 10.65.0.12 
+local 10.65.0.22 dev enp1s0f1np1 table local proto kernel scope host src 10.65.0.22 
+local 10.65.0.32 dev enP2p1s0f0np0 table local proto kernel scope host src 10.65.0.32 
+local 10.65.0.42 dev enP2p1s0f1np1 table local proto kernel scope host src 10.65.0.42 
+broadcast 10.65.0.63 dev enP2p1s0f0np0 table local proto kernel scope link src 10.65.0.32 
+broadcast 10.65.0.63 dev enP2p1s0f1np1 table local proto kernel scope link src 10.65.0.42 
+broadcast 10.65.0.63 dev enp1s0f0np0 table local proto kernel scope link src 10.65.0.12 
+broadcast 10.65.0.63 dev enp1s0f1np1 table local proto kernel scope link src 10.65.0.22 
+local 10.65.0.131 dev enP7s7 table local proto kernel scope host src 10.65.0.131 
+broadcast 10.65.0.191 dev enP7s7 table local proto kernel scope link src 10.65.0.131 
+local 127.0.0.0/8 dev lo table local proto kernel scope host src 127.0.0.1 
+local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 
+broadcast 127.255.255.255 dev lo table local proto kernel scope link src 127.0.0.1 
+local 172.17.0.1 dev docker0 table local proto kernel scope host src 172.17.0.1 
+broadcast 172.17.255.255 dev docker0 table local proto kernel scope link src 172.17.0.1 linkdown 
+0:	from all lookup local
+32766:	from all lookup main
+32767:	from all lookup default
+10.65.0.129 dev enP7s7 src 10.65.0.131 uid 1003 
+    cache 
