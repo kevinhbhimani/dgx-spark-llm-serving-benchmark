@@ -239,6 +239,12 @@ for index, row in enumerate(rows):
         message = f"node {row['node_ip']} has unexpected NCCL_IB_DISABLE"
         blocking_differences.append(message)
         report_setup_difference("runtime_env", {str(row["node_ip"]): environment}, "error", message)
+    if not isinstance(environment, dict) or any(
+        environment.get(name) != "1" for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    ):
+        message = f"node {row['node_ip']} needs offline Hugging Face settings; restart Ray with scripts/start_ray.sh"
+        blocking_differences.append(message)
+        report_setup_difference("runtime_env", {str(row["node_ip"]): environment}, "error", message)
     declared_image = row["declared_image"]
     has_matching_image_runtime = (
         index > 0 and can_compare_image_contents

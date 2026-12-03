@@ -1,47 +1,10 @@
 #!/usr/bin/env bash
-# Acquire pinned model snapshots in the head node's Hugging Face cache just
-# before the selected run, so `vllm serve` does not spend its readiness budget
-# pulling weights. The campaign uses this same step for single- and dual-node
-# model groups, then mirrors the snapshot to the worker when needed.
-#
-# scripts/run_models.sh gives each server READY_TIMEOUT seconds (default 1800)
-# to become ready. Snapshot acquisition before launch keeps downloads outside
-# that readiness interval.
-#
-#   scripts/predownload.sh single      # every model whose configs include single (default)
-#   scripts/predownload.sh tp2
-#   scripts/predownload.sh pp2
-#   scripts/predownload.sh all         # every model in models.yaml, across all configs
-#
-# Downloads run inside the same VLLM_IMAGE and into the same HF_CACHE mount that
-# launch_server.sh uses, so the serving path sees the same local files. Each
-# unique repo is fetched once when a model is shared across configs. Gated
-# repositories such as meta-llama use HF_TOKEN from .env. Redundant
-# PyTorch/Metal/GGUF copies (meta-llama's original/*.pth, gpt-oss's original/
-# and metal/) are skipped; vLLM loads the safetensors. The disk check sizes
-# those files with scripts/hf_snapshot_size.py, net of blobs already in the
-# cache.
-#
-# scripts/run_job.sh calls this once per model group; direct run_models.sh calls
-# it for the selected model before launch. The campaign always purges canary
-# groups and applies PURGE_WEIGHTS to measurement cleanup.
-#
-# Downloads are pinned to the revisions in models.yaml and are idempotent and
-# resumable. CHECK_ONLY=1 performs the same local-only completeness validation
-# that run_models.sh uses before it commits any GPU time.
-#
-# Env: MODELS_YAML, HF_CACHE, HF_TOKEN, VLLM_IMAGE (all via connectx_env.sh),
-#      PYTHON (host interpreter for the YAML parse, default python3),
-#      DRY_RUN=1 (list the repos it would fetch, then exit without downloading),
-#      CHECK_ONLY=1 (validate pinned snapshots locally; never use the network),
-#      MODEL_LABELS (optional space-separated label allowlist),
-#      DOWNLOAD_DNS (Docker DNS for downloads, defaults to CONTAINER_DNS;
-#                    empty uses Docker's host-derived resolver),
-#      DOWNLOAD_WORKERS (parallel HF files, default 1 for reliable campus DNS),
-#      PREDOWNLOAD_MIN_FREE_GB (free-space reserve, default 10 GiB).
+# Validate pinned model and tokenizer snapshots in the mounted Hugging Face cache.
+# Usage: scripts/predownload.sh [single|tpN|ppN|tpNppM|all]
+# MODELS_YAML selects the matrix. MODEL_LABELS filters labels. DRY_RUN=1 lists snapshots.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$HERE/connectx_env.sh"     # VLLM_IMAGE, HF_CACHE, HF_TOKEN, and .env
+source "$HERE/connectx_env.sh"
 
 CONFIG="${1:-single}"
 if [[ "$CONFIG" != "all" ]]; then
@@ -51,19 +14,16 @@ if [[ "$CONFIG" != "all" ]]; then
     exit 2
   fi
 fi
-validate_execution_environment "model acquisition role" 0 || exit 1
+validate_execution_environment "model cache validation role" 0 || exit 1
 acquire_resource_lock || exit 1
 wait_for_resources_idle auto || exit 1
 
 MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
 PYTHON="${PYTHON:-python3}"
-CHECK_ONLY="${CHECK_ONLY:-0}"
 MODEL_LABELS="${MODEL_LABELS:-}"
-DOWNLOAD_DNS="${DOWNLOAD_DNS-$CONTAINER_DNS}"
-DOWNLOAD_WORKERS="${DOWNLOAD_WORKERS:-1}"
 
 # Which serving configs to cover. "all" unions every config so a shared repo is
-# still fetched once.
+# is validated once.
 CONFIGS=("$CONFIG")
 if [[ "$CONFIG" == "all" ]]; then
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then CONFIGS=(single); fi
@@ -85,7 +45,7 @@ add_spec() {
 }
 for cfg in "${CONFIGS[@]}"; do
   # exits 1 when no model requests a config; tolerate that under "all", but
-  # not a malformed matrix (exit 2), which would otherwise fetch nothing.
+  # not a malformed matrix (exit 2), which would otherwise validate nothing.
   rc=0
   entries="$("$PYTHON" "$HERE/models_for_config.py" "$MODELS_YAML" "$cfg")" || rc=$?
   if (( rc > 1 )); then
@@ -126,93 +86,33 @@ fi
 echo "[predownload] ${#SPECS[@]} pinned snapshot(s) for '$CONFIG' -> $HF_CACHE"
 printf '  %s\n' "${SPECS[@]}"
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
-  echo "[predownload] DRY_RUN=1, nothing downloaded"
+  echo "[predownload] DRY_RUN=1, snapshot validation skipped"
   exit 0
 fi
 
-validate_execution_environment "model acquisition role" 0 || exit 1
-
-if [[ -z "${HF_TOKEN:-}" ]]; then
-  echo "[predownload] note: HF_TOKEN is unset; gated repos (e.g. meta-llama) will fail." >&2
-  echo "[predownload]       set HF_TOKEN in .env if any gated model does not download." >&2
-fi
-
-mkdir -p "$HF_CACHE"
-if [[ "${CACHE_ACCESS_VERIFIED:-0}" != "1" ]]; then
-  check_hf_cache_access
-  check_hf_cache_access_in_image
-fi
-
-# Reserve exactly what the pinned snapshots still need. The Hub's per-file
-# sizes for each pinned revision, minus blobs already complete in this cache,
-# are compared with free space plus a 10 GiB OS buffer
-# (PREDOWNLOAD_MIN_FREE_GB overrides). A Hub query failure
-# exits before the first download. Skipped in CHECK_ONLY mode.
-check_disk_space() {
-  local spec repo revision kind size_report needed_bytes
-  local -a size_specs=()
-  for spec in "${SPECS[@]}"; do
-    IFS='|' read -r repo revision kind <<<"$spec"
-    size_specs+=("$repo@$revision")
-  done
-  if ! size_report="$("$PYTHON" "$HERE/hf_snapshot_size.py" "$HF_CACHE" "${size_specs[@]}")"; then
-    echo "[predownload] FAILED: cannot size the pinned snapshots from the HF API" >&2
-    return 1
-  fi
-  printf '%s\n' "$size_report" | grep -v '^total_needed_bytes=' || true
-  needed_bytes="$(printf '%s\n' "$size_report" | sed -n 's/^total_needed_bytes=//p')"
-  [[ "$needed_bytes" =~ ^[0-9]+$ ]] || {
-    echo "[predownload] FAILED: unparseable size report" >&2; return 1; }
-
-  local available_kb need_kb buffer_kb min_free_gb
-  available_kb=$(df --output=avail "$HF_CACHE" 2>/dev/null | tail -n1 | awk '{print $1}')
-  if [[ -z "$available_kb" || "$available_kb" -le 0 ]]; then
-    echo "[predownload] cannot determine free space on $HF_CACHE" >&2
-    return 1
-  fi
-  need_kb=$((needed_bytes / 1024))
-  min_free_gb="${PREDOWNLOAD_MIN_FREE_GB:-10}"
-  if [[ ! "$min_free_gb" =~ ^[0-9]{1,6}$ ]]; then
-    echo "[predownload] PREDOWNLOAD_MIN_FREE_GB must be a non-negative integer" >&2
-    return 2
-  fi
-  min_free_gb=$((10#$min_free_gb))
-  buffer_kb=$((min_free_gb * 1024 * 1024))
-  echo "[predownload] $HF_CACHE: $((available_kb / 1024 / 1024)) GiB free, need $((need_kb / 1024 / 1024)) GiB + $((buffer_kb / 1024 / 1024)) GiB OS buffer"
-  if [[ "$available_kb" -lt $((need_kb + buffer_kb)) ]]; then
-    echo "[predownload] FAILED: need $(((need_kb + buffer_kb) / 1024 / 1024)) GiB, have $((available_kb / 1024 / 1024)) GiB." >&2
-    echo "[predownload] Set HF_CACHE to a path with more space, purge finished models (scripts/purge_model_cache.sh), or override with PREDOWNLOAD_MIN_FREE_GB=0." >&2
-    return 1
-  fi
-}
-if [[ "$CHECK_ONLY" != "1" ]]; then
-  check_disk_space || exit 1
-fi
+check_hf_cache_access
+check_hf_cache_access_in_image
 
 run_env=( -e HF_HOME=/hf-cache -e HF_HUB_CACHE=/hf-cache/hub
   -e HF_MODULES_CACHE=/hf-cache/modules
+  -e HF_HUB_OFFLINE=1 -e HF_HUB_DISABLE_TELEMETRY=1
   -e HF_HUB_DISABLE_SHARED_BLOBS="$HF_HUB_DISABLE_SHARED_BLOBS"
   -e HF_HUB_DISABLE_PROGRESS_BARS=1 )
-dns_args=()
-if [[ -n "$DOWNLOAD_DNS" ]]; then dns_args=( --dns "$DOWNLOAD_DNS" ); fi
-
-if [[ "$CHECK_ONLY" == "1" ]]; then
-  check_args=()
-  for spec in "${SPECS[@]}"; do
-    IFS='|' read -r repo revision kind <<<"$spec"
-    # Upgrade a tokenizer duplicate to the stronger model check.
-    kind="${SEEN["$repo|$revision"]}"
-    check_args+=("$repo" "$revision" "$kind")
-  done
-  echo "[predownload] CHECK_ONLY=1: validating local pinned snapshots"
-  # Cache operations only need Python; do not run the serving image entrypoint
-  # that may initialize GPU and driver support.
-  docker run --rm --user "$HF_CACHE_UID:$HF_CACHE_GID" \
-    --entrypoint python3 \
-    -e HOME=/tmp -v "$HF_CACHE":/hf-cache \
-    -v "$HERE/cache_access_probe.py:/tmp/cache_access_probe.py:ro" \
-    "${run_env[@]}" "$VLLM_IMAGE" \
-    -c 'import json, sys
+check_args=()
+for spec in "${SPECS[@]}"; do
+  IFS='|' read -r repo revision kind <<<"$spec"
+  # Upgrade a tokenizer duplicate to the stronger model check.
+  kind="${SEEN["$repo|$revision"]}"
+  check_args+=("$repo" "$revision" "$kind")
+done
+echo "[predownload] validating local pinned snapshots"
+# Cache operations only need Python; do not run the serving image entrypoint
+# that may initialize GPU and driver support.
+docker run --rm --pull=never --network none --user "$HF_CACHE_UID:$HF_CACHE_GID" \
+  --entrypoint python3 \
+  -e HOME=/tmp -v "$HF_CACHE":/hf-cache \
+  "${run_env[@]}" "$VLLM_IMAGE" \
+  -c 'import json, sys
 from pathlib import Path
 from huggingface_hub import snapshot_download
 
@@ -223,7 +123,6 @@ for i in range(0, len(args), 3):
     try:
         path = Path(snapshot_download(
             repo, revision=revision or None, local_files_only=True,
-            ignore_patterns=["original/*", "metal/*", "*.pth", "*.gguf"],
         ))
         if revision and path.name != revision:
             raise RuntimeError(f"resolved snapshot is {path.name}, expected {revision}")
@@ -256,39 +155,4 @@ if errors:
     for error in errors:
         print("  " + error, file=sys.stderr)
     raise SystemExit(1)' "${check_args[@]}"
-  echo "[predownload] all pinned snapshots for '$CONFIG' are complete"
-  exit 0
-fi
-
-# Only the network download needs credentials. Forward the variable by name so
-# its value is not embedded in the docker CLI argv (and therefore visible in
-# host process listings); the local-only cache preflight above receives none.
-if [[ -n "${HF_TOKEN:-}" ]]; then run_env+=( -e HF_TOKEN ); fi
-
-FAILURES=0
-for spec in "${SPECS[@]}"; do
-  IFS='|' read -r repo revision kind <<<"$spec"
-  echo "[acquire] start $repo@$revision"
-  if docker run --rm --user "$HF_CACHE_UID:$HF_CACHE_GID" \
-       --entrypoint python3 \
-       -e HOME=/tmp -v "$HF_CACHE":/hf-cache \
-       -v "$HERE/download_hf_snapshot.py:/tmp/download_hf_snapshot.py:ro" \
-       -v "$HERE/failure_diagnostics.py:/tmp/failure_diagnostics.py:ro" \
-       "${dns_args[@]}" "${run_env[@]}" \
-       "$VLLM_IMAGE" -u /tmp/download_hf_snapshot.py \
-       "$repo" "$revision" "$DOWNLOAD_WORKERS"; then
-    :
-  else
-    echo "[predownload] FAILED $repo (gated repo without HF_TOKEN, or bad name?)" >&2
-    FAILURES=$((FAILURES + 1))
-  fi
-done
-
-if (( FAILURES > 0 )); then
-  echo "[predownload] $FAILURES repo(s) failed; see output above" >&2
-  exit 1
-fi
-CACHE_ACCESS_VERIFIED=1 CHECK_ONLY=1 MODEL_LABELS="$MODEL_LABELS" \
-  "$0" "$CONFIG"
-echo "[predownload] all pinned snapshots for '$CONFIG' cached under $HF_CACHE"
-echo "[predownload] now run: scripts/run_models.sh $([[ "$CONFIG" == all ]] && echo single || echo "$CONFIG")"
+echo "[predownload] all pinned snapshots for '$CONFIG' are complete"

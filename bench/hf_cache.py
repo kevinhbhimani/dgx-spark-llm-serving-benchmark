@@ -14,6 +14,9 @@ def configure_hf_cache(
     environment: MutableMapping[str, str] = os.environ,
 ) -> Path:
     """Select one cache root and verify host create/read/delete access."""
+    environment["HF_HUB_OFFLINE"] = "1"
+    environment["TRANSFORMERS_OFFLINE"] = "1"
+    environment["HF_HUB_DISABLE_TELEMETRY"] = "1"
     configured_root = environment.get("HF_CACHE")
     if configured_root:
         home = Path(configured_root).expanduser()

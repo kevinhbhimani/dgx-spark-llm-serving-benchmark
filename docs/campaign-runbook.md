@@ -62,8 +62,7 @@ free-memory preflight target. It does not cap GPU compute utilization. The
 default is `0.80`. The serial entrypoint selects one output directory and uses
 it for preflight and campaign execution.
 
-Model acquisition uses the local Hugging Face cache and online Hub access by
-default. `HF_HUB_OFFLINE=1` requires the selected pinned revisions to be cached.
+Model validation and serving use the local Hugging Face cache.
 Cache purge runs locally. `PURGE_WORKER=1` fails in solo mode. The host-scoped
 resource lock and local busy-GPU checks remain active.
 
@@ -139,7 +138,7 @@ under `OUT_DIR/logs/`, and preflight artifacts under
 | `scripts/start_ray.sh head` / `worker <head-address>:6379` | The selected head / worker | Starts Ray on every node |
 | Ray status, RDMA microbenchmarks, canary, and full campaign | The selected head | Ray uses the discovered GPU nodes |
 | `scripts/hardware_smoke.sh` | The selected head | Single-node diagnostic using the selected head's GPU |
-| `scripts/predownload.sh` | The selected head | Acquires selected pinned snapshots before single- or dual-node runs |
+| `scripts/predownload.sh` | The selected head | Validates selected pinned snapshots in the head cache |
 | `scripts/purge_model_cache.sh` | The selected head | Purges caches on all Ray GPU nodes while Ray is active; otherwise purges only the head |
 | `scripts/start_ray.sh stop` | Each host | Stops the local Ray container on each node |
 | Perftest suite | The selected head client and worker host | Each host use separate client and server commands |
@@ -150,21 +149,9 @@ and benchmark commands as their own account. The account must have access to
 the Docker daemon, provisioned by the sysadmin before repository setup.
 `DROP_CACHES=1` is unsupported; remove it from the environment and `.env`.
 
-Keep the image digest, Ray version, constraints file, model matrix, and
-experiment configuration identical across the participating checkouts. Commit changes
-before running the campaign. `scripts/run_job.sh` stops if benchmark sources
-or inputs under its protected paths have uncommitted, staged, or untracked
-changes.
-
-Git-free offline installations can set `SKIP_GIT_CHECK=1` in `.env` or export
-it before invoking the benchmark entrypoint. The setting propagates through
-`run_preflight_then_benchmark.sh`, `preflight.sh`, and `run_job.sh`, including
-canaries and final verification. It bypasses Git commit and cleanliness checks.
-Source fingerprints, configuration hashes, environment checks, and result
-validation remain active. Direct Python commands require the variable in their
-environment. Final campaign manifests record the exception. See
-[source-only offline updates](../offline/README.md#source-only-updates) for
-baseline registration, validation, installation, and rollback.
+Keep the image, Ray version, constraints, model matrix, and experiment
+configuration consistent across nodes. Campaigns verify source fingerprints,
+configuration hashes, client environment, and result artifacts.
 
 The benchmark source fingerprint covers Python modules under `bench/`, the
 planning and manifest modules in `scripts/campaign/`, the dependency-lock
@@ -179,26 +166,13 @@ verified with the source revision that produced their rows.
 
 1. Complete [cluster setup](cluster-setup.md) on every node. Confirm every
    host can reach the head on the selected fabric.
-2. Check out the same committed repository revision on each participating host. Confirm
-   that Docker can access the pinned `VLLM_IMAGE` on every node.
-3. Keep at least 200 GB free in each node's Hugging Face cache. The largest
-   shipped snapshot is about 163 GB. `predownload.sh` reserves 10 GiB by
-   default; set `PREDOWNLOAD_MIN_FREE_GB` to change that reserve.
-4. Put `HF_TOKEN` in a permission-restricted, repo-local `.env` on the selected
-   head when the campaign includes gated repositories. Run `chmod 600 .env`
-   after editing the file. The token is used for downloads from Hugging Face.
-   Each worker receives model files from the selected head and does not need
-   Hugging Face access for those files.
-5. Install the locked client environment on the head. Each node
-   has its own cache. Cache-using script entry points source
-   `scripts/connectx_env.sh`, which loads the repo-local `.env`, defaults
-   `HF_CACHE` to `$HOME/.cache/huggingface-$UID`. Scripts derive
-   `HF_HUB_CACHE=$HF_CACHE/hub` and mount the cache at `/hf-cache` in
-   containers. No cache variable needs to be set for the default location. The
-   cache directory must be writable by the account running the scripts. If the
-   default directory is owned by another account or has less than 200 GB free,
-   set `HF_CACHE` in the repo-local `.env` to a user-writable local scratch
-   path on that node.
+2. Install the same benchmark source, prebuilt serving image, and locked client
+   wheels on participating hosts using the [offline bundle](../offline/README.md).
+3. Stage the exact model and tokenizer revisions on the head. The master
+   preflight also needs the cached lightweight model selected by `SMOKE_LABEL`.
+4. Set `HF_CACHE` in each node's `.env` to the writable directory above `hub/`
+   before starting Ray. The default is `$HOME/.cache/huggingface-$UID`.
+   Workers need room for all mirrored snapshots in the selected campaign.
 
 The host and pinned image probe cache create/read/delete access before use. A
 failure reports the effective UID:GID and, when available, the cache directory
@@ -208,22 +182,9 @@ file-page reclamation without elevated access. Host-wide cache flushing is
 disabled. Use a fresh campaign directory after migrating from a revision that
 flushed host cache; retain source revisions and logs for comparisons.
 
-Downloads and single-node serving use the invoking UID/GID. Ray mirror
-extraction uses the worker's invoking UID/GID. Single-node serving uses online
-Hub access for pinned revisions by default. Set `HF_HUB_OFFLINE=1` only when
-the snapshot is already cached. Dual-node serving remains offline after
-head-side acquisition and worker mirroring.
-
-The scripts set `HF_HUB_DISABLE_SHARED_BLOBS=1` for new Hugging Face downloads.
-Hugging Face stores downloaded files in the selected repository's cache
-instead of its cache-wide shared blob store. The selected head downloads each
-pinned model, then the mirror sends its snapshot to the worker over a
-Ray-managed TCP stream. This setting does not disable the local cache or the
-head-to-worker transfer.
-The pinned image runtime uses `huggingface_hub==1.32.0`, which supports this
-setting. See the Hugging Face
-[environment-variable reference](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables)
-and [cache guide](https://huggingface.co/docs/huggingface_hub/guides/manage-cache).
+Single-node serving uses the invoking UID/GID. Ray mirror extraction uses
+the worker's invoking UID/GID. The runner copies pinned snapshots and their
+blobs from the head over the private cluster network.
 
 Existing caches can contain detached revisions, incomplete downloads, and
 unreferenced blobs from earlier downloads. The purge wrapper removes this cache
@@ -246,26 +207,17 @@ unreferenced shared blobs. Set `PURGE_CACHE_GARBAGE=0` to skip this pruning
 while deleting the snapshots selected by `MODEL_LABELS`. The Python command
 accepts `--no-prune-cache-garbage` for the same opt-out.
 
-Do not run `scripts/predownload.sh all` before the full campaign. That command
-fetches every selected snapshot to the selected head's cache.
-`scripts/run_job.sh` acquires
-one model group immediately before its canary or measurement runs, mirrors it
-when a dual-node configuration needs it, and applies the campaign's existing
-purge behavior after the group's scheduled runs. The canary always purges each
-group; the measurement pass purges groups when `PURGE_WEIGHTS=1`. The purge
-also prunes cache garbage by default. Set `PURGE_CACHE_GARBAGE=0` to disable
-that pruning.
+Run `scripts/predownload.sh all` to validate the selected head cache.
+`scripts/run_job.sh` mirrors distributed model groups before launch and
+retains snapshot files. Canary groups clear the compile cache. Measurement
+groups clear it when `PURGE_WEIGHTS=1`.
 
 ## Set up the benchmark client on the selected head
 
-Create the locked Python environment from the repository root:
+Install the locked client environment from the bundle. Activate it on the head.
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-export PYTHONNOUSERSITE=1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.lock
+source scripts/activate.sh
 python scripts/check_environment.py
 ```
 
@@ -388,14 +340,8 @@ check. Each stage prints PASS or FAIL and saves its output under a unique
 preflight directory. The script continues through independent
 stages, reports a final summary, and exits nonzero if any stage fails.
 
-At exit, it purges every model and tokenizer repo listed in
-`configs/models.yaml` from the Hugging Face caches on every node, including
-cache garbage. If the cluster cache purge fails, it retries the selected head's
-cache and still reports overall failure because worker cleanup could not be
-confirmed. The
-script does not delete unrelated Hugging Face model repos. The campaign
-preflight requires benchmark sources and inputs to be committed; the smoke
-stage also requires an available single-node model and GPU.
+Readiness retains cached model and tokenizer files. The smoke stage needs an
+available single-node GPU and the pinned smoke model in the head cache.
 
 Use a new output directory for this campaign:
 
@@ -405,7 +351,7 @@ OUT_DIR=results/rdma-v4-paper-2026-11-12 CANARY_FIRST=1 STOP_AFTER_CANARY=1 \
 ```
 
 This command runs the campaign's hardware preflight and canary, then exits
-before measurements. The preflight checks the committed source tree, locked
+before measurements. The preflight checks the source fingerprint, locked
 client environment, campaign definition, active Ray cluster, absence of a
 stale vLLM server, and matching Ray runtimes. It runs a fresh all-reduce
 gate for distributed runs and records or reuses a head-to-worker send/recv
@@ -417,10 +363,9 @@ link stops the campaign before the canary and measurements. A send/recv
 failure is logged and does not block
 later campaign work.
 
-The canary acquires every selected model group on the head using the same
-pinned-snapshot step. It mirrors distributed model groups to every worker.
-It attempts one launch for each model/configuration pair it can acquire, checks
-the streaming response and tokenizer, and purges each model afterward. It logs
+The canary validates every selected model group in the head cache. It mirrors distributed model groups to every worker.
+It attempts one launch for each model/configuration pair with a valid cache, checks
+the streaming response and tokenizer, and clears each group’s compile cache. It logs
 pair failures and continues through later groups. By default, the canary exits
 with an error after those checks and stops before measurements if any pair
 fails. The command writes
@@ -435,7 +380,7 @@ inputs match. The `CANARY_FIRST=1` setting forces another complete canary.
 ## Start and resume the full suite
 
 The default matrix has a 165-hour minimum scheduled phase time before
-window extensions, downloads, canaries, and model startup. Each 750-second
+window extensions, cache mirroring, canaries, and model startup. Each 750-second
 phase includes 120 seconds of warmup, 600 seconds of measurement, and 30
 seconds of cooldown. Run it in `tmux` on the selected head so it continues if
 the SSH connection closes. A host reboot stops the session and campaign
@@ -456,12 +401,11 @@ OUT_DIR=results/rdma-v4-paper-2026-11-12 scripts/run_job.sh
 The default matrix contains 16 checkpoints, 44 model/configuration pairs,
 132 server launches, and 792 measurement windows (concurrencies 1 4 8 16 32
 64). Each scheduled phase has a 750-second minimum, for 165 sequential
-hours before extensions, downloads, and model startup.
+hours before extensions, mirroring, and model startup.
 
-`run_job.sh` acquires and measures one model group at a time. Every group uses
-the same head-side snapshot acquisition; groups that include `tp2` or `pp2`
-also mirror to the worker and check both caches before serving. The job purges
-each group's weights from both caches. Single-node launches run
+`run_job.sh` validates and measures one model group at a time. Distributed
+groups mirror to every worker and validate each cache before serving. The
+runner retains snapshot files. Single-node launches run
 inside the Ray head container so the Ray
 cluster remains active. The campaign writes per-launch policies, `index.csv`,
 plots, statistics, transport audit, and `campaign_manifest.json` under

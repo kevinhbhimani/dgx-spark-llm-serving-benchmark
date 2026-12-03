@@ -10,16 +10,8 @@
 # A bare OUT_DIR names the prefix before benchmark, date, and sequence number.
 # A path-style OUT_DIR is the complete campaign path for resuming a campaign.
 #
-# Model lifecycle. The matrix never has to fit on disk at once. Each model in
-# the selected matrix (file order; entries sharing a repo form one group) goes
-# through:
-#   fetch    pinned snapshot into the head cache (skipped when already complete)
-#   mirror   that snapshot to each GPU worker cache for distributed configurations
-#   measure  REPEATS replicates of every config it lists
-#   purge    the snapshot from both caches (PURGE_WEIGHTS=1, the default)
-# so peak per-node cache use is the largest single snapshot (~163 GB).
-# MODELS_ONDISK=1 validates pinned snapshots in HF_CACHE without Hub access
-# and retains weights during canary and measurement cleanup.
+# Validate pinned snapshots in the head cache and mirror distributed model
+# groups to the Ray GPU workers. Campaigns retain model and tokenizer files.
 #
 # Replicates. A replicate is one fresh server launch plus a complete ascending
 # concurrency sweep, so the spread across replicates includes launch-to-launch
@@ -33,37 +25,29 @@
 # them; the old "single last" ordering is gone.
 #
 # Phases:
-#   1. prep (abort on failure): clean committed source, locked client env,
+#   1. prep (abort on failure): stable source identity, locked client env,
 #      campaign plan, Ray health, idle GPUs, Ray runtime identity, Ray
 #      all-reduce gate; the send/recv microbench is recorded too (non-fatal)
-#   2. canary pass: every model is fetched, launched once under every config
-#      with the strict stream contract, and purged. Failures are collected and
+#   2. canary pass: every model is launched once under every config
+#      with the strict stream contract. Failures are collected and
 #      the job stops before any measurement if one failed. CANARY_FIRST=auto
-#      (default) skips the pass once it has succeeded for this exact commit,
+#      (default) skips the pass once it has succeeded for this source,
 #      matrix, image, and network policy.
-#   3. measurement pass: the lifecycle above, model by model
+#   3. measurement pass: run the scheduled model groups
 #   4. finalization: verify, plots and tables, replicate statistics, NCCL
 #      transport audit, comparison with the TCP baseline, sealed manifest
 #
-# Resume. Every measurement call uses --skip-done. A model whose rectangle is
-# complete is skipped without being downloaded; a partial one is fetched again
-# and only its missing (replicate, concurrency) pairs run. Two campaign rules:
-#   - finalize configs/experiment.yaml BEFORE the first point; it feeds
-#     config_file_sha256, so a mid-campaign change requires a fresh OUT_DIR;
-#   - do not edit bench/*.py or the fingerprinted scripts mid-campaign
-#     (harness_source_sha256). The launch gate also requires these files to be
-#     committed by default. SKIP_GIT_CHECK=1 permits Git-free source and retains
-#     source/configuration hashes and the source stability checks.
+# Resume. Each launch runs only missing replicate and concurrency points.
+# Source or experiment changes require a fresh OUT_DIR.
 #
 # Knobs (env): MODELS_YAML (default configs/models.yaml), OUT_DIR (bare prefix
 #   or complete path), CAMPAIGN_NAME
 #   (prefix when OUT_DIR is unset), GPU_UTIL (default 0.80, overrides the shared
 #   gpu_util_default for planning, validation, and serving), CONCURRENCIES,
 #   REPEATS (default 3), CANARY_FIRST
-#   SKIP_GIT_CHECK (0|1, default 0; bypass Git requirements only),
-#   (auto|0|1), STOP_AFTER_CANARY, ALLOW_CANARY_FAILURES, PURGE_WEIGHTS,
+#   (auto|0|1), STOP_AFTER_CANARY, ALLOW_CANARY_FAILURES, PURGE_WEIGHTS (compile cache cleanup),
 #   CAMPAIGN_LABELS / CAMPAIGN_CONFIGS (space-separated subsets, e.g. for the
-#   TCP transport ablation), PLAN_ONLY, MODELS_ONDISK (offline HF_CACHE snapshots).
+#   TCP transport ablation), PLAN_ONLY, HF_CACHE (local snapshot cache root).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
@@ -90,14 +74,6 @@ export CAMPAIGN_CONFIGS="${CAMPAIGN_CONFIGS-}"
 export PLAN_ONLY="${PLAN_ONLY-0}"
 
 source scripts/connectx_env.sh || exit 1 # execution mode and shared environment
-export MODELS_ONDISK="${MODELS_ONDISK-0}"
-if [[ "$MODELS_ONDISK" != "0" && "$MODELS_ONDISK" != "1" ]]; then
-  echo "[job] MODELS_ONDISK must be exactly 0 or 1, got '$MODELS_ONDISK'" >&2
-  exit 2
-fi
-if [[ "$MODELS_ONDISK" == "1" ]]; then
-  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-fi
 if [[ "$SINGLE_NODE_ONLY" == "1" && "${PURGE_WORKER:-0}" == "1" ]]; then
   echo "[job] PURGE_WORKER=1 is invalid with SINGLE_NODE_ONLY=1" >&2
   exit 2
@@ -115,7 +91,6 @@ export STATUS_ONLY=0
 export ONLY_REPEAT=""
 if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
   export SINGLE_CONTAINER=standalone
-  export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}"
 else
   export SINGLE_CONTAINER=ray
 fi
@@ -202,7 +177,7 @@ SCHEDULER_ARGS=("$MODELS_YAML" "$REPEATS" --labels "$CAMPAIGN_LABELS" \
 [[ "$SINGLE_NODE_ONLY" == "1" ]] && SCHEDULER_ARGS+=(--single-node-only)
 if ! SCHEDULE_TEXT="$("$PYTHON" scripts/campaign_schedule.py \
     "${SCHEDULER_ARGS[@]}")"; then
-  option_error "cannot build the campaign schedule; check CAMPAIGN_LABELS and CAMPAIGN_CONFIGS"
+  option_error "cannot build the campaign schedule; check MODELS_YAML, CAMPAIGN_LABELS, and CAMPAIGN_CONFIGS"
 fi
 MODEL_GROUPS=()
 if [[ -n "$SCHEDULE_TEXT" ]]; then
@@ -243,17 +218,10 @@ if [[ "$PLAN_ONLY" != "1" ]]; then
   fi
 fi
 
-SOURCE_IDENTITY=""
-SOURCE_IDENTITY_FIELD=git_commit
-if [[ "$SKIP_GIT_CHECK" == "1" ]]; then
-  SOURCE_IDENTITY_FIELD=harness_source_sha256
-  SOURCE_IDENTITY="$(PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" -c \
-    'from bench.provenance import source_fingerprint; print(source_fingerprint())')" || exit 1
-else
-  SOURCE_IDENTITY="$(git rev-parse HEAD 2>/dev/null || true)"
-fi
+SOURCE_IDENTITY="$(PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" \
+  "$PYTHON" -c 'from bench.provenance import source_fingerprint; print(source_fingerprint())')" || exit 1
 IDENTITY_ARGS=(--file "$MODELS_YAML" --file "$CONFIG_YAML"
-  --value "$SOURCE_IDENTITY_FIELD=$SOURCE_IDENTITY"
+  --value "harness_source_sha256=$SOURCE_IDENTITY"
   --value "concurrencies=$CONCURRENCIES" --value "repeats=$REPEATS"
   --value "gpu_util_override=${GPU_UTIL:-}"
   --value "image=$VLLM_IMAGE"
@@ -263,9 +231,6 @@ IDENTITY_ARGS=(--file "$MODELS_YAML" --file "$CONFIG_YAML"
   --value "generation_config=${GENERATION_CONFIG:-vllm}"
   --value "inductor_cache=${TORCHINDUCTOR_AUTOGRAD_CACHE:-0}"
   --value "single_container=$SINGLE_CONTAINER")
-if [[ "$SKIP_GIT_CHECK" == "1" ]]; then
-  IDENTITY_ARGS+=(--value "skip_git_check=1")
-fi
 if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
   SOLO_EXECUTION_SHA256="$(PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" \
     "$PYTHON" -m bench.local_execution identity "$LOCAL_HOSTNAME" standalone)" || exit 1
@@ -296,9 +261,7 @@ else
     --value "ray_runtime_sha256=${CAMPAIGN_RAY_RUNTIME_SHA256:-}"
   )
 fi
-if [[ "$MODELS_ONDISK" == "1" ]]; then
-  IDENTITY_ARGS+=(--value "models_ondisk=1" --value "hf_cache=$HF_CACHE")
-fi
+IDENTITY_ARGS+=(--value "hf_cache=$HF_CACHE")
 CAMPAIGN_IDENTITY="$("$PYTHON" "$HERE/utils/campaign_output.py" identity \
   "${IDENTITY_ARGS[@]}")" || exit 1
 prepare_args=(--out-dir "$OUT_DIR" --identity-json "$CAMPAIGN_IDENTITY")
@@ -362,12 +325,8 @@ print(f"{float(value):g}")' "$MODELS_YAML")"
   done
   echo "[plan] minimum scheduled phase time: ~${minimum_h} h (${point_s:-?} s per window before automatic extensions)"
   echo "[plan] canary pass: CANARY_FIRST=$CANARY_FIRST STOP_AFTER_CANARY=$STOP_AFTER_CANARY ALLOW_CANARY_FAILURES=$ALLOW_CANARY_FAILURES"
-  if [[ "$MODELS_ONDISK" == "1" ]]; then
-    echo "[plan] weights: MODELS_ONDISK=1 HF_CACHE=$HF_CACHE (local validation, mirror for distributed runs, retain snapshots)"
-    echo "[plan] compile-cache cleanup: canaries always; measurements when PURGE_WEIGHTS=$PURGE_WEIGHTS is 1"
-  else
-    echo "[plan] weights: MODELS_ONDISK=0 PURGE_WEIGHTS=$PURGE_WEIGHTS (acquire, mirror for distributed runs, measure, purge per model)"
-  fi
+  echo "[plan] local snapshots: HF_CACHE=$HF_CACHE (validate, mirror for distributed runs, retain)"
+  echo "[plan] compile-cache cleanup: canaries always; measurements when PURGE_WEIGHTS=$PURGE_WEIGHTS is 1"
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     echo "[plan] SINGLE_NODE_ONLY=1; local-only readiness, standalone serving, and local cache cleanup"
     echo "[plan] finalization skips interconnect figures and NCCL transport audit"
@@ -508,36 +467,14 @@ no_stale_server() {
 }
 
 source_tree_ok() {
-  local untracked
-  if [[ "$SKIP_GIT_CHECK" == "1" ]]; then
-    local current_source
-    current_source="$(PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" -c \
-      'from bench.provenance import source_fingerprint; print(source_fingerprint())')" || return 1
-    if [[ "$current_source" != "$SOURCE_IDENTITY" ]]; then
-      log "benchmark source changed during this campaign"
-      return 1
-    fi
-    log "SKIP_GIT_CHECK=1; Git requirement bypassed; source SHA-256=$current_source"
-    return 0
-  fi
-  git rev-parse --verify HEAD >/dev/null 2>&1 || {
-    log "repository has no recoverable Git commit"
-    return 1
-  }
-  if ! git diff --quiet -- bench configs scripts plotting requirements.txt requirements.lock; then
-    log "tracked benchmark sources have uncommitted changes"
+  local current_source
+  current_source="$(PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PYTHON" -c 'from bench.provenance import source_fingerprint; print(source_fingerprint())')" || return 1
+  if [[ "$current_source" != "$SOURCE_IDENTITY" ]]; then
+    log "benchmark source changed during this campaign"
     return 1
   fi
-  if ! git diff --cached --quiet -- bench configs scripts plotting requirements.txt requirements.lock; then
-    log "benchmark sources are staged but not committed"
-    return 1
-  fi
-  untracked="$(git ls-files --others --exclude-standard -- bench configs scripts plotting requirements.txt requirements.lock)"
-  if [[ -n "$untracked" ]]; then
-    log "untracked benchmark source/input files are not recoverable:"
-    printf '%s\n' "$untracked"
-    return 1
-  fi
+  log "benchmark source SHA-256=$current_source"
 }
 
 collect_solo_runtime() {
@@ -594,9 +531,7 @@ canary_identity() {
     return 0
   fi
   { sha256sum "$MODELS_YAML" "$CONFIG_YAML"
-    # A successful canary is reusable only for the exact client, cluster,
-    # serving policy, and network policy that passed it. The Git commit alone
-    # does not identify environment-supplied launch options or live hardware.
+    # Canary reuse also requires the same client and live hardware settings.
     sha256sum "$CAMPAIGN_RESULTS_DIR/client_environment.json"
     printf '%s\n' "$SOURCE_IDENTITY" "$VLLM_IMAGE" "$RAY_VERSION" \
       "$CLUSTER_RUNTIME_FINGERPRINT" \
@@ -612,23 +547,15 @@ canary_identity() {
 
 acquire_group() {
   local labels="$1" needs_dual="$2"
-  if [[ "$MODELS_ONDISK" == "1" ]]; then
-    env MODEL_LABELS="$labels" CHECK_ONLY=1 scripts/predownload.sh all || return 1
-  else
-    env MODEL_LABELS="$labels" scripts/predownload.sh all || return 1
-  fi
+  env MODEL_LABELS="$labels" scripts/predownload.sh all || return 1
   if [[ "$needs_dual" == "1" ]]; then
     env MODEL_LABELS="$labels" scripts/mirror_worker_cache.sh all || return 1
   fi
 }
 
 purge_group() {
-  if [[ "$MODELS_ONDISK" == "1" ]]; then
-    env MODEL_LABELS="$1" PURGE_WEIGHTS=0 PURGE_CACHE_GARBAGE=0 \
-      PURGE_COMPILE_CACHE=1 scripts/purge_model_cache.sh
-  else
-    env MODEL_LABELS="$1" PURGE_WEIGHTS=1 PURGE_COMPILE_CACHE=1 scripts/purge_model_cache.sh
-  fi
+  env MODEL_LABELS="$1" PURGE_WEIGHTS=0 PURGE_CACHE_GARBAGE=0 \
+    PURGE_COMPILE_CACHE=1 scripts/purge_model_cache.sh
 }
 
 # 0: every (label, config) of the group is complete; 3: work remains; else an
@@ -699,7 +626,7 @@ canary_pass() {
     log "canary pass FAILED for ${#failures[@]} item(s):"
     printf '  - %s\n' "${failures[@]}"
     if [[ "$ALLOW_CANARY_FAILURES" != "1" ]]; then
-      log "fix models.yaml/image (or set ALLOW_CANARY_FAILURES=1), commit, and rerun"
+      log "fix the model cache, matrix, or image and rerun"
       exit 1
     fi
     log "ALLOW_CANARY_FAILURES=1: measuring the models that passed"
@@ -719,7 +646,7 @@ measure_group() {
   status=0
   group_status "$steps" || status=$?
   if [[ "$status" == "0" ]]; then
-    log "$labels: every replicate is complete; not downloading"
+    log "$labels: every replicate is complete"
     return 0
   elif [[ "$status" != "3" ]]; then
     log "$labels: resume status validation failed; aborting because campaign state is not trustworthy"
@@ -761,7 +688,7 @@ measure_group() {
       exit 1
     fi
   else
-    log "PURGE_WEIGHTS=0: keeping $labels in the caches"
+    log "PURGE_WEIGHTS=0: retaining the compile cache after measurement"
   fi
 }
 
@@ -778,15 +705,9 @@ prep "isolated locked client environment" \
     --manifest "$CAMPAIGN_RESULTS_DIR/client_environment.json"
 prep "valid complete campaign definition" \
   "$PYTHON" scripts/validate_campaign.py plan "${SELECTION_ARGS[@]}"
-if [[ "$MODELS_ONDISK" == "1" ]]; then
-  prep "local serving image available" \
-    docker image inspect --format '{{.Id}}' "$VLLM_IMAGE"
-  prep "selected pinned snapshots complete in local cache" \
-    env MODEL_LABELS="$SELECTED_LABELS" CHECK_ONLY=1 scripts/predownload.sh all
-fi
+prep "selected pinned snapshots complete in local cache" \
+  env MODEL_LABELS="$SELECTED_LABELS" scripts/predownload.sh all
 if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
-  HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}"
-  export HF_HUB_OFFLINE
   prep "no local vLLM server" no_stale_server
   log "=== prep: local execution runtime identity ==="
   if collect_solo_runtime; then
@@ -813,7 +734,7 @@ case "$CANARY_FIRST" in
   auto)
     if [[ -f "$CAMPAIGN_RESULTS_DIR/.canary_passed" ]] \
         && [[ "$(cat "$CAMPAIGN_RESULTS_DIR/.canary_passed")" == "$(canary_identity)" ]]; then
-      log "canary pass already succeeded for this commit/matrix/image; skipping"
+      log "canary pass already succeeded for this campaign identity; skipping"
     else
       canary_pass
     fi ;;
@@ -838,7 +759,7 @@ if (( ${#FAILED[@]} )); then
   log "measurement pass finished WITH FAILURES:"
   printf '  - %s\n' "${FAILED[@]}"
   log "fix the cause and re-run scripts/run_job.sh; --skip-done resumes the gaps"
-  log "(complete models are not downloaded again)"
+  log "(completed models are skipped)"
   exit 1
 fi
 

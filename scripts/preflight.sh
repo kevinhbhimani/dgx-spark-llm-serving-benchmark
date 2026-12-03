@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Run the full readiness sequence on the configured head. JIT mode removes model
-# snapshots from both HF caches when the sequence finishes; disk mode retains them.
+# Run the full readiness sequence on the configured head.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 REQUESTED_OUT_DIR="${OUT_DIR:-}"
 source "$HERE/scripts/connectx_env.sh" || exit 1
 export MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
-if [[ "${MODELS_ONDISK:-0}" == "1" ]] \
-    && ! docker image inspect --format '{{.Id}}' "$VLLM_IMAGE" >/dev/null 2>&1; then
-  echo "[preflight] MODELS_ONDISK=1 requires local image $VLLM_IMAGE; refusing to pull it" >&2
+if ! docker image inspect --format '{{.Id}}' "$VLLM_IMAGE" >/dev/null 2>&1; then
+  echo "[preflight] local serving image required: $VLLM_IMAGE" >&2
   exit 1
 fi
 if [[ "$SINGLE_NODE_ONLY" == "1" && "${PURGE_WORKER:-0}" == "1" ]]; then
@@ -41,35 +39,6 @@ CAMPAIGN_LOGS_DIR="$("$PYTHON" "$HERE/utils/campaign_output.py" \
   logs-dir --out-dir "$OUT_DIR")" || exit 1
 export CAMPAIGN_RESULTS_DIR CAMPAIGN_LOGS_DIR
 
-if ! ALL_CONFIGURED_MODEL_LABELS="$("$PYTHON" - "$MODELS_YAML" <<'PY'
-import re
-import sys
-
-import yaml
-
-with open(sys.argv[1], encoding="utf-8") as handle:
-    document = yaml.safe_load(handle) or {}
-if not isinstance(document, dict):
-    raise SystemExit(f"[preflight] {sys.argv[1]} must contain a mapping")
-models = document.get("models")
-if not isinstance(models, list) or not models \
-        or any(not isinstance(model, dict) for model in models):
-    raise SystemExit(f"[preflight] {sys.argv[1]} must list model mappings")
-labels = [model.get("label") for model in models]
-if not labels or any(not isinstance(label, str) for label in labels):
-    raise SystemExit(f"[preflight] {sys.argv[1]} has missing model labels")
-if len(labels) != len(set(labels)):
-    raise SystemExit(f"[preflight] {sys.argv[1]} has duplicate model labels")
-if any(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", label) is None
-       for label in labels):
-    raise SystemExit(f"[preflight] {sys.argv[1]} has an unsafe model label")
-print(" ".join(labels))
-PY
-)"; then
-  echo "[preflight] cannot identify every configured model for final cache cleanup" >&2
-  exit 2
-fi
-
 RUN_ID="$(date -u +%Y%m%d-%H%M%S)-$$"
 PREFLIGHT_RUN_DIR="$OUT_DIR/preflight/$RUN_ID"
 PREFLIGHT_LOG_DIR="$PREFLIGHT_RUN_DIR/logs"
@@ -83,7 +52,6 @@ echo "[preflight] campaign output: $OUT_DIR"
 echo "[preflight] this run's artifacts: $PREFLIGHT_RUN_DIR"
 
 PREFLIGHT_FAILED=0
-LAST_STEP_STATUS=0
 declare -a PREFLIGHT_RESULTS=()
 
 run_step() {
@@ -98,8 +66,6 @@ run_step() {
   else
     status=$?
   fi
-  LAST_STEP_STATUS="$status"
-
   if (( status == 0 )); then
     PREFLIGHT_RESULTS+=("PASS: $step_name")
     echo "[preflight] PASS: $step_name"
@@ -163,63 +129,15 @@ verify_campaign_output_writes() {
   done
 }
 
-purge_all_campaign_models() {
-  if [[ "${MODELS_ONDISK:-0}" == "1" ]]; then
-    echo "[preflight] MODELS_ONDISK=1; retaining configured model snapshots"
-    return 0
-  fi
-
-  local cluster_status=0
-  if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
-    MODEL_LABELS="$ALL_CONFIGURED_MODEL_LABELS" PURGE_WORKER=0 \
-      PURGE_CACHE_GARBAGE=1 scripts/purge_model_cache.sh
-    return $?
-  fi
-  if MODEL_LABELS="$ALL_CONFIGURED_MODEL_LABELS" PURGE_WORKER=1 \
-      PURGE_CACHE_GARBAGE=1 scripts/purge_model_cache.sh; then
-    return 0
-  else
-    cluster_status=$?
-  fi
-
-  echo "[preflight] cluster cache purge failed (exit $cluster_status); retrying the head cache"
-  if MODEL_LABELS="$ALL_CONFIGURED_MODEL_LABELS" PURGE_WORKER=0 \
-      PURGE_CACHE_GARBAGE=1 scripts/purge_model_cache.sh; then
-    echo "[preflight] head snapshots were purged"
-  else
-    echo "[preflight] head cache purge also failed" >&2
-  fi
-  echo "[preflight] worker cache cleanup could not be confirmed" >&2
-  return 1
-}
-
 finish_preflight() {
   local original_status="$?"
   trap - EXIT INT TERM
-
-  local cache_cleanup_label="Purge all configured model snapshots on all Ray GPU nodes"
-  if [[ "${MODELS_ONDISK:-0}" == "1" ]]; then
-    cache_cleanup_label="Retain configured model snapshots"
-  elif [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
-    cache_cleanup_label="Purge all configured model snapshots on local host"
-  fi
-  run_step "$cache_cleanup_label" \
-    "purge-models" purge_all_campaign_models
-  if (( LAST_STEP_STATUS != 0 )); then
-    PREFLIGHT_FAILED=1
-  fi
 
   echo
   echo "[preflight] === Summary ==="
   printf '  %s\n' "${PREFLIGHT_RESULTS[@]}"
   if (( PREFLIGHT_FAILED == 0 && original_status == 0 )); then
-    if [[ "${MODELS_ONDISK:-0}" == "1" ]]; then
-      echo "[preflight] ALL CHECKS PASSED; configured model weights were retained in the cache"
-    elif [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
-      echo "[preflight] ALL LOCAL CHECKS PASSED; configured model weights were purged from the local cache"
-    else
-      echo "[preflight] ALL CHECKS PASSED; configured model weights were purged from both nodes"
-    fi
+    echo "[preflight] ALL CHECKS PASSED"
     exit 0
   fi
   echo "[preflight] FAILED; review the failed stage logs above"
@@ -253,7 +171,6 @@ fi
 
 run_step "Run single-node serving and measurement smoke" "hardware-smoke" \
   env OUT_DIR="$SMOKE_OUT_DIR" SMOKE_GPU_UTIL="${GPU_UTIL:-0.80}" \
-  KEEP_WEIGHTS="${MODELS_ONDISK:-0}" \
   "$HERE/scripts/hardware_smoke.sh"
 
 run_step "Run campaign gates, including all-reduce, and forced canary" \

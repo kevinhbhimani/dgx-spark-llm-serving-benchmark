@@ -870,7 +870,7 @@ class RevisionAndServerMetadataTests(unittest.TestCase):
             _load_tokenizer(cfg)
 
         loader.assert_called_once_with(
-            "org/model", trust_remote_code=True, revision="a" * 40
+            "org/model", trust_remote_code=True, local_files_only=True, revision="a" * 40
         )
 
     def test_server_version_endpoint_is_recorded_by_collect(self):

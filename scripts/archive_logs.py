@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Create or restore one commit-ready ZIP archive per ignored log file."""
+"""Create or restore one ZIP archive per campaign log file."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import zipfile
@@ -16,17 +15,6 @@ from pathlib import Path
 
 ARCHIVE_SUFFIX: str = ".log.zip"
 CHUNK_SIZE: int = 1024 * 1024
-
-
-def get_repository_root() -> Path:
-    script_root = Path(__file__).resolve().parent.parent
-    result = subprocess.run(
-        ["git", "-C", str(script_root), "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return Path(result.stdout.strip()).resolve()
 
 
 def resolve_results_directory(repo_root: Path, argument: str) -> Path:
@@ -40,26 +28,6 @@ def resolve_results_directory(repo_root: Path, argument: str) -> Path:
     if results_root not in candidate.parents:
         raise ValueError(f"directory must be below {results_root}: {candidate}")
     return candidate
-
-
-def is_gitignored(repo_root: Path, path: Path) -> bool:
-    relative_path = path.relative_to(repo_root).as_posix()
-    result = subprocess.run(
-        [
-            "git",
-            "check-ignore",
-            "--quiet",
-            "--",
-            relative_path,
-        ],
-        cwd=repo_root,
-        check=False,
-    )
-    if result.returncode == 0:
-        return True
-    if result.returncode == 1:
-        return False
-    raise RuntimeError(f"git check-ignore failed for {relative_path}")
 
 
 def iter_regular_files(directory: Path, suffix: str) -> Iterator[Path]:
@@ -95,14 +63,8 @@ def archive_matches_file(archive_path: Path, source_path: Path) -> bool:
         return False
 
 
-def create_archive(repo_root: Path, log_path: Path) -> None:
-    if not is_gitignored(repo_root, log_path):
-        print(f"[archive-logs] skip non-ignored log: {log_path}")
-        return
-
+def create_archive(log_path: Path) -> None:
     archive_path = log_path.with_name(log_path.name + ".zip")
-    if is_gitignored(repo_root, archive_path):
-        raise ValueError(f"ZIP archive would also be ignored by Git: {archive_path}")
     if archive_path.is_symlink():
         raise ValueError(f"refusing to overwrite a symlink: {archive_path}")
     if archive_path.exists():
@@ -175,7 +137,7 @@ def main() -> int:
     arguments = parser.parse_args()
 
     try:
-        repo_root = get_repository_root()
+        repo_root = Path(__file__).resolve().parents[1]
         results_dir = resolve_results_directory(repo_root, arguments.results_dir)
         if arguments.action == "zip":
             logs = list(iter_regular_files(results_dir, ".log"))
@@ -183,7 +145,7 @@ def main() -> int:
                 print(f"[archive-logs] no .log files found below {results_dir}")
                 return 0
             for log_path in logs:
-                create_archive(repo_root, log_path)
+                create_archive(log_path)
         else:
             for archive_path in iter_regular_files(results_dir, ARCHIVE_SUFFIX):
                 restore_archive(archive_path)
@@ -191,7 +153,6 @@ def main() -> int:
         OSError,
         RuntimeError,
         ValueError,
-        subprocess.CalledProcessError,
         zipfile.BadZipFile,
     ) as exc:
         print(f"[archive-logs] {exc}", file=sys.stderr)

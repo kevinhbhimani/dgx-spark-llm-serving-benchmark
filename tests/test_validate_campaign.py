@@ -3,7 +3,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,7 +14,6 @@ from bench.config import ExperimentConfig
 from bench.run_benchmark import (
     METHODOLOGY_VERSION,
     _capture_client_environment,
-    _git_commit,
     _sha256_json,
     _source_fingerprint,
     _append_index,
@@ -257,7 +255,7 @@ class CampaignFixture:
         repeat_count: int = 1,
         gpu_blocks: int = 10,
         gpu_memory_utilization: float = 0.8,
-        gitless: bool = False,
+        historical_commit: str | None = None,
     ) -> None:
         cfg = ExperimentConfig.from_yaml(str(self.experiment))
         cfg.model = "org/model"
@@ -296,9 +294,6 @@ class CampaignFixture:
             _capture_client_environment()
         )
         harness_source_sha256 = _source_fingerprint()
-        git_commit = _git_commit()
-        if git_commit is None and not gitless:
-            raise RuntimeError("campaign tests require a Git commit")
 
         summary = {
             "run_tag": run_tag,
@@ -308,7 +303,7 @@ class CampaignFixture:
             "harness_source_sha256": harness_source_sha256,
             "client_environment_sha256": client_environment_sha256,
             "client_environment": client_environment,
-            "harness_git_commit": git_commit,
+            "harness_git_commit": historical_commit,
             "serving_fingerprint": cfg.serving_fingerprint,
             "serving_policy": serving_policy,
             "deployment_fingerprint": cfg.deployment_fingerprint,
@@ -833,71 +828,27 @@ class VerifyTests(unittest.TestCase):
                 )
             self.assertIn("missing", str(ctx.exception))
 
-    def test_allow_source_match_commits_accepts_commit_that_differs_from_head(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fixture = CampaignFixture(Path(tmp))
-            fixture.add_point()
-            # Simulate verifying from a HEAD that advanced past the run's commit
-            # (results committed incrementally) while the source is unchanged.
-            with mock.patch("bench.provenance.git_commit", return_value="b" * 40):
-                with self.assertRaises(validator.CampaignValidationError) as ctx:
-                    validator.verify_campaign(
-                        fixture.models, fixture.experiment, fixture.results, [1], 1
-                    )
-                self.assertIn("harness_git_commit", str(ctx.exception))
-                report = validator.verify_campaign(
-                    fixture.models,
-                    fixture.experiment,
-                    fixture.results,
-                    [1],
-                    1,
-                    allow_source_match_commits=True,
-                )
-            self.assertEqual(report["status"], "ok")
-            self.assertTrue(report["allow_source_match_commits"])
-            self.assertEqual(report["harness_git_commits"], [_git_commit()])
-
-    def test_gitless_campaign_verifies_and_records_the_bypass(self: unittest.TestCase) -> None:
-        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ, {"SKIP_GIT_CHECK": "1"}):
+    def test_historical_commit_is_reported_without_using_git(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
             fixture = CampaignFixture(Path(temporary))
-            fixture.add_point(gitless=True)
+            historical_commit = "b" * 40
+            fixture.add_point(historical_commit=historical_commit)
+            report = validator.verify_campaign(
+                fixture.models, fixture.experiment, fixture.results, [1], 1,
+            )
+            self.assertEqual(report["harness_git_commits"], [historical_commit])
+
+    def test_seal_records_source_only_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = CampaignFixture(Path(temporary))
+            fixture.add_point()
             manifest = Path(temporary) / "sealed.json"
             report = validator.verify_campaign(
                 fixture.models, fixture.experiment, fixture.results, [1], 1,
                 manifest_path=manifest,
             )
-            self.assertEqual(report["status"], "ok")
-            self.assertTrue(report["git_checks_skipped"])
             self.assertEqual(report["harness_git_commits"], [])
             self.assertTrue(json.loads(manifest.read_text())["campaign"]["git_checks_skipped"])
-            with mock.patch.dict(os.environ, {"SKIP_GIT_CHECK": "0"}), mock.patch("bench.provenance.git_commit", return_value=None):
-                with self.assertRaisesRegex(validator.CampaignValidationError, "recoverable Git commit"):
-                    validator.verify_campaign(fixture.models, fixture.experiment, fixture.results, [1], 1)
-
-    def test_git_bypass_keeps_source_validation(self: unittest.TestCase) -> None:
-        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ, {"SKIP_GIT_CHECK": "1"}):
-            fixture = CampaignFixture(Path(temporary))
-            fixture.add_point(gitless=True)
-            fixture.mutate_index(harness_source_sha256="0" * 64)
-            with self.assertRaisesRegex(validator.CampaignValidationError, "harness_source_sha256"):
-                validator.verify_campaign(fixture.models, fixture.experiment, fixture.results, [1], 1)
-
-    def test_allow_source_match_commits_still_requires_matching_source(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fixture = CampaignFixture(Path(tmp))
-            fixture.add_point()
-            # Even with the commit relaxation, a source-hash mismatch is fatal.
-            fixture.mutate_index(harness_source_sha256="0" * 64)
-            with self.assertRaises(validator.CampaignValidationError) as ctx:
-                validator.verify_campaign(
-                    fixture.models,
-                    fixture.experiment,
-                    fixture.results,
-                    [1],
-                    1,
-                    allow_source_match_commits=True,
-                )
-            self.assertIn("harness_source_sha256", str(ctx.exception))
 
     def test_verify_rejects_noncurrent_source_and_trace_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:

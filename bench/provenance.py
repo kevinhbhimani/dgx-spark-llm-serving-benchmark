@@ -7,12 +7,10 @@ import json
 from pathlib import Path
 import platform
 import site
-import subprocess
 import sys
 import time
 
 from scripts.contracts.dependency_lock import normalize_distribution_name
-from scripts.contracts.source_policy import skip_git_check
 
 from .config import ExperimentConfig
 from . import server_info
@@ -136,6 +134,7 @@ def experiment_fingerprint(
 
 def collect_deployment_info(base_url: str, model: str, server_log: str,
                             *, compute_from_hf: bool = False,
+                            revision: str | None = None,
                             trust_remote_code: bool = False,
                             attempts: int = 3,
                             delay_s: float = 1.0) -> dict[str, object]:
@@ -144,7 +143,7 @@ def collect_deployment_info(base_url: str, model: str, server_log: str,
     for attempt in range(attempts):
         current = server_info.collect(
             base_url, model, server_log, compute_from_hf=compute_from_hf,
-            trust_remote_code=trust_remote_code,
+            trust_remote_code=trust_remote_code, revision=revision,
         )
         merged.update({key: value for key, value in current.items()
                        if value is not None})
@@ -181,35 +180,20 @@ def source_fingerprint() -> str:
     paths = list((root / "bench").glob("*.py"))
     paths += [root / "scripts" / name for name in (
         "launch_server.sh", "start_ray.sh", "run_all.sh", "run_models.sh",
-        "run_job.sh", "preflight.sh", "hardware_smoke.sh",
-        "predownload.sh", "mirror_worker_cache.sh", "purge_model_cache.sh",
+        "run_job.sh", "run_preflight_then_benchmark.sh", "preflight.sh", "hardware_smoke.sh",
+        "predownload.sh", "mirror_worker_cache.sh", "mirror_worker_cache.py",
+        "purge_model_cache.sh", "purge_model_cache_container.py",
         "ray_allreduce_bench.sh", "interconnect_extra_bench.sh",
         "connectx_env.sh", "activate.sh", "load_env.sh", "verify_connectx.sh", "cluster_topology.py",
         "system_snapshot.py", "capture_thermals.py", "models_for_config.py",
         "swept_concurrencies.py",
         "ray_allreduce_bench.py", "ray_interconnect_bench.py",
         "cluster_runtime_fingerprint.py", "cluster_setup_differences.py", "contracts/dependency_lock.py",
-        "contracts/source_policy.py",
         "campaign/plan.py", "campaign/manifest.py",
         "local_execution.py",
     )]
-    h = hashlib.sha256()
-    for path in sorted((p for p in paths if p.exists()), key=lambda p: str(p)):
-        h.update(str(path.relative_to(root)).encode() + b"\0")
-        h.update(path.read_bytes() + b"\0")
-    return h.hexdigest()
-
-
-def git_commit() -> str | None:
-    """Return the current Git commit when it is available."""
-    if skip_git_check():
-        return None
-    try:
-        root = Path(__file__).resolve().parents[1]
-        p = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
-                           text=True, capture_output=True, timeout=5, check=True)
-        return p.stdout.strip() or None
-    except Exception:
-        return None
-
-
+    fingerprint = hashlib.sha256()
+    for path in sorted(path for path in paths if path.is_file()):
+        fingerprint.update(str(path.relative_to(root)).encode() + b"\0")
+        fingerprint.update(path.read_bytes() + b"\0")
+    return fingerprint.hexdigest()

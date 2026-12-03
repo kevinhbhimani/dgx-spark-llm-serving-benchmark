@@ -47,9 +47,7 @@ else
   wait_for_resources_idle auto || exit 1
 fi
 
-# Some nvcr.io/nvidia/vllm tags do not bundle Ray. Install the same locked
-# runtime on every node. A Ray version change requires a matching constraints
-# file update.
+# The local serving image contains the pinned Ray runtime.
 RAY_CONSTRAINTS="$HERE/ray-runtime-constraints.txt"
 LOCKED_RAY_VERSION="$(awk -F '==' '$1 == "ray" { print $2; exit }' "$RAY_CONSTRAINTS")"
 if [[ -z "$LOCKED_RAY_VERSION" || "$RAY_VERSION" != "$LOCKED_RAY_VERSION" ]]; then
@@ -57,9 +55,8 @@ if [[ -z "$LOCKED_RAY_VERSION" || "$RAY_VERSION" != "$LOCKED_RAY_VERSION" ]]; th
   echo "[ray] update RAY_VERSION and the constraints file together" >&2
   exit 2
 fi
-RAY_SETUP="pip install -q --constraint /tmp/ray-runtime-constraints.txt 'ray[default]==$RAY_VERSION'"
 
-docker_common=( --name "$VLLM_CONTAINER" --gpus all --network host --ipc=host --cap-add=IPC_LOCK --ulimit memlock=-1:-1
+docker_common=( --pull=never --name "$VLLM_CONTAINER" --gpus all --network host --ipc=host --cap-add=IPC_LOCK --ulimit memlock=-1:-1
   -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG"
   -e BENCH_RAY_ROLE="$ROLE" -e BENCH_HOSTNAME="$LOCAL_HOSTNAME"
   -e NCCL_DEBUG_SUBSYS="$NCCL_DEBUG_SUBSYS"
@@ -68,15 +65,15 @@ docker_common=( --name "$VLLM_CONTAINER" --gpus all --network host --ipc=host --
   -e NCCL_NSOCKS_PERTHREAD="${NCCL_NSOCKS_PERTHREAD:-1}"
   -e NCCL_SOCKET_NTHREADS="${NCCL_SOCKET_NTHREADS:-1}"
   -e TORCHINDUCTOR_AUTOGRAD_CACHE="$TORCHINDUCTOR_AUTOGRAD_CACHE"
-  -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1
+  -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_HUB_DISABLE_TELEMETRY=1
+  -e RAY_USAGE_STATS_ENABLED=0 -e VLLM_NO_USAGE_STATS=1
   -e HF_HOME=/hf-cache -e HF_HUB_CACHE=/hf-cache/hub
   -e HF_MODULES_CACHE=/hf-cache/modules
   -e HF_CACHE_UID="$HF_CACHE_UID" -e HF_CACHE_GID="$HF_CACHE_GID"
   -e HF_HUB_DISABLE_SHARED_BLOBS="$HF_HUB_DISABLE_SHARED_BLOBS"
   -e BENCH_VLLM_IMAGE="$VLLM_IMAGE" -e BENCH_RAY_VERSION="$RAY_VERSION"
   --entrypoint /bin/bash
-  -v "$HF_CACHE":/hf-cache
-  -v "$RAY_CONSTRAINTS":/tmp/ray-runtime-constraints.txt:ro )
+  -v "$HF_CACHE":/hf-cache )
 if [[ -n "$NCCL_SOCKET_IFNAME" ]]; then docker_common+=( -e NCCL_SOCKET_IFNAME ); fi
 if [[ -n "$GLOO_SOCKET_IFNAME" ]]; then docker_common+=( -e GLOO_SOCKET_IFNAME ); fi
 if [[ -d /dev/infiniband ]]; then
@@ -94,9 +91,6 @@ show_container_logs() {
 }
 
 require_running() {
-  # The container installs ray[default] before calling `ray start` (see
-  # RAY_SETUP above), which can take well over a minute on a slow or flaky
-  # DNS path to pypi.org, so poll for readiness instead of a fixed sleep.
   local waited=0 timeout=180 status=""
   while (( waited < timeout )); do
     if ! docker inspect -f '{{.State.Running}}' "$VLLM_CONTAINER" 2>/dev/null | grep -q true; then
@@ -132,6 +126,11 @@ if [[ "$NCCL_IB_DISABLE" == "0" && ! -d /dev/infiniband ]]; then
 fi
 check_hf_cache_access
 check_hf_cache_access_in_image
+if ! docker run --rm --pull=never --network none --entrypoint python3 "$VLLM_IMAGE" \
+    -c 'import ray, sys; sys.exit(0 if ray.__version__ == sys.argv[1] else 1)' "$RAY_VERSION"; then
+  echo "[ray] local image $VLLM_IMAGE must include ray==$RAY_VERSION" >&2
+  exit 1
+fi
 
 ray_arguments=(--head "--port=$RAY_PORT")
 if [[ "$ROLE" == "worker" ]]; then
@@ -177,7 +176,7 @@ else
 fi
 docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
 docker run -d "${docker_common[@]}" -e VLLM_HOST_IP="${RAY_NODE_IP:-}" "$VLLM_IMAGE" \
-  -lc "$RAY_SETUP"' && umask 0002
+  -lc 'umask 0002
     if [[ -z "$VLLM_HOST_IP" ]]; then
       export VLLM_HOST_IP="$(python3 -c "import ray; print(ray.util.get_node_ip_address())")"
     fi

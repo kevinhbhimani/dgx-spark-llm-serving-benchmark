@@ -39,7 +39,6 @@ from utils.campaign_output import (
 from bench.config import ExperimentConfig
 from scripts.campaign.manifest import build_manifest, sha256_file, write_json_atomic
 from scripts.campaign.plan import (
-    COMMIT_RE,
     Campaign,
     CampaignValidationError,
     ExpectedPoint,
@@ -62,7 +61,6 @@ from scripts.contracts.dependency_lock import (
     normalize_distribution_name,
     parse_lock,
 )
-from scripts.contracts.source_policy import skip_git_check
 from bench.parallelism import parallel_node_count, parallel_sizes
 from scripts.cluster_topology import TopologyError, read_topology
 
@@ -859,7 +857,6 @@ def verify_campaign(
     repeats: object,
     manifest_path: str | os.PathLike[str] | None = None,
     completed_only: bool = False,
-    allow_source_match_commits: bool = False,
     labels: Sequence[str] | None = None,
     configs: Sequence[str] | None = None,
     single_node_only: bool = False,
@@ -872,15 +869,8 @@ def verify_campaign(
     must still carry its full concurrency/repeat rectangle, and every artifact,
     provenance, and quality check runs unchanged on the rows that are present.
 
-    With ``allow_source_match_commits``, do not require every row to share one
-    ``harness_git_commit`` equal to current HEAD. The stronger, measurement
-    affecting guarantee still holds strictly: every row's
-    ``harness_source_sha256`` must be identical and equal the current source
-    fingerprint. Use for a campaign whose results were committed incrementally
-    without changing the fingerprinted harness source.
-
-    ``SKIP_GIT_CHECK=1`` permits missing Git metadata. Source, configuration,
-    environment, artifact, and result checks remain active.
+    Each row must match the current source fingerprint. Historical Git
+    commit fields are retained as recorded artifact metadata.
     """
     campaign = load_campaign(models_path, experiment_path)
     selection = select_models(
@@ -969,12 +959,6 @@ def verify_campaign(
         ) from exc
     current_source = provenance.source_fingerprint()
     current_environment = provenance.client_environment_fingerprint()
-    git_checks_skipped = skip_git_check()
-    current_commit = provenance.git_commit()
-    if not git_checks_skipped and not COMMIT_RE.fullmatch(str(current_commit or "")):
-        raise CampaignValidationError(
-            "current benchmark source has no recoverable Git commit"
-        )
     expected_trace = str(base_config.trace_sha256 or "")
     environment_path = _require_nonempty_file(
         output / "client_environment.json", "client environment manifest"
@@ -1085,24 +1069,8 @@ def verify_campaign(
                 f"{context} trace_sha256 does not match the supplied trace"
             )
         git_commit = str(row.get("harness_git_commit") or "")
-        if not git_checks_skipped and not COMMIT_RE.fullmatch(git_commit):
-            raise CampaignValidationError(
-                f"{context} is missing a valid harness_git_commit"
-            )
         if git_commit:
             commit_values.add(git_commit)
-        if not git_checks_skipped and not allow_source_match_commits:
-            previous_commit = consistent_global.setdefault(
-                "harness_git_commit", git_commit
-            )
-            if previous_commit != git_commit:
-                raise CampaignValidationError(
-                    "index mixes multiple harness_git_commit values"
-                )
-            if git_commit != current_commit:
-                raise CampaignValidationError(
-                    f"{context} harness_git_commit does not match current HEAD"
-                )
 
         run_tag = str(row.get("run_tag") or "")
         if not SAFE_RUN_TAG_RE.fullmatch(run_tag):
@@ -1631,9 +1599,7 @@ def verify_campaign(
             artifacts=artifacts,
             completed_only=completed_only,
             skipped_combos=skipped_combos,
-            allow_source_match_commits=allow_source_match_commits,
             harness_git_commits=sorted(commit_values),
-            git_checks_skipped=git_checks_skipped,
             topology=topology_manifest,
             execution=local_execution_manifest,
             selection={
@@ -1663,9 +1629,8 @@ def verify_campaign(
         "repeats": repeat_count,
         "completed_only": completed_only,
         "skipped_combos": skipped_combos,
-        "allow_source_match_commits": allow_source_match_commits,
         "harness_git_commits": sorted(commit_values),
-        "git_checks_skipped": git_checks_skipped,
+        "git_checks_skipped": True,
         "manifest": manifest_written,
     }
 
@@ -1732,16 +1697,6 @@ def build_parser() -> argparse.ArgumentParser:
             "use when some planned combos were intentionally not run"
         ),
     )
-    verify_parser.add_argument(
-        "--allow-source-match-commits",
-        action="store_true",
-        help=(
-            "do not require one harness_git_commit equal to HEAD; still require "
-            "harness_source_sha256 to be identical across rows and match the "
-            "current source. Use when results were committed incrementally "
-            "without changing the fingerprinted harness."
-        ),
-    )
     return parser
 
 
@@ -1778,7 +1733,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.repeats,
                 args.manifest,
                 args.completed_only,
-                args.allow_source_match_commits,
                 args.labels,
                 args.configs,
                 args.single_node_only,

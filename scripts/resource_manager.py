@@ -14,7 +14,6 @@ from collections.abc import Iterable
 # the pinned vLLM 0.29.0 (process title ray::RayWorkerProc...).
 SERVING_MARKERS = ("vllm serve", "RayWorkerWrapper", "RayWorkerProc", "EngineCore")
 CACHE_MARKERS = (
-    "download_hf_snapshot.py",
     "predownload.sh",
     "mirror_worker_cache.py",
     "mirror_worker_cache.sh",

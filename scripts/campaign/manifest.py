@@ -78,12 +78,10 @@ def build_manifest(
     artifacts: Mapping[str, Sequence[Path]],
     completed_only: bool = False,
     skipped_combos: Sequence[str] = (),
-    allow_source_match_commits: bool = False,
     harness_git_commits: Sequence[str] = (),
     topology: Mapping[str, str] | None = None,
     execution: Mapping[str, object] | None = None,
     selection: Mapping[str, object] | None = None,
-    git_checks_skipped: bool = False,
 ) -> dict[str, object]:
     """Describe the verified campaign and sorted artifact inventory."""
     manifest: dict[str, object] = {
@@ -101,9 +99,8 @@ def build_manifest(
             "expected_count": expected_count,
             "completed_only": completed_only,
             "skipped_combos": list(skipped_combos),
-            "allow_source_match_commits": allow_source_match_commits,
             "harness_git_commits": list(harness_git_commits),
-            "git_checks_skipped": git_checks_skipped,
+            "git_checks_skipped": True,
             **({"selection": dict(selection)} if selection is not None else {}),
         },
         "artifacts": {

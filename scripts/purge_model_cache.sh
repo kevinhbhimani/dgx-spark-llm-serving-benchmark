@@ -7,9 +7,9 @@
 #
 # For each selected label this removes its model repo (and an explicit
 # tokenizer repo), except repos that some label NOT selected still references,
-# so a later model never loses a shared snapshot. scripts/run_job.sh calls it
-# after a model's last replicate; it is also safe to run by hand between
-# models. A node that is still serving refuses the purge.
+# so a later model retains a shared snapshot. Campaigns use this script to
+# clear the compile cache with weight deletion disabled. A node that is still
+# serving refuses the purge.
 #
 # The deletion runs as root inside the Ray head container (the cache is written
 # by containers); the worker side is a Ray task pinned to the worker node.
@@ -138,7 +138,7 @@ if [[ "$ray_up" == "1" ]]; then
     python3 -u /tmp/purge_model_cache_container.py "${args[@]}" "${REPOS[@]}"
 else
   validate_execution_environment "model cache cleanup role" 0 || exit 1
-  docker run --rm -i -e HF_HOME=/hf-cache -e HF_HUB_CACHE=/hf-cache/hub \
+  docker run --rm --pull=never --network none -i -e HF_HOME=/hf-cache -e HF_HUB_CACHE=/hf-cache/hub \
     -e HF_MODULES_CACHE=/hf-cache/modules \
     -e HF_HUB_DISABLE_SHARED_BLOBS="$HF_HUB_DISABLE_SHARED_BLOBS" \
     -v "$HF_CACHE":/hf-cache "$VLLM_IMAGE" \

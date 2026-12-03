@@ -2,23 +2,20 @@
 # End-to-end single-node smoke test of the whole pipeline on the pinned image,
 # in about 15 minutes, before committing weeks of cluster time:
 #
-#   fetch a small model -> strict canary -> 2 replicates on fresh launches
+#   validate a cached model -> strict canary -> 2 replicates on fresh launches
 #   (short windows, release gates on) -> resume status -> figures and
-#   replicate statistics -> purge
+#   replicate statistics
 #
 #   scripts/hardware_smoke.sh                 # on the configured head, with or without Ray up
 #
-# It uses its own container name, port, and output directory, and the campaign's
-# GPU memory target. Nothing it writes is a paper result. The host and
-# The smoke test uses the local GPU.
+# The smoke test uses the local GPU, a dedicated container, and short windows.
 #
 # Env: OUT_DIR (default results/smoke-<UTC-date>-001; a bare name prefixes this
 #      default and selects the next sequence number), SMOKE_LABEL (default
 #      llama3.1-8b-nvfp4; any label in configs/models.yaml that can run single),
 #      SMOKE_GPU_UTIL
 #      (default 0.80), SMOKE_CONCURRENCIES (default "1 4"), PORT (default
-#      8100), SMOKE_VLLM_CONTAINER (default vllm-spark-smoke), PYTHON,
-#      KEEP_WEIGHTS=1 (skip the final purge).
+#      8100), SMOKE_VLLM_CONTAINER (default vllm-spark-smoke), PYTHON.
 #
 # The canary sends one short request, so it cannot catch a model that fails
 # only under load. Stress a suspect checkpoint at the campaign's top load:
@@ -44,7 +41,6 @@ if ! [[ "$SMOKE_CONCURRENCIES" =~ ^[1-9][0-9]*( [1-9][0-9]*)*$ ]]; then
   echo "[smoke] SMOKE_CONCURRENCIES must be space-separated positive integers" >&2
   exit 2
 fi
-KEEP_WEIGHTS="${KEEP_WEIGHTS:-0}"
 if [[ -z "${PYTHON:-}" ]]; then
   PYTHON=python3
   [[ -x "$HERE/.venv/bin/python" ]] && PYTHON="$HERE/.venv/bin/python"
@@ -117,15 +113,10 @@ step() { echo; echo "[smoke] === $* ==="; }
 export MODEL_LABELS="$SMOKE_LABEL" CONCURRENCIES="$SMOKE_CONCURRENCIES"
 export EXPECTED_CONCURRENCIES="$SMOKE_CONCURRENCIES" REPEATS=2
 
-downloaded=0
-step "fetch"
-if [[ "${MODELS_ONDISK:-0}" == "1" ]]; then
-  CHECK_ONLY=1 scripts/predownload.sh single
-elif ! CHECK_ONLY=1 scripts/predownload.sh single >/dev/null 2>&1; then
-  scripts/predownload.sh single
-  downloaded=1
-fi
+step "validate cached snapshot"
+scripts/predownload.sh single
 
+export RUN_JOB_CACHE_READY=1
 step "canary: launch, stream contract, client tokenizer"
 CANARY_ONLY=1 scripts/run_models.sh single
 
@@ -146,11 +137,6 @@ mkdir -p "$CAMPAIGN_FIGURES_DIR/stats"
 "$PYTHON" scripts/compare_campaigns.py --new "$CAMPAIGN_RESULTS_DIR/index.csv" \
   --baseline baselines/pmbs26-tcp/index.csv \
   --md "$CAMPAIGN_FIGURES_DIR/stats/compare_vs_pmbs26_tcp.md" >/dev/null || true
-
-if [[ "$downloaded" == "1" && "$KEEP_WEIGHTS" != "1" ]]; then
-  step "purge the weights this test downloaded"
-  PURGE_WORKER=0 scripts/purge_model_cache.sh
-fi
 
 rows="$(($(wc -l < "$CAMPAIGN_RESULTS_DIR/index.csv") - 1))"
 echo

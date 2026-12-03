@@ -23,7 +23,6 @@ from utils.campaign_output import (
     resolve_campaign_dir,
     resolve_campaign_results_dir,
 )
-from scripts.contracts.source_policy import skip_git_check
 
 from .config import ExperimentConfig
 from .workload import Workload
@@ -49,7 +48,6 @@ from .provenance import (
     deployment_fingerprint,
     deployment_state,
     experiment_fingerprint as _experiment_fingerprint,
-    git_commit as _git_commit,
     sha256_json as _sha256_json,
     source_fingerprint as _source_fingerprint,
 )
@@ -179,7 +177,7 @@ def _load_tokenizer(cfg: ExperimentConfig) -> object | None:
         return None
     os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
     from transformers import AutoTokenizer
-    kwargs = {"trust_remote_code": cfg.trust_remote_code}
+    kwargs: dict[str, bool | str] = {"trust_remote_code": cfg.trust_remote_code, "local_files_only": True}
     if cfg.tokenizer_revision:
         kwargs["revision"] = cfg.tokenizer_revision
     return AutoTokenizer.from_pretrained(cfg.tokenizer, **kwargs)
@@ -234,11 +232,10 @@ def main() -> None:
     ap.add_argument("--server-log", help="path to a captured vLLM stdout log for "
                     "exact capacity figures (max concurrency, gpu blocks)")
     ap.add_argument("--collect-hf-metadata", action="store_true", default=None,
-                    help="query Hugging Face for model config/checkpoint metadata "
-                    "when server logs do not provide capacity facts")
+                    help="estimate checkpoint and KV sizes from the local model snapshot")
     ap.add_argument("--no-hf-metadata", action="store_false",
                     dest="collect_hf_metadata",
-                    help="skip Hugging Face metadata lookups after measurement")
+                    help="omit local snapshot size estimates")
     ap.add_argument("--model", help="served model name; overrides config and auto-resolve")
     ap.add_argument("--model-revision", help="pinned Hugging Face model commit")
     ap.add_argument("--tokenizer", help="HF tokenizer id or path; empty string disables")
@@ -376,7 +373,6 @@ def main() -> None:
         },
     )
     harness_source_sha256 = _source_fingerprint()
-    harness_git_commit = _git_commit()
 
     cfg.model = _resolve_model(cfg)
     if (not cfg.tokenizer_revision and cfg.model_revision
@@ -485,7 +481,7 @@ def main() -> None:
     # are retried and must still match the launch-time deployment fingerprint.
     info = collect_deployment_info(
         cfg.base_url, cfg.model, cfg.server_log,
-        compute_from_hf=cfg.collect_hf_metadata,
+        compute_from_hf=cfg.collect_hf_metadata, revision=cfg.model_revision or None,
         trust_remote_code=cfg.trust_remote_code,
     )
     actual_deployment_fingerprint = deployment_fingerprint(
@@ -535,8 +531,8 @@ def main() -> None:
     summary["harness_source_sha256"] = harness_source_sha256
     summary["client_environment_sha256"] = client_environment_sha256
     summary["client_environment"] = captured_client_environment
-    summary["harness_git_commit"] = harness_git_commit
-    summary["git_checks_skipped"] = skip_git_check()
+    summary["harness_git_commit"] = None
+    summary["git_checks_skipped"] = True
     summary["serving_fingerprint"] = cfg.serving_fingerprint
     summary["deployment_fingerprint"] = actual_deployment_fingerprint
     summary["repeat_id"] = cfg.repeat_id

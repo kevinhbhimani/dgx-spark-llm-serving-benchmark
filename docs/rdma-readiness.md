@@ -1,7 +1,7 @@
 # RDMA paper campaign readiness
 
 A passing software plan validates the campaign definition. Publication readiness
-also requires a clean committed checkout, an idle Ray cluster, actual RDMA
+also requires matching source fingerprints, an idle Ray cluster, actual RDMA
 channel evidence, and successful hardware measurements.
 
 ## Node scope
@@ -18,11 +18,10 @@ channel evidence, and successful hardware measurements.
 
 ## Software checks
 
-Run on the selected head from the repository root with Python 3.12 or newer.
+Run on the selected head from the repository root with the locked client environment installed from the [offline bundle](../offline/README.md).
 ```bash
 source .venv/bin/activate
 export PYTHONNOUSERSITE=1
-python -m pip install -r requirements.lock
 python scripts/check_environment.py
 python -m unittest discover -s tests -v
 python -m compileall -q bench plotting scripts
@@ -35,16 +34,15 @@ The default plan has 16 checkpoints, 44 model/configuration pairs, 132 server
 launches, and 792 measurement windows at concurrencies 1 4 8 16 32 64. Each
 scheduled phase has a 750-second minimum: 120 seconds of warmup, 600 seconds
 of measurement, and 30 seconds of cooldown. The total is 165 sequential
-hours before extensions, canaries, downloads, and model startup.
+hours before extensions, canaries, cache mirroring, and model startup.
 Use a fresh output directory after changing
 the experiment, dependencies, harness, material serving policy, or `GPU_UTIL`
 target. The campaign GPU-memory target defaults to `0.80`. Set `GPU_UTIL` on
 the selected head to override it; planning, validation, memory preflight, and
 serving launches use the resolved value. Keep that value unchanged when resuming.
 
-Review and commit the source/configuration changes before hardware collection.
-The campaign's source gate rejects uncommitted benchmark changes so each row
-refers to a recoverable commit.
+Keep the source and configuration fixed during hardware collection. Each row
+records the benchmark source fingerprint.
 
 ## Cluster compatibility policy
 

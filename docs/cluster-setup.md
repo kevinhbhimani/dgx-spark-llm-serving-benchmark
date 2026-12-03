@@ -6,20 +6,19 @@ Start one Ray head on a DGX Spark and join any workers to its Ray address. Ray r
 
 - Install the GPU driver, Docker Engine, and NVIDIA Container Toolkit. Give the benchmark account Docker daemon access, including access to host networking, host IPC, `IPC_LOCK`, unlimited memlock, and `/dev/infiniband` for RDMA.
 - Configure firmware, IP addresses, routes, and firewall rules for Ray traffic between all cluster hosts. Use a switched network for clusters with more than two hosts. For two directly connected systems, see NVIDIA's [Connect Two Sparks playbook](https://github.com/NVIDIA/dgx-spark-playbooks/tree/main/nvidia/connect-two-sparks).
-- Install Python 3.12 with venv support, Git for source checkouts, and `iproute2` tooling including `rdma` for RDMA runs.
+- Install Python 3.12 with venv support and `iproute2` tooling including `rdma` for RDMA runs.
 - Provide writable cache and output paths. Grant journal access for postmortem diagnostics when site policy permits it.
 
 ## Prepare each node
 
-Use the same source revision, vLLM image, and pinned Ray version on each host. For an offline installation, follow the [offline bundle guide](../offline/README.md). Install the locked client environment on the head.
+Install the same benchmark source and the prebuilt vLLM image with pinned
+Ray on every node. Install the locked client wheels on the head. Follow the
+[offline bundle guide](../offline/README.md).
 
-```bash
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.lock
-PYTHONNOUSERSITE=1 .venv/bin/python scripts/check_environment.py
-```
-
-Each host mounts its own Hugging Face cache. The default path is `$HOME/.cache/huggingface-$UID`. Set `HF_CACHE` in each host's repo-local `.env` to use another writable directory. Only the head needs `HF_TOKEN` to download gated models. Ray transfers the pinned snapshots to workers.
+Each host mounts its own writable cache, defaulting to
+`$HOME/.cache/huggingface-$UID`. To use another path, set `HF_CACHE` to the
+parent of `hub/` in each host's `.env`. Stage the pinned model and tokenizer
+snapshots on the head. Ray mirrors snapshots to the workers.
 
 ## Select the local network
 

@@ -47,7 +47,6 @@ exec python3 "$patch_dir/source_release.py" apply --source="$source_dir"
 BUNDLE_SOURCE_FILES = (SOURCE_ARCHIVE, SOURCE_METADATA, RELEASE_FILENAME, "source_release.py", "install_offline.sh")
 COMMIT_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64}|unknown)")
 HASH_CHUNK_BYTES = 1024 * 1024
-GIT_TIMEOUT_SECONDS = 10
 ENVIRONMENT_CHECK_TIMEOUT_SECONDS = 180
 DEPENDENCY_PATHS = (
     "requirements.txt", "requirements.lock", "offline/Dockerfile.ray",
@@ -409,34 +408,9 @@ def verify_payload(directory: Path, release: Release, stage: Path, baseline: Rel
         raise ValueError("source commit differs from its manifest")
 
 
-def git_source_metadata(root: Path) -> tuple[str, str]:
-    commit = "unknown"
-    worktree_state = "unknown"
-    try:
-        repository = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], cwd=root, text=True,
-            capture_output=True, check=True, timeout=GIT_TIMEOUT_SECONDS,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        repository = ""
-    if (root / ".git").exists() and (not repository or Path(repository).resolve() != root):
-        raise ValueError("cannot validate the source tree's Git metadata")
-    if repository and Path(repository).resolve() == root:
-        commit = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=root, text=True, capture_output=True,
-            check=True, timeout=GIT_TIMEOUT_SECONDS,
-        ).stdout.strip()
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"], cwd=root,
-            text=True, capture_output=True, check=True, timeout=GIT_TIMEOUT_SECONDS,
-        ).stdout
-        worktree_state = "modified" if status else "clean"
-    return commit, worktree_state
-
-
-def write_source_metadata(stage: Path, commit: str, worktree_state: str) -> SourceFile:
+def write_source_metadata(stage: Path) -> SourceFile:
     (stage / SOURCE_METADATA).write_text(
-        f"# Source release metadata\n\n- Commit: {commit}\n- Git working tree: {worktree_state}\n",
+        "# Source release metadata\n\n- Commit: unknown\n- Git working tree: unknown\n",
         encoding="utf-8",
     )
     return SourceFile.inspect(stage, SOURCE_METADATA)
@@ -455,7 +429,6 @@ def source_snapshot(root: Path, output: Path, metadata: Path | None = None) -> N
     if output.exists():
         raise ValueError(f"output path already exists: {output}")
     entries = inventory(root)
-    commit, worktree_state = git_source_metadata(root)
     with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
         stage = Path(temporary)
         for entry in entries:
@@ -463,7 +436,7 @@ def source_snapshot(root: Path, output: Path, metadata: Path | None = None) -> N
         if metadata is not None:
             shutil.copy2(metadata, stage / SOURCE_METADATA)
         else:
-            write_source_metadata(stage, commit, worktree_state)
+            write_source_metadata(stage)
         for entry in entries:
             if SourceFile.inspect(root, entry.path) != entry:
                 raise ValueError(f"source changed while its snapshot was being copied: {entry.path}")
@@ -514,9 +487,6 @@ def build_patch(
     if included_paths:
         if source_entries == tuple(entry for entry in baseline.files if entry.path != SOURCE_METADATA):
             raise ValueError("selected source files match the packaged baseline")
-        commit, worktree_state = "unknown", "unknown"
-    else:
-        commit, worktree_state = git_source_metadata(root)
     output.parent.mkdir(parents=True, exist_ok=True)
     with (
         tempfile.TemporaryDirectory(prefix=".offline-build-", dir=output.parent) as temporary,
@@ -524,7 +494,7 @@ def build_patch(
     ):
         stage = Path(temporary)
         payload = Path(payload_directory)
-        metadata = write_source_metadata(payload, commit, worktree_state)
+        metadata = write_source_metadata(payload)
         entries = tuple(sorted((*source_entries, metadata), key=lambda entry: entry.path))
         changed_dependencies = [
             name for name, checksum in dependency_files(entries).items()
@@ -544,14 +514,14 @@ def build_patch(
         write_archive(payload, changes, stage / SOURCE_ARCHIVE)
         release = Release(
             entries, baseline.dependencies, sha256_file(stage / SOURCE_ARCHIVE), baseline.source_sha256,
-            source_commit=commit, is_delta=True,
+            source_commit=recorded_commit(payload), is_delta=True,
         )
         write_json(stage / RELEASE_FILENAME, release.serialize())
         write_json(stage / "PATCH_INFO.json", {
             "base_source_sha256": baseline.source_sha256,
             "base_commit": baseline.source_commit or "unknown",
             "target_source_sha256": release.source_sha256,
-            "target_commit": commit,
+            "target_commit": "unknown",
             "created_utc": datetime.now(timezone.utc).isoformat(),
         })
         shutil.copy2(Path(__file__), stage / "source_release.py")

@@ -56,13 +56,8 @@ export HF_HUB_CACHE="${HF_CACHE%/}/hub"
 export HF_MODULES_CACHE="${HF_CACHE%/}/modules"
 export HF_CACHE_UID="$(id -u)"
 export HF_CACHE_GID="$(id -g)"
-# Keep Hugging Face downloads in repo-local blobs. The cache-wide Xet blob
-# store creates an extra symlink level that complicates mirroring and cleanup.
+# Match the repo-local blob layout used by cache mirroring.
 export HF_HUB_DISABLE_SHARED_BLOBS=1
-# Use Docker's host-derived resolver by default. An explicit public resolver can
-# be unreachable on managed networks even while the host resolver works, which
-# would make the pinned Ray install fail before the cluster starts. Override
-# this only when the local Docker resolver is known to be broken.
 export CONTAINER_DNS="${CONTAINER_DNS-}"
 
 check_hf_cache_access() {
@@ -77,7 +72,7 @@ check_hf_cache_access() {
 
 check_hf_cache_access_in_image() {
   local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  docker run --rm --user "$HF_CACHE_UID:$HF_CACHE_GID" \
+  docker run --rm --pull=never --network none --user "$HF_CACHE_UID:$HF_CACHE_GID" \
     --entrypoint python3 \
     -v "$HF_CACHE:/hf-cache" \
     -v "$script_dir/cache_access_probe.py:/tmp/cache_access_probe.py:ro" \

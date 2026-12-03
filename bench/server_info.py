@@ -21,7 +21,7 @@ reports ``kv_cache_memory_bytes="None"``), so this module records two sources:
 1. the vLLM startup log, which prints the exact per-worker figures vLLM computed
    (``worker_weight_gb``, ``worker_kv_cache_gb``, ``max_concurrency``), used
    when the launcher tees the server output; and
-2. optional portable estimates from the Hugging Face model config plus the KV
+2. optional portable estimates from the cached Hugging Face model config plus the KV
    cache configuration above (``compute_kv_cache_gb`` / ``compute_weight_gb``).
 
 All network/config lookups are best effort: any field that cannot be resolved is
@@ -29,10 +29,14 @@ left as ``None`` rather than failing the benchmark.
 """
 from __future__ import annotations
 import json
+from pathlib import Path
 import re
 import urllib.request
 
-HF_METADATA_TIMEOUT_S = 10.0
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 
 # ---- HTTP: served model length and KV cache configuration --------------------
@@ -139,27 +143,43 @@ _DTYPE_BYTES = {
 }
 
 
-def _load_hf_config(model_id: str, trust_remote_code: bool = False):
+def _cached_snapshot(model_id: str, revision: str | None) -> Path | None:
+    model_path = Path(model_id)
+    if model_path.is_dir():
+        return model_path
     try:
-        from transformers import AutoConfig
-        return AutoConfig.from_pretrained(model_id,
-                                          trust_remote_code=trust_remote_code)
-    except Exception:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(model_id, revision=revision, local_files_only=True))
+    except (ImportError, OSError, ValueError):
         return None
 
 
-def _kv_dtype_bytes(kv_cache_dtype: str | None, cfg) -> int | None:
+def _load_hf_config(snapshot: Path, trust_remote_code: bool) -> PretrainedConfig | None:
+    try:
+        from transformers import AutoConfig
+
+        return AutoConfig.from_pretrained(
+            snapshot, trust_remote_code=trust_remote_code, local_files_only=True,
+        )
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return None
+
+
+def _kv_dtype_bytes(kv_cache_dtype: str | None, cfg: PretrainedConfig) -> int:
     key = (kv_cache_dtype or "auto").lower()
     b = _DTYPE_BYTES.get(key, None)
     if b is not None:
         return b
     # "auto" (or an unrecognized value): follow the model's stored dtype
     td = str(getattr(cfg, "torch_dtype", "") or "").lower().replace("torch.", "")
-    return _DTYPE_BYTES.get(td, 2)   # default to 2 bytes (bf16/fp16) if unknown
+    return _DTYPE_BYTES.get(td) or 2
 
 
-def compute_kv_cache_gb(model_id, gpu_blocks, block_size, kv_cache_dtype,
-                        trust_remote_code: bool = False) -> float | None:
+def compute_kv_cache_gb(
+    snapshot: Path, gpu_blocks: int | None, block_size: int | None,
+    kv_cache_dtype: str | None, trust_remote_code: bool = False,
+) -> float | None:
     """Full-model KV cache footprint in GiB for the allocated blocks.
 
     KV bytes/token = 2 (K and V) * layers * kv_heads * head_dim * dtype_bytes,
@@ -171,7 +191,7 @@ def compute_kv_cache_gb(model_id, gpu_blocks, block_size, kv_cache_dtype,
     """
     if not gpu_blocks or not block_size:
         return None
-    cfg = _load_hf_config(model_id, trust_remote_code)
+    cfg = _load_hf_config(snapshot, trust_remote_code)
     if cfg is None:
         return None
     n_layers = getattr(cfg, "num_hidden_layers", None)
@@ -187,35 +207,19 @@ def compute_kv_cache_gb(model_id, gpu_blocks, block_size, kv_cache_dtype,
     return gpu_blocks * block_size * bytes_per_token / 1024 ** 3
 
 
-def compute_weight_gb(model_id: str,
-                      timeout_s: float = HF_METADATA_TIMEOUT_S) -> float | None:
-    """Full-model weight footprint in GiB from the checkpoint's safetensors sizes.
-
-    Uses the ``total_size`` recorded in a sharded safetensors index when
-    present, otherwise sums the ``.safetensors`` file sizes from the Hub. This
-    is the whole stored checkpoint (per-GPU is roughly this divided by the
-    parallel size); for a model served in a different dtype or quantization it
-    is an approximation, so treat it as indicative. Returns None if the metadata
-    cannot be fetched (offline, gated without a token, etc.).
-    """
+def compute_weight_gb(snapshot: Path) -> float | None:
+    """Estimate the stored safetensors footprint from the cached snapshot."""
     try:
-        from huggingface_hub import hf_hub_download
-        path = hf_hub_download(model_id, "model.safetensors.index.json",
-                               etag_timeout=timeout_s)
-        with open(path) as f:
-            total = json.load(f).get("metadata", {}).get("total_size")
-        if total:
-            return int(total) / 1024 ** 3
-    except Exception:
-        pass
-    try:
-        from huggingface_hub import HfApi
-        info = HfApi().model_info(model_id, files_metadata=True,
-                                  timeout=timeout_s)
-        total = sum(getattr(s, "size", 0) or 0 for s in info.siblings
-                    if s.rfilename.endswith(".safetensors"))
+        index = snapshot / "model.safetensors.index.json"
+        if index.is_file():
+            document = json.loads(index.read_text(encoding="utf-8"))
+            metadata = document.get("metadata") if isinstance(document, dict) else None
+            total = metadata.get("total_size") if isinstance(metadata, dict) else None
+            if isinstance(total, int) and total > 0:
+                return total / 1024 ** 3
+        total = sum(weight.stat().st_size for weight in snapshot.glob("*.safetensors"))
         return total / 1024 ** 3 if total else None
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -256,7 +260,8 @@ def parse_server_log(path: str) -> dict:
 
 # ---- top level ---------------------------------------------------------------
 def collect(base_url: str, model: str | None = None, server_log: str = "",
-            compute_from_hf: bool = True, trust_remote_code: bool = False) -> dict:
+            compute_from_hf: bool = True, trust_remote_code: bool = False,
+            *, revision: str | None = None) -> dict:
     """Best-effort snapshot of the served model's capacity and configuration.
 
     Order of precedence for the two memory footprints: an explicit server log
@@ -289,10 +294,11 @@ def collect(base_url: str, model: str | None = None, server_log: str = "",
         info["total_kv_tokens"] = logged["kv_cache_tokens"]
         info["total_kv_tokens_source"] = "vllm_startup_log"
 
-    if compute_from_hf and model:
+    snapshot = _cached_snapshot(model, revision) if compute_from_hf and model else None
+    if snapshot is not None:
         if info.get("kv_cache_gb") is None and not info.get("hybrid_cache"):
             info["kv_cache_gb"] = compute_kv_cache_gb(
-                model, info.get("gpu_blocks"), info.get("block_size"),
+                snapshot, info.get("gpu_blocks"), info.get("block_size"),
                 info.get("kv_cache_dtype"), trust_remote_code)
-        info["weight_gb"] = compute_weight_gb(model)
+        info["weight_gb"] = compute_weight_gb(snapshot)
     return info

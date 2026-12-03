@@ -95,15 +95,13 @@ class SourceReleaseTests(unittest.TestCase):
         self.assertEqual(source_release.installed_files(self.installed), self.baseline.files)
         self.assertFalse((self.installed / "new_script.sh").exists())
 
-    def test_patch_contains_only_changed_contents_and_records_both_commits(self: SourceReleaseTests) -> None:
-        target_commit = "2" * 40
-        with mock.patch.object(source_release, "git_source_metadata", return_value=(target_commit, "modified")):
-            target = self.build_patch()
+    def test_patch_contains_changed_contents_and_preserves_baseline_commit(self: SourceReleaseTests) -> None:
+        target = self.build_patch()
         with tarfile.open(self.patch / source_release.SOURCE_ARCHIVE, "r:gz") as archive:
             self.assertEqual(archive.getnames(), ["commit.md", "config_link", "configs/experiment.yaml", "new_script.sh"])
         metadata = source_release.read_mapping(self.patch / "PATCH_INFO.json")
         self.assertEqual(metadata["base_commit"], self.base_commit)
-        self.assertEqual(metadata["target_commit"], target_commit)
+        self.assertEqual(metadata["target_commit"], "unknown")
         self.assertIn("requirements.lock", {entry.path for entry in target.files})
         self.assertNotIn("obsolete.py", {entry.path for entry in target.files})
 
@@ -480,18 +478,13 @@ class SourceReleaseTests(unittest.TestCase):
             self.assertEqual((Path(temporary) / "configs/cluster.backup.yaml").read_text(), "synthetic: backup\n")
             self.assertFalse((Path(temporary) / "obsolete.py").exists())
 
-    def test_git_backed_snapshot_includes_uncommitted_source(self: SourceReleaseTests) -> None:
+    def test_snapshot_includes_local_source_without_git(self: SourceReleaseTests) -> None:
         (self.source / "obsolete.py").rename(self.source / "moved.py")
         (self.source / "configs/experiment.yaml").unlink()
         (self.source / "configs/cluster.backup.yaml").write_text("synthetic: backup\n", encoding="utf-8")
         (self.source / "requirements.txt").write_text("synthetic: edited\n", encoding="utf-8")
-        commands = [
-            subprocess.CompletedProcess([], 0, str(self.source) + "\n"),
-            subprocess.CompletedProcess([], 0, "1" * 40 + "\n"),
-            subprocess.CompletedProcess([], 0, " D obsolete.py\n?? configs/cluster.backup.yaml\n"),
-        ]
         archive = self.root / "snapshot.tar.gz"
-        with mock.patch.object(source_release.subprocess, "run", side_effect=commands):
+        with mock.patch.object(source_release.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
             source_release.source_snapshot(self.source, archive)
         with tempfile.TemporaryDirectory() as temporary:
             extracted = Path(temporary)
@@ -501,8 +494,8 @@ class SourceReleaseTests(unittest.TestCase):
             self.assertTrue((extracted / "moved.py").exists())
             self.assertFalse((extracted / "obsolete.py").exists())
             self.assertFalse((extracted / "configs/experiment.yaml").exists())
-            self.assertIn("- Git working tree: modified\n", (extracted / "commit.md").read_text())
-            self.assertIn("- Commit: " + "1" * 40, (extracted / "commit.md").read_text())
+            self.assertIn("- Git working tree: unknown\n", (extracted / "commit.md").read_text())
+            self.assertIn("- Commit: unknown", (extracted / "commit.md").read_text())
 
 
 if __name__ == "__main__":

@@ -26,7 +26,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FuncFormatter, NullFormatter
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -36,6 +35,7 @@ from utils.campaign_output import (
     resolve_campaign_output_path,
     resolve_campaign_results_dir,
 )
+from message_sizes import add_message_sizes_argument, select_message_sizes, set_message_size_axis
 from plot_results import save, set_rc
 
 # Okabe-Ito pair (CVD-safe); same hues as the PMBS26 interconnect figure.
@@ -56,13 +56,6 @@ FOOTNOTE_HEIGHT_INCHES: float = 0.12
 TITLE_FONT_SIZE: float = 7.0
 FOOTNOTE_FONT_SIZE: float = 5.0
 REQUIRED = {"bytes", "avg_s"}
-
-
-def _bytes_fmt(value: float, _: int | None) -> str:
-    for unit, div in (("GiB", 2 ** 30), ("MiB", 2 ** 20), ("KiB", 2 ** 10)):
-        if value >= div:
-            return f"{value / div:g} {unit}"
-    return f"{int(value)} B"
 
 
 def _style(transport: str) -> dict[str, str]:
@@ -140,16 +133,11 @@ def fig_interconnect(
     ax.set_xlabel("Message size", fontsize=8)
     ax.axhline(LINE_RATE_GBPS, color="0.35", linestyle=":", linewidth=0.9)
     ax.annotate(f"200 Gb/s line rate ({LINE_RATE_GBPS:.0f} GB/s)",
-                xy=(float(agg["bytes"].min()) * 2, LINE_RATE_GBPS),
-                xytext=(0, -8), textcoords="offset points",
-                fontsize=6.0, color="0.25", va="top")
-    ax.set_xscale("log", base=2)
-    ticks = [2 ** k for k in (3, 7, 11, 15, 19, 23, 27, 30)]
-    ax.set_xticks([t for t in ticks if agg["bytes"].min() <= t <= agg["bytes"].max()])
-    ax.xaxis.set_major_formatter(FuncFormatter(_bytes_fmt))
-    ax.xaxis.set_minor_formatter(NullFormatter())
+                xy=(0.04, LINE_RATE_GBPS), xycoords=("axes fraction", "data"),
+                xytext=(0, 2), textcoords="offset points",
+                fontsize=6.0, color="0.25", va="bottom")
+    set_message_size_axis(ax, agg["bytes"])
     ax.tick_params(labelsize=6.5)
-    plt.setp(ax.get_xticklabels(), rotation=30, ha="right")
     fig.subplots_adjust(
         left=0.2, right=0.98,
         bottom=(content_height * 0.42 + footnote_height) / figure_height,
@@ -204,6 +192,7 @@ def main() -> int:
     ap.add_argument("--serif", action="store_true")
     ap.add_argument("--title", help="node-group caption above the legend")
     ap.add_argument("--footnote", help="hardware annotation below the plot")
+    add_message_sizes_argument(ap)
     args = ap.parse_args()
     campaign_roots = [campaign_root_from_input(directory) for directory in args.dirs]
     args.dirs = [str(resolve_campaign_results_dir(directory))
@@ -211,11 +200,14 @@ def main() -> int:
     args.out = str(resolve_campaign_output_path(
         args.out, args.dirs[0], default_subdir="figs/stats"
     ))
-    set_rc(200, args.serif)
-    df = load(args.dirs)
+    try:
+        df = select_message_sizes(load(args.dirs), args.sizes)
+    except ValueError as error:
+        ap.error(str(error))
     if df.empty:
         print("no allreduce_ray_*.csv found; run scripts/ray_allreduce_bench.sh")
         return 0
+    set_rc(200, args.serif)
     figure_formats = ["png", "pdf"] if args.format == "both" else [args.format]
     fig_interconnect(df, args.out, figure_formats, title=args.title, footnote=args.footnote)
     return 0

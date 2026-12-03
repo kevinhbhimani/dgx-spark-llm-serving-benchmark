@@ -33,9 +33,6 @@
 #                   pp2 deadlocks at startup when its two stages tune different
 #                   kernels (vllm#57197, fixed in 0.32.0). One value for all
 #                   configs keeps single/tp2/pp2 kernel selection comparable.
-#   HF_HUB_OFFLINE  1 (default) serves from the local HF cache. The worker cache
-#                   receives pinned model files from the head-side mirror. Set
-#                   HF_HUB_OFFLINE=0 only after a model is available locally.
 #   SINGLE_CONTAINER  where `single` runs. "standalone" (default) starts its own
 #                   container named $VLLM_CONTAINER, which replaces a running Ray
 #                   head. "ray" execs the TP=1 PP=1 server into the running Ray
@@ -109,14 +106,12 @@ case "$SINGLE_CONTAINER" in standalone|ray) ;; *)
   exit 1 ;;
 esac
 
-# Serve from the local HF cache by default; the worker node cannot reach
-# huggingface.co, so online metadata lookups only add slow, failing retries.
-HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 hf_cache_env=( -e HF_HOME=/hf-cache -e HF_HUB_CACHE=/hf-cache/hub
   -e HF_MODULES_CACHE=/hf-cache/modules
   -e HF_HUB_DISABLE_SHARED_BLOBS="$HF_HUB_DISABLE_SHARED_BLOBS" )
 hf_offline_env=( -e HF_HUB_OFFLINE="$HF_HUB_OFFLINE"
-  -e TRANSFORMERS_OFFLINE="$HF_HUB_OFFLINE" )
+  -e TRANSFORMERS_OFFLINE="$TRANSFORMERS_OFFLINE" -e HF_HUB_DISABLE_TELEMETRY=1
+  -e VLLM_NO_USAGE_STATS=1 )
 container_dns_args=()
 if [[ -n "$CONTAINER_DNS" ]]; then
   container_dns_args=( --dns "$CONTAINER_DNS" )
@@ -271,9 +266,9 @@ def validate(repo, revision, require_weights):
             f"{repo}@{revision or 'main'} incomplete: {len(broken)} broken "
             f"link(s), {len(partial)} partial blob(s), missing={missing[:5]}")
 
-def node_check(model, revision, tokenizer, tokenizer_revision):
+def node_check(model: str, revision: str, tokenizer: str, tokenizer_revision: str) -> str:
     validate(model, revision, True)
-    if tokenizer and tokenizer != model:
+    if tokenizer and (tokenizer, tokenizer_revision) != (model, revision):
         validate(tokenizer, tokenizer_revision, False)
     return "ok"
 
@@ -439,9 +434,6 @@ case "$CONFIG" in
       echo "[launch] single node TP=1 PP=1 inside the Ray head container $VLLM_CONTAINER"
       _require_ray_head
       _check_local_memory
-      if [[ "$HF_HUB_OFFLINE" != "1" && -n "${HF_TOKEN:-}" ]]; then
-        hf_offline_env+=( -e HF_TOKEN )
-      fi
       run_server_command docker exec --user "$HF_CACHE_UID:$HF_CACHE_GID" -e HOME=/tmp \
         "${hf_cache_env[@]}" "${hf_offline_env[@]}" \
         -e TORCHINDUCTOR_AUTOGRAD_CACHE="$TORCHINDUCTOR_AUTOGRAD_CACHE" \
@@ -459,18 +451,11 @@ case "$CONFIG" in
         -e NCCL_IB_HCA="$NCCL_IB_HCA" -e NCCL_NET_PLUGIN="$NCCL_NET_PLUGIN"
         -e NCCL_IB_GID_INDEX="$NCCL_IB_GID_INDEX" )
     fi
-    # Production serving is offline against a pinned, preflighted snapshot, so
-    # keep registry credentials out of that container.  Preserve the documented
-    # exploratory online mode, forwarding the variable by name (never its value
-    # in the docker CLI argv) when the user explicitly opts into network access.
-    if [[ "$HF_HUB_OFFLINE" != "1" && -n "${HF_TOKEN:-}" ]]; then
-      run_env+=( -e HF_TOKEN )
-    fi
     # Name the container so a sweep orchestrator can tear it down between models
     # (scripts/run_models.sh). Single mode does not use the Ray container, so
     # reusing $VLLM_CONTAINER here is safe; clear any stale one first.
     docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
-    run_server_command docker run --rm --name "$VLLM_CONTAINER" --user "$HF_CACHE_UID:$HF_CACHE_GID" \
+    run_server_command docker run --rm --pull=never --name "$VLLM_CONTAINER" --user "$HF_CACHE_UID:$HF_CACHE_GID" \
       --gpus all --network host --ipc=host \
       "${container_dns_args[@]}" \
       -e HOME=/tmp -v "$HF_CACHE":/hf-cache \

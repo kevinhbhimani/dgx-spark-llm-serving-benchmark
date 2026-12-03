@@ -18,7 +18,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import audit_nccl_transport  # noqa: E402
 import campaign_schedule  # noqa: E402
 import compare_campaigns  # noqa: E402
-import hf_snapshot_size  # noqa: E402
 import purge_model_cache_container  # noqa: E402
 
 
@@ -255,48 +254,6 @@ class PurgeModelCacheTests(unittest.TestCase):
         self.assertEqual(list(compile_directory.iterdir()), [])
         self.assertEqual({path: path.read_bytes() for path in self.hub.rglob("*")
                           if path.is_file()}, model_files)
-
-
-class SnapshotSizeTests(unittest.TestCase):
-    REVISION = "a" * 40
-
-    def _payload(self):
-        return {
-            "sha": self.REVISION,
-            "siblings": [
-                {"rfilename": "model.safetensors", "size": 1000,
-                 "lfs": {"sha256": "f" * 64, "size": 1000}},
-                {"rfilename": "config.json", "size": 10, "blobId": "b" * 40},
-                {"rfilename": "original/consolidated.pth", "size": 5000},
-                {"rfilename": "metal/model.bin", "size": 7000},
-            ],
-        }
-
-    def test_ignored_duplicates_and_cached_blobs_are_not_reserved(self):
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = (
-            json.dumps(self._payload()).encode())
-        with tempfile.TemporaryDirectory() as tmp:
-            blobs = Path(tmp) / "hub" / "models--org--m" / "blobs"
-            blobs.mkdir(parents=True)
-            (blobs / ("f" * 64)).write_bytes(b"x" * 1000)  # weights complete
-            out = io.StringIO()
-            with mock.patch("urllib.request.urlopen", return_value=response), \
-                    mock.patch("sys.stdout", out):
-                rc = hf_snapshot_size.main([tmp, f"org/m@{self.REVISION}"])
-
-        self.assertEqual(rc, 0)
-        self.assertIn("total_needed_bytes=10", out.getvalue())
-
-    def test_revision_mismatch_fails_before_download(self):
-        payload = self._payload()
-        payload["sha"] = "c" * 40
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
-        with mock.patch("urllib.request.urlopen", return_value=response), \
-                mock.patch("sys.stderr", io.StringIO()), \
-                mock.patch("sys.stdout", io.StringIO()):
-            self.assertEqual(hf_snapshot_size.main(["/x", f"org/m@{self.REVISION}"]), 1)
 
 
 class TransportAuditTests(unittest.TestCase):

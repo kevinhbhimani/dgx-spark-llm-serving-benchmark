@@ -57,6 +57,8 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
                 index = node_addresses.index(address)
                 with mock.patch.dict(os.environ, {
                     "NCCL_IB_DISABLE": container_modes[index],
+                    "HF_HUB_OFFLINE": "1",
+                    "TRANSFORMERS_OFFLINE": "1",
                     "NCCL_SOCKET_IFNAME": f"cx{index}",
                     "GLOO_SOCKET_IFNAME": f"cx{index}",
                     "BENCH_VLLM_IMAGE": images[index],
@@ -244,6 +246,11 @@ class ClusterRuntimeFingerprintTests(unittest.TestCase):
         for key, value in differences.items():
             with self.subTest(key=key), self.assertRaisesRegex(SystemExit, "mismatch"):
                 self.collect_runtime("0", ("0", "0"), node_facts=({}, {key: value}))
+
+    def test_ray_nodes_require_offline_settings(self) -> None:
+        online_worker = {"runtime_env": {"NCCL_IB_DISABLE": "0", "HF_HUB_OFFLINE": "0"}}
+        with self.assertRaisesRegex(SystemExit, "needs offline Hugging Face settings"):
+            self.collect_runtime("0", ("0", "0"), node_facts=({}, online_worker))
 
     def test_platform_warnings_do_not_hide_dependency_failures(self) -> None:
         diagnostics = io.StringIO()

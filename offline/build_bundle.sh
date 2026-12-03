@@ -191,25 +191,6 @@ if ! grep -Eq "Platforms:.*[[:space:],]${TARGET_PLATFORM}([/,*[:space:]]|$)" <<<
   fi
 fi
 
-SOURCE_COMMIT=unknown
-SOURCE_BRANCH=unknown
-SOURCE_WORKTREE_STATE=unknown
-if command -v git >/dev/null 2>&1 \
-    && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null || printf 'unknown')"
-  SOURCE_BRANCH="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-  if [[ -z "$SOURCE_BRANCH" ]]; then
-    SOURCE_BRANCH="detached HEAD"
-  fi
-  if SOURCE_GIT_STATUS="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all 2>/dev/null)"; then
-    if [[ -z "$SOURCE_GIT_STATUS" ]]; then
-      SOURCE_WORKTREE_STATE=clean
-    else
-      SOURCE_WORKTREE_STATE=modified
-    fi
-  fi
-fi
-
 mkdir -p "$OUTPUT_PARENT"
 STAGING_DIR="$(mktemp -d "$OUTPUT_PARENT/.offline-bundle.XXXXXX")"
 trap 'if [[ -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]]; then rm -rf -- "$STAGING_DIR"; fi' EXIT
@@ -220,10 +201,9 @@ SOURCE_BUNDLED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cat > "$STAGING_DIR/commit.md" <<EOF
 # Bundle source metadata
 
-- Commit: $SOURCE_COMMIT
-- Branch: $SOURCE_BRANCH
+- Commit: unknown
 - Source bundled at (UTC): $SOURCE_BUNDLED_UTC
-- Git working tree: $SOURCE_WORKTREE_STATE
+- Git working tree: unknown
 EOF
 python3 "$HERE/source_release.py" snapshot --source "$REPO_ROOT" \
   --metadata "$STAGING_DIR/commit.md" --output "$STAGING_DIR/$SOURCE_ARCHIVE"

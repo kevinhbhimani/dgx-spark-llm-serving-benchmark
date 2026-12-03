@@ -14,8 +14,8 @@
 #
 # For distributed serving, start a Ray head and join every worker first.
 # this script cycles only the `vllm serve` process between models and leaves the
-# Ray cluster running. Direct invocations acquire the pinned snapshot on the
-# head and mirror it to the workers for distributed serving. run_job.sh acquires once per
+# Ray cluster running. Direct invocations validate the pinned snapshot on the
+# head and mirror it to the workers for distributed serving. run_job.sh prepares the cache once per
 # model group and marks that cache ready for this wrapper. For single it
 # launches and removes a standalone container.
 #
@@ -62,17 +62,6 @@ if [[ "$SINGLE_NODE_ONLY" == "1" && "$CONFIG" != "single" ]]; then
   echo "[models] $CONFIG requires dual-node execution" >&2
   exit 2
 fi
-if [[ "$CONFIG" == "single" ]]; then
-  HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}"
-else
-  HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
-  if [[ "$HF_HUB_OFFLINE" != "1" ]]; then
-    echo "[models] dual-node serving requires HF_HUB_OFFLINE=1 after cache mirroring" >&2
-    exit 1
-  fi
-fi
-export HF_HUB_OFFLINE
-
 SKIP_DONE="${SKIP_DONE:-0}"
 for arg in "${@:2}"; do
   case "$arg" in
@@ -637,9 +626,7 @@ restrict_schedule() {
   printf '%s' "${out[*]}"
 }
 
-# The client loads the pinned tokenizer before the server launch. Single-node
-# launches can acquire tokenizer files online; dual-node launches use the
-# mirrored cache without Hub access.
+# Check that the client can load the pinned tokenizer before launching vLLM.
 client_tokenizer_check() {
   local tokenizer="$1" tokrev="$2" trust="$3"
   check_hf_cache_access
@@ -654,7 +641,7 @@ from transformers import AutoTokenizer
 name, revision, trust = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 try:
     tok = AutoTokenizer.from_pretrained(name, revision=revision or None,
-                                        trust_remote_code=trust)
+                                        trust_remote_code=trust, local_files_only=True)
     ids = tok("tokenizer preflight", add_special_tokens=False)["input_ids"]
 except Exception as exc:
     raise SystemExit(f"[models] client tokenizer preflight failed for {name}: "
@@ -1150,7 +1137,7 @@ run_one() {
     return 1
   fi
   if ! acquire_model_cache "$label"; then
-    echo "[models] failed to acquire the pinned snapshot for $label" >&2
+    echo "[models] failed to validate or mirror the pinned snapshot for $label" >&2
     return 1
   fi
 

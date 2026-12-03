@@ -16,17 +16,16 @@ weights are excluded unless `--include-models` is set.
 | `install_offline.sh` | Installer for each target node |
 | `BUNDLE_INFO` | Image, Ray, platform, Python, and requirements metadata |
 | `SHA256SUMS` | Checksums for bundle files except `SHA256SUMS` itself |
-| `SOURCE_RELEASE.json` | Source commit, file hashes, modes, symlink targets, and dependency artifact identities |
+| `SOURCE_RELEASE.json` | Source file hashes, modes, symlink targets, and dependency artifact identities |
 | `source_release.py` | Source update builder, validator, installer, and rollback command |
-| `commit.md` | Build source commit, branch, timestamp, and working-tree status |
+| `commit.md` | Bundle timestamp and source metadata |
 
 The builder places `install_offline.sh` at the bundle root so it can be run
 after transfer.
 
-The derived image installs the Ray version pinned in
-`scripts/ray-runtime-constraints.txt` and sets `PIP_NO_INDEX=1`. The
-`scripts/start_ray.sh` pip command can use the installed packages and fails if a
-package is missing because the image has no package-index access.
+The derived image contains the Ray version pinned in
+`scripts/ray-runtime-constraints.txt`. Ray startup uses the installed image
+without installing packages.
 
 ## Build
 
@@ -90,16 +89,11 @@ Buildx cache still use storage on the Docker host.
 
 ### Include model weights
 
-Model weights are excluded by default. To prepare a complete cache on a
-networked cluster node, set `HF_CACHE` and download the pinned snapshots:
-
-```bash
-HF_CACHE=/media/external-drive/huggingface scripts/predownload.sh all
-HF_CACHE=/media/external-drive/huggingface CHECK_ONLY=1 scripts/predownload.sh all
-```
-
-The second command checks the snapshots against `configs/models.yaml`. Then
-include that cache in the bundle:
+Model weights are excluded by default. Prepare the pinned snapshots using the
+separate online staging workflow, then copy its complete `hub/` cache. Run
+`HF_CACHE=/media/external-drive/huggingface scripts/predownload.sh all` to
+validate the copied cache against the default model matrix. Include the
+cache in the bundle with the following command.
 
 ```bash
 MODEL_CACHE_DIR=/media/external-drive/huggingface \
@@ -172,7 +166,7 @@ installer activates its own process. An executed installer cannot change the
 invoking terminal's environment.
 
 New bundles register `.offline-release.json` in the installed source directory.
-The receipt records the source commit, source identity, runtime artifact
+The receipt records the source identity, runtime artifact
 identities, and installation time. Registration also caches the packaged source
 under `.offline-release-source/` for subsequent patch validation.
 `.offline-client-environment.json` records the validated client environment.
@@ -279,7 +273,7 @@ it have registered. Stop any installations using that bundle before applying.
 python3 "$PATCH_DIR/source_release.py" apply --bundle /media/external-drive/offline-bundle
 ```
 
-This refreshes the source archive, commit metadata, and checksums in place.
+This refreshes the source archive, release metadata, and checksums in place.
 Future installations use that source release. Apply the same patch again if a
 bundle update is interrupted.
 
@@ -344,92 +338,37 @@ The all-reduce output is written to
 
 ## Run model benchmarks from the local cache
 
-With the image, client dependencies, and pinned model snapshots installed
-locally, the full offline campaign can run from a Git-free bundle:
+Install the serving image and locked client dependencies from the bundle.
+Copy the complete `hub/` cache or install the bundled model cache. Set
+`HF_CACHE` to the directory containing `hub/` on each node before starting Ray.
 
 ```bash
-SKIP_GIT_CHECK=1 MODELS_ONDISK=1 HF_CACHE="/media/$USER/external-drive/huggingface" \
-  scripts/run_job.sh
-```
-
-Disk mode validates the pinned head snapshots locally, mirrors distributed
-model groups to every Ray GPU worker, and retains model snapshots throughout
-canaries and measurements. Set the cache path on each node before starting
-Ray. `MODELS_ONDISK=0` or an unset variable selects JIT acquisition. The
-campaign schedule and measurement methodology are shared by both modes.
-
-`SKIP_GIT_CHECK` accepts `0` or `1` and defaults to `0`. Set it in `.env` or
-export it before running `run_preflight_then_benchmark.sh`, `preflight.sh`,
-`run_job.sh`, `run_models.sh`, `run_all.sh`, or the Python benchmark CLI. Child
-processes inherit the setting. Direct Python commands require an exported
-variable because they do not load `.env` themselves.
-
-```bash
-export SKIP_GIT_CHECK=1
-MODELS_ONDISK=1 scripts/run_preflight_then_benchmark.sh
-```
-
-The exception bypasses repository commit and cleanliness requirements. Source,
-configuration, environment, artifact, and result checks remain active.
-Git-free campaigns use the source fingerprint for resume and canary identity.
-Final verification records `git_checks_skipped=true`; missing Git revisions
-remain blank. Source changes during the campaign fail its final source check.
-
-Model-serving runs require complete pinned snapshots in the Hugging Face cache.
-When the bundle includes `model-cache.tar`, the installer extracts it into
-`HF_CACHE`. Otherwise copy a complete `hub/` cache to each node. For a custom
-cache location, set the same `HF_CACHE` in each node's `.env`.
-
-Load the installed client environment and node settings in each terminal:
-
-```bash
-cd "$HOME/dgx-spark-llm-serving-benchmark"
 source scripts/activate.sh
+HF_CACHE=/media/external-drive/huggingface scripts/predownload.sh all
+HF_CACHE=/media/external-drive/huggingface scripts/run_preflight_then_benchmark.sh
 ```
 
-On each node, validate that its cache contains every pinned snapshot required
-by the run. This command is local-only and does not contact Hugging Face:
+The master preflight also requires the pinned single-node smoke snapshot.
+Distributed runs mirror selected snapshots from the head to every Ray GPU
+worker and retain them. New campaigns use the source fingerprint for resume,
+canary identity, and artifact verification.
+
+Run one placement on the head with the selected Ray cluster active.
 
 ```bash
-CHECK_ONLY=1 scripts/predownload.sh all
+OUT_DIR=results/offline-tp2 scripts/run_models.sh tp2
 ```
 
-`launch_server.sh` defaults to `HF_HUB_OFFLINE=1`. Direct
-`run_models.sh single` defaults to online mode and acquires snapshots before
-launch. Set `RUN_JOB_CACHE_READY=1` to skip that acquisition step and
-`HF_HUB_OFFLINE=1` to keep serving local-only. Run a single-node sweep on the
-head:
-
-```bash
-RUN_JOB_CACHE_READY=1 HF_HUB_OFFLINE=1 \
-  OUT_DIR=results/offline-single scripts/run_models.sh single
-```
-
-For distributed runs, validate the cache on every participating node.
-`RUN_JOB_CACHE_READY=1` skips cache mirroring, so each node needs the complete
-snapshot before launch. Start Ray, then run the sweep on its head.
-
-```bash
-RUN_JOB_CACHE_READY=1 HF_HUB_OFFLINE=1 \
-  OUT_DIR=results/offline-tp2 scripts/run_models.sh tp2
-```
-
-Use `pp2` for two-stage pipeline parallelism. For larger clusters, add labels
-such as `pp3`, `tp4`, or `tp2pp2` to the relevant `configs/models.yaml` entries
-or a file selected with `MODELS_YAML`. A distributed run requires exactly
-TP × PP GPU nodes. Set `CAMPAIGN_CONFIGS` to select those labels in the offline
-campaign. Select `single` for a head-only Ray campaign. The cache preflight
-requires the pinned files on each serving node. The
-`run_job.sh` campaign wrapper requires a clean committed Git checkout unless
-`SKIP_GIT_CHECK=1` is set.
+The four-node matrix is `configs/nodes4-test.yaml` with
+`CAMPAIGN_CONFIGS='tp4 pp4'`. The Ray GPU node count must equal TP × PP.
+The [cluster setup guide](../docs/cluster-setup.md#choose-tensor-and-pipeline-parallelism)
+describes custom placements.
 
 ## Offline troubleshooting
 
-- `weight_gb` or `kv_cache_gb` is blank because model configuration or Hub
-  metadata is unavailable: confirm that the required snapshot is in the local
-  cache and that gated repositories have valid credentials on the networked
-  build host.
+- `weight_gb` or `kv_cache_gb` is blank when the model configuration or weight metadata is unavailable.
+  Confirm that the exact snapshot is in the local cache.
 - `client tokenizer preflight failed`: confirm the pinned tokenizer snapshot is
   complete and that the model entry's `trust_remote_code` setting is correct.
-  Run `CHECK_ONLY=1 scripts/predownload.sh <config>` to validate the local
+  Run `scripts/predownload.sh <config>` to validate the local
   snapshots for one serving configuration.

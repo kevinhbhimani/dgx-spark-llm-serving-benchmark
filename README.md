@@ -4,7 +4,8 @@ This repository contains a client-side benchmarking harness for LLM serving on
 DGX Spark. It drives a vLLM OpenAI-compatible server, measures streaming latency
 and throughput, optionally samples power and vLLM Prometheus metrics, and writes
 CSV/JSON outputs that can be plotted for single-node, dual-node tensor parallel,
-and dual-node pipeline parallel experiments.
+and dual-node pipeline parallel experiments. Benchmark execution uses local
+images, packages, and pinned model snapshots.
 
 The default request path is the vLLM completions endpoint (`/v1/completions`).
 Requests are streaming, greedy requests with `max_tokens == min_tokens`,
@@ -26,16 +27,9 @@ For disconnected installation and model runs, see the
 
 Run these commands from the repository root.
 
-1. Create and activate an isolated Python 3.12-or-newer environment, then
-   install the exact release dependency closure:
-
-```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-export PYTHONNOUSERSITE=1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.lock
-```
+1. Install the [offline bundle](offline/README.md) with the prebuilt serving image
+   and locked client wheels. Set `HF_CACHE` to the parent of the cache's `hub/`
+   directory. Stage the pinned model and tokenizer snapshots before running.
 
 `requirements.txt` lists the direct client dependencies; `requirements.lock`
 is the authoritative, fully pinned transitive environment for final runs.
@@ -86,9 +80,7 @@ Launch preflights reclaim clean Hugging Face file pages without elevated
 access when memory is low and sufficient reclaimable memory is available.
 Host-wide cache flushing is disabled. Remove `DROP_CACHES=1` from existing
 shell environments and `.env` files; entrypoints reject this obsolete option.
-Docker commands require permission to access the Docker daemon. Put `HF_TOKEN`
-in `.env` on the head node for gated models and run `chmod 600 .env` after
-adding the token.
+Docker commands require access to the local Docker daemon.
 
 3. Start a vLLM server. If you are using the included Docker launcher on one
    Spark node, run this in one terminal:
@@ -96,10 +88,7 @@ adding the token.
 ```bash
 export MODEL=Qwen/Qwen3-8B
 export REVISION=b968826d9c46dd6066d109eabc6255188de91218
-# export HF_TOKEN=...    # only needed for gated Hugging Face models
-# HF_HUB_OFFLINE=0 permits this exploratory launch to fetch that exact revision.
-# Full campaigns acquire each pinned model group just before serving it.
-HF_HUB_OFFLINE=0 scripts/launch_server.sh single
+scripts/launch_server.sh single
 ```
 
 The launch command stays in the foreground while vLLM is running. If you already
@@ -111,11 +100,8 @@ The launcher defaults to `--generation-config vllm`, so model-repository
 request settings. Override `GENERATION_CONFIG` only when that difference is
 intentional.
 
-`scripts/run_job.sh` acquires the selected pinned model group immediately before
-its canary or measurement runs. Direct `scripts/run_models.sh` calls acquire
-one selected model before launch. Both use the same head-node acquisition;
-dual-node runs mirror to the worker. `run_job.sh` acquires once per model group
-and applies the campaign's existing purge behavior.
+`scripts/run_job.sh` and `scripts/run_models.sh` validate pinned snapshots
+in the head cache. Distributed launches mirror them to every Ray GPU worker.
 
 4. In another terminal, run a short smoke test:
 
@@ -194,7 +180,7 @@ scripts/
   load_env.sh                 source offline defaults and a repo-local .env for script entrypoints
   connectx_env.sh             shared ConnectX and container settings; loads .env
   verify_connectx.sh          local IPv4 interface and RDMA checks
-  preflight.sh                sequential readiness checks, forced canary, and cache purge
+  preflight.sh                sequential readiness checks and forced canary
   start_ray.sh                start a Ray head, join a worker, or stop the local container
   cluster_runtime_fingerprint.py discover Ray GPU nodes and verify shared runtime settings
   cluster_setup_differences.py save setup differences in a dedicated JSONL log
@@ -207,8 +193,7 @@ scripts/
   run_job.sh                  resumable unattended campaign, one model at a time
   campaign_schedule.py        per-model replicate schedule for run_job.sh
   models_for_config.py        select models.yaml entries for a serving config
-  predownload.sh              acquire pinned snapshots into the head cache
-  hf_snapshot_size.py         exact bytes a pinned snapshot still needs
+  predownload.sh              validate pinned snapshots in the head cache
   mirror_worker_cache.sh      copy pinned snapshots to the worker over Ray
   purge_model_cache.sh            operator entry point; selects repos and manages Docker/Ray
   purge_model_cache_container.py  cache implementation; runs in head container and Ray worker task
@@ -256,17 +241,11 @@ Server-side requirements for the included scripts:
 
 - Docker with NVIDIA GPU runtime support.
 - Permission to run `docker` as the current user.
-- The vLLM container image. The launcher defaults to the immutable NGC
-  `26.09-py3` digest recorded in `scripts/connectx_env.sh`: vLLM 0.29.0, CUDA
-  13.4.1, NCCL 2.31.2, and the HPC-X NCCL RDMA plugin. Keep the image digest
-  fixed within a comparable campaign. The baselines used `26.04-py3` (vLLM
-  0.19.0), which does not support several checkpoints in the current matrix.
-- Ray `RAY_VERSION` (2.56.1, the release vLLM 0.29.0 is tested against),
-  installed into both containers by `scripts/start_ray.sh`; the image does not
-  bundle Ray. `scripts/ray-runtime-constraints.txt` pins its dependencies to
-  the latest complete package snapshot recorded for both nodes. Update the
-  image, Ray version, and constraints together.
-- Hugging Face access for the selected model, usually through `HF_TOKEN`.
+- A locally installed vLLM image. Ray deployments require the pinned Ray
+  version and dependencies baked into the image. Set `VLLM_IMAGE` to the
+  installed image ID or tag. Install image and wheels using the
+  [offline bundle guide](offline/README.md).
+- Pinned model and tokenizer snapshots in the local Hugging Face cache.
 - For dual-node runs: working name resolution or IP configuration for both
   nodes, a ConnectX interface, and matching access to the vLLM image on both
   nodes.
@@ -371,9 +350,8 @@ The main experiment configuration is `configs/experiment.yaml`. Its fields:
 - `server_log`: optional captured vLLM stdout log. When present, the benchmark
   parses deployment facts such as per-worker weight/KV memory and vLLM's logged
   maximum concurrency.
-- `collect_hf_metadata`: when true, query Hugging Face after the measurement for
-  optional full-checkpoint weight/KV estimates. It is false by default so smoke
-  and release runs do not depend on post-measurement network metadata lookups.
+- `collect_hf_metadata`: when true, estimates full-checkpoint weight and KV
+  cache sizes from the pinned local snapshot. The default is false.
 - Campaign output paths are selected with `OUT_DIR`, not in the experiment
   YAML. New benchmark runs without `OUT_DIR` select the next available
   `results/benchmark-<UTC-date>-001` path. Later runs use the next available
@@ -381,7 +359,7 @@ The main experiment configuration is `configs/experiment.yaml`. Its fields:
 - `run_note`: free-form note preserved in the resolved configuration block.
 
 Each full result records methodology `steady-exact-v4`, the YAML and harness
-hashes, the git commit, model/tokenizer revisions, a serving-policy
+hashes, model/tokenizer revisions, a serving-policy
 fingerprint, an experiment fingerprint, and the independent `repeat_id`.
 These fields prevent rows produced by different code, launch settings, or
 measurement definitions from being mistaken for replicates.
@@ -397,7 +375,7 @@ Common script environment variables:
 
 Every script entrypoint sources `scripts/load_env.sh`, which loads a repo-local
 `.env` file if it exists, so these can be saved there instead of exported in
-every shell session. `.env` is ignored by git because it may contain `HF_TOKEN`.
+every shell session.
 Standard dotenv precedence applies: values already exported by the caller,
 such as `export CONCURRENCIES="1"`, and one-shot command assignments win over
 `.env`; `.env` only supplies values the environment did not already set. It is
@@ -435,16 +413,13 @@ export MAXLEN=8704
 # export TOKENIZER=Qwen/Qwen3-8B
 # export TOKENIZER_REVISION="$REVISION"
 # export TRUST_REMOTE_CODE=1
-export VLLM_IMAGE=nvcr.io/nvidia/vllm@sha256:557747337846eecf34486866f3d992383c6f8af869fdb0e365b5093fcaee02c2
+export VLLM_IMAGE=dgx-spark-vllm-ray:2.56.1
 export VLLM_CONTAINER=vllm-spark
-export HF_TOKEN=...
 # Optional HF_CACHE override. The default is "$HOME/.cache/huggingface-$UID".
 # export HF_CACHE="/path/to/writable/huggingface-cache"
 # Optional DNS passed to Docker launch/Ray containers. Unset/empty uses
 # Docker's host-derived resolver, which is the default.
 # export CONTAINER_DNS=8.8.8.8
-# Optional download-only override; defaults to CONTAINER_DNS.
-# export DOWNLOAD_DNS=8.8.8.8
 # NCCL selects RDMA devices automatically when NCCL_IB_HCA is empty.
 # Set NCCL_IB_HCA separately on each host when device names differ.
 # export NCCL_IB_HCA="rocep1s0f0,roceP2p1s0f0"
@@ -469,8 +444,7 @@ export READY_TIMEOUT=1800
 # Seconds of startup with nothing new in the server log but engine heartbeats
 # before run_models.sh declares the launch hung (0 disables).
 # export READY_STALL_TIMEOUT=900
-# Installed into Ray containers by start_ray.sh. Keep it aligned with
-# scripts/ray-runtime-constraints.txt and VLLM_IMAGE.
+# The selected image must contain this pinned Ray version.
 export RAY_VERSION=2.56.1
 # Work around a serialization failure in the pinned PyTorch build's
 # AOTAutograd disk cache while leaving graph compilation itself enabled.
@@ -481,11 +455,7 @@ export PYTHON="$PWD/.venv/bin/python"
 export PYTHONNOUSERSITE=1
 ```
 
-`CONTAINER_DNS` affects container DNS only, not host resolution. Leave it empty
-when Docker's host-derived resolver works; an explicit public resolver may be
-blocked on managed networks. `DOWNLOAD_DNS` is useful when the
-model-acquisition container needs a resolver different from the serving/Ray
-containers.
+`CONTAINER_DNS` sets the resolver for the serving and Ray containers.
 
 Do not put an arbitrary `SERVING_FINGERPRINT` in `.env` to satisfy the full
 config. It must be the SHA-256 hash of the server's actual launch policy;
@@ -618,17 +588,15 @@ select a custom matrix with `MODELS_YAML`. For example, with a matrix that
 contains `tp4` and `pp4`:
 
 ```bash
-MODELS_YAML=/path/to/four-spark-models.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
+MODELS_YAML=configs/nodes4-test.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
   PLAN_ONLY=1 scripts/run_job.sh
 ```
 
 `DROP_CACHES=1` is unsupported. Ray startup performs no host-wide cache flush.
 
-Direct `run_models.sh` launches acquire each selected pinned snapshot on the
-head before launch and mirror it to every worker for distributed configurations. Set `MODEL_LABELS`
-to select a subset for manual launches.
-`run_job.sh` acquires once per model group, mirrors when needed, and applies
-the campaign purge policy.
+Direct `run_models.sh` launches validate each selected pinned snapshot on
+the head and mirror it to every worker for distributed configurations. Set
+`MODEL_LABELS` to select a subset for manual launches.
 
 ```bash
 export MODEL_LABELS="llama3.1-8b"
@@ -793,9 +761,8 @@ the checkpoint.
 
 `run_models.sh` takes one serving config at a time. It selects the models that
 request that config and checks host cache access before loading the pinned
-tokenizer. Single-node launches can download a pinned model revision through
-vLLM. Distributed launches check the pinned snapshot on every serving node before
-starting vLLM. Each path tears down any stale
+tokenizer. All launches use cached revisions. Distributed launches check the
+pinned snapshot on every serving node before starting vLLM. Each path tears down any stale
 server before launch. Readiness requires both the expected `/v1/models` id and a strict
 streaming probe with delta token IDs, matching final usage,
 `finish_reason: length`, and `[DONE]`; an old or merely HTTP-ready server cannot
@@ -869,10 +836,8 @@ SINGLE_NODE_ONLY=1 CAMPAIGN_LABELS='llama3.1-8b qwen3.6-27b' \
 SINGLE_NODE_ONLY=1 CAMPAIGN_CONFIGS=single scripts/run_job.sh
 ```
 
-Solo downloads use the configured local Hugging Face cache and retain online
-Hub access by default. `HF_HUB_OFFLINE=1` requires each selected revision to
-already exist in that cache. Acquisition, serving, and purge use the local
-host only. `PURGE_WORKER=1` is invalid in solo mode.
+Solo validation, serving, and explicit cache maintenance use the local host.
+`PURGE_WORKER=1` is invalid in solo mode.
 
 Solo resume identity includes the local hostname, one-GPU runtime facts,
 standalone serving choice, workload inputs, and selected model/config grid.
@@ -918,12 +883,10 @@ Each campaign invocation also saves a read-only system inventory JSON under
 serving-container software and selected hardware firmware versions for both
 nodes when available.
 
-Finalize and commit the benchmark code and configuration before allocating the
-GPUs. The campaign refuses tracked, staged, or untracked changes under the
-fingerprinted benchmark paths (`bench`, `configs`, `scripts`, `plotting`,
-and the requirements files). Use a fresh output
-directory for methodology `steady-exact-v4`; earlier campaigns live under
-`baselines/` and are never resumed into.
+Keep the benchmark source and configuration fixed during a campaign. The
+runner checks the source fingerprint at startup and finalization. Use a fresh
+output directory after changing source or configuration. Keep older results
+with their recorded source and artifact manifests.
 
 With the locked virtual environment active, run the hardware-free plan first:
 
@@ -937,7 +900,7 @@ The default plan has 16 model groups and 44 model/configuration pairs. Six
 concurrencies and three replicates schedule 132 server launches and 846
 measurement windows. Each scheduled phase has a 750-second minimum: 120 seconds
 of warmup, 600 seconds of measurement, and 30 seconds of cooldown. The total is
-165 hours before automatic extensions, downloads, canaries, and model
+165 hours before automatic extensions, cache mirroring, canaries, and model
 startup. Of the windows, 594 use dual-node configurations. The minimum
 accelerator use is 300 GB10-hours across the participating nodes. Start Ray on
 the YAML-selected head and worker, then run this on the selected head inside
@@ -949,65 +912,30 @@ transport logging:
 scripts/run_job.sh
 ```
 
-The job revalidates the clean commit and locked Python environment, records
-`client_environment.json` and checks Ray membership, the runtime, and GPU
-availability. Distributed campaigns run the cluster-wide all-reduce gate and
-the pairwise interconnect diagnostic with idle GPUs. It then works through
-`configs/models.yaml` one model at a time:
+The job checks the source fingerprint, the locked client environment, the
+local image, and all selected snapshots on the head. Distributed campaigns run
+the live all-reduce gate and interconnect diagnostic before the serving canary.
+Each model group is validated locally and mirrored to Ray GPU workers when
+needed. Snapshot and tokenizer files are retained. Compile-cache cleanup runs
+after each canary group and after each measurement group when the existing
+`PURGE_WEIGHTS=1` option is set.
 
-1. **acquire** the current model group's pinned snapshot on the head with
-   `predownload.sh` for its selected labels, immediately before its canary or
-   measurement runs;
-2. **mirror** the snapshot to each worker cache for distributed runs;
-3. **measure** every config it lists in 3 replicates, rotating the config
-   order between replicates (see below);
-4. **purge** the snapshot and vLLM compile cache from each participating host.
-
-With `MODELS_ONDISK` unset or `0` and the default `PURGE_WEIGHTS=1`, peak
-per-node cache use is the largest selected snapshot, about 163 GB for
-Qwen3-Next 80B BF16. The canary purges each
-group in JIT mode. `PURGE_WEIGHTS=0` retains weights after measurement. In
-dual-node campaigns, single-node launches run inside the Ray head container
-(`SINGLE_CONTAINER=ray`).
-
-Before the first measurement, a **canary pass** acquires each model group on
-the head using the same pinned-snapshot step for single- and dual-node runs,
-mirrors it to the worker when needed, launches it once under every config with
-the strict stream contract and the client tokenizer preflight, and purges it
-again in JIT mode. It collects every failure and stops the job before any
-measurement if one failed. The default pass launches each of the 44 model/configuration pairs
-once. It is skipped automatically after success for the same commit, matrix,
-image, and network policy. `STOP_AFTER_CANARY=1 scripts/run_job.sh` runs the
-canary pass and exits before measurements. Run it after changing the image or
-`models.yaml`.
-`ALLOW_CANARY_FAILURES=1` measures the models that passed.
-
-Set `MODELS_ONDISK=1` to run the same campaign from complete pinned Hugging
-Face snapshots in `HF_CACHE`. The cache root must contain `hub/`, including
-the model and tokenizer revisions listed in `configs/models.yaml`.
+For a four-node launch, stage both Qwen snapshots from
+`configs/nodes4-test.yaml` and the default smoke model
+`nvidia/Llama-3.1-8B-Instruct-NVFP4` from `configs/models.yaml`. Set
+`VLLM_IMAGE` and `HF_CACHE` on every node before starting Ray. Run on the head:
 
 ```bash
-MODELS_ONDISK=1 HF_CACHE="/media/$USER/external-drive/huggingface" \
-  scripts/run_job.sh
+HF_CACHE=/path/to/huggingface-cache \
+MODELS_YAML=configs/nodes4-test.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
+REPEATS=2 CONCURRENCIES='1 4 8 16 32 64' \
+scripts/run_preflight_then_benchmark.sh
 ```
 
-Disk mode forces `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. It checks
-that the serving image is installed locally and validates all selected head
-snapshots before the canary pass. Each model group is checked again before
-use. Missing or incomplete snapshots fail locally without a Hub download.
-Dual-node groups use the existing mirror to copy snapshots to the worker
-over the cluster network. Set `HF_CACHE` in each node's `.env` before starting
-Ray; the worker needs space for its mirrored snapshots.
-
-Disk mode retains model snapshots and disables Hugging Face garbage pruning
-during canary and measurement cleanup, including failure cleanup.
-Compile-cache clearing follows the existing policy: after each canary group,
-and after measurement groups when `PURGE_WEIGHTS=1`. Both modes use the same
-selection, canaries, rotated replicate schedule, workloads, measurement
-checks, resume checks, and finalization. Disk mode records the mode and head
-cache path in campaign identity; use a separate `OUT_DIR` when switching modes
-or paths. The local serving image and locked client dependencies must be
-installed before an offline run. See the [offline bundle guide](offline/README.md).
+The wrapper starts measurement after the smoke test and forced campaign canary
+pass. `STOP_AFTER_CANARY=1 scripts/run_job.sh` runs the campaign canary alone.
+`ALLOW_CANARY_FAILURES=1` permits measurements of passing placements when
+running `scripts/run_job.sh` directly.
 
 A paper point is published only with zero failed requests, at least 20
 successful requests, complete required power coverage, and complete unambiguous
@@ -1015,27 +943,21 @@ vLLM metric series. Power and metric samplers must also pass a live preflight
 before the long measurement window starts.
 
 Every measurement call uses `--skip-done`, so rerunning the same command fills
-only compatible gaps. A model whose replicates are all complete is skipped
-without being downloaded again. Resume is deliberately strict: if an existing
+only compatible gaps. A model whose replicates are complete is skipped. Resume is deliberately strict: if an existing
 row for the same model/config comes from a different methodology, config,
 source, client environment, or serving policy, the sweep fails before another
 expensive point and tells you to choose a fresh `OUT_DIR`.
 
 Run only one campaign against this physical head/container pair at a time. The
-orchestrators and cache utilities share a host resource lock, so acquisitions,
+orchestrators and cache utilities share a host resource lock, so validation,
 mirrors, purges, and measurements cannot overlap. A competing operation waits
-for the configured lock timeout. Keep the committed source and YAML unchanged
+for the configured lock timeout. Keep the source and YAML unchanged
 until the campaign is complete.
 
-`scripts/predownload.sh` is the pinned-snapshot acquisition command used by
-`run_job.sh` per model group and by direct `run_models.sh` launches per model.
-It uses the same pinned image, cache mount, model ids, and revisions as
-serving. It sizes each pinned revision from the Hub's per-file
-listing (`scripts/hf_snapshot_size.py`), net of blobs already in the cache, and
-exits on an API failure before the first download. `CHECK_ONLY=1` uses Hugging
-Face local-only resolution and fails on a missing or partial snapshot; it never
-substitutes a newer cached revision. `MODEL_LABELS` restricts acquisition,
-mirror, purge, and `run_models.sh` to the listed labels.
+`scripts/predownload.sh all` validates pinned snapshots with networking
+disabled in the serving image. It fails when an exact revision or required
+weight file is missing. `MODEL_LABELS` restricts validation, mirroring, and
+manual model runs to the selected entries.
 
 `run_job.sh` verifies the exact rectangle before plotting and again afterward,
 when it atomically writes the final artifact manifest. To repeat that final
@@ -1065,7 +987,7 @@ the head node: raw telemetry and server logs are not in git (see
 [Raw data and the repository](#raw-data-and-the-repository)).
 
 Campaign knobs for `run_job.sh`: `MODELS_YAML` (default
-`configs/models.yaml`), `MODELS_ONDISK` (`0` or `1`), `OUT_DIR`, `CONCURRENCIES`, `REPEATS`
+`configs/models.yaml`), `HF_CACHE`, `OUT_DIR`, `CONCURRENCIES`, `REPEATS`
 (default 3), `CANARY_FIRST` (`auto`, `0`, `1`), `STOP_AFTER_CANARY`,
 `ALLOW_CANARY_FAILURES`, `PURGE_WEIGHTS`, and the subset selectors
 `CAMPAIGN_LABELS` and `CAMPAIGN_CONFIGS`. The old `FULL_REPEATS`,
@@ -1088,7 +1010,7 @@ engine keeps waiting are deadlocked, not slow.
 `PROBE_TIMEOUT` bounds the two-token streaming canary (default `600`), and
 `CACHE_PREFLIGHT=1` is the default; keep the local revision check enabled for
 full runs. The wrapper also honors launcher and network variables from the
-Configuration section, including `HF_TOKEN`, `HF_CACHE`, `VLLM_IMAGE`,
+Configuration section, including `HF_CACHE`, `VLLM_IMAGE`,
 `VLLM_CONTAINER` and the NCCL transport
 settings. The wrapper clears model-specific launch
 overrides before applying each matrix entry, so an unrelated `QUANT`,
@@ -1481,7 +1403,7 @@ optionally the Hugging Face model config):
   vLLM startup-log facts when `--server-log` is provided. The multi-model
   orchestrator captures and passes this log automatically.
 - `weight_gb`, `kv_cache_gb`: optional full-checkpoint/full-KV estimates from
-  Hugging Face metadata when `collect_hf_metadata: true` or
+  the local Hugging Face snapshot when `collect_hf_metadata: true` or
   `--collect-hf-metadata` is used. These fields describe the checkpoint and
   full-KV estimate. For quantized or repartitioned serving runs, the log-derived
   worker fields describe the launched workers.
@@ -1594,8 +1516,8 @@ log and does not gate a result.
 - `Connection refused` or model resolution fails: confirm vLLM is running and
   `curl http://127.0.0.1:8000/v1/models` works from the benchmark client.
 - A direct `launch_server.sh` dual-node launch reports a missing revision: run
-  `scripts/predownload.sh <config>` while Hub access is available, then mirror
-  the checked snapshot to the worker. `run_models.sh` performs these steps for
+  stage and validate the pinned snapshot with `scripts/predownload.sh <config>`,
+  then mirror the checked snapshot to each worker. `run_models.sh` performs these steps for
   its selected model automatically.
 - `/v1/models` works but the readiness probe fails: inspect the server log and
   try the same two-token streaming completion manually. The benchmark requires
@@ -1643,14 +1565,14 @@ log and does not gate a result.
   dual-node configs if it does not fit on one GB10. The
   orchestrator continues to the next model rather than aborting the whole
   sweep.
-- `weight_gb`/`kv_cache_gb` blank in the index: the model config or Hub metadata
-  could not be fetched, including when a gated repository lacks `HF_TOKEN`.
+- `weight_gb`/`kv_cache_gb` blank in the index: the model config or weights are
+  unavailable in the local snapshot.
   HTTP-derived launch fields such as `gpu_blocks` and `block_size` still
   populate. For a hybrid attention/Mamba cache, `total_kv_tokens` is left blank
   unless vLLM exposes a group-aware token capacity or `server_log` supplies its
   startup value; reporting `gpu_blocks * block_size` there would be wrong.
-- Tokenizer download fails: set `HF_TOKEN`, log in with the Hugging Face CLI, or
-  set `tokenizer` to a local tokenizer path.
+- Tokenizer loading fails: stage the exact tokenizer revision in the local cache
+  or set `tokenizer` to a local tokenizer path.
 - HF cache access fails: check the reported path, effective UID:GID, directory
   owner, and mode. Set `HF_CACHE` in each node's `.env` to a user-owned path
   with enough space. The probe does not change directory ownership.
@@ -1731,10 +1653,6 @@ log and does not gate a result.
   Ray serving worker is still alive on that node. Stop it
   (`docker exec vllm-spark pkill -f 'vllm serve'`) and rerun
   `MODEL_LABELS=... scripts/purge_model_cache.sh`.
-- `predownload` reports too little space: it reserves the exact remaining
-  bytes of the pinned snapshot plus a 10 GiB free-space buffer by default.
-  Set `PREDOWNLOAD_MIN_FREE_GB` to adjust the buffer or point `HF_CACHE` at a
-  larger drive.
 - The cache has shared blobs left from earlier runs: start Ray on both nodes,
   review `DRY_RUN=1 scripts/purge_model_cache.sh`, then run
   `scripts/purge_model_cache.sh` to remove detached revisions, incomplete
