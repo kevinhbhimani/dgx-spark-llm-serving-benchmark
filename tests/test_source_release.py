@@ -105,6 +105,46 @@ class SourceReleaseTests(unittest.TestCase):
         self.assertIn("requirements.lock", {entry.path for entry in target.files})
         self.assertNotIn("obsolete.py", {entry.path for entry in target.files})
 
+    def test_git_provenance_in_patches_applied_without_git(self: SourceReleaseTests) -> None:
+        git = ["git", "-C", str(self.source), "-c", "core.hooksPath=/dev/null"]
+        subprocess.run([*git, "init", "--template="], check=True, capture_output=True, timeout=10)
+        subprocess.run([*git, "add", "--all"], check=True, capture_output=True, timeout=10)
+        subprocess.run(
+            [*git, "-c", "commit.gpgSign=false", "-c", "user.name=Fixture",
+             "-c", "user.email=fixture@example.invalid", "commit", "-m", "Synthetic source fixture"],
+            check=True, capture_output=True, timeout=10,
+        )
+        commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=10).strip()
+        target = self.build_patch()
+        self.assertEqual(target.source_commit, commit)
+        metadata = source_release.read_mapping(self.patch / "PATCH_INFO.json")
+        self.assertEqual(metadata["base_commit"], self.base_commit)
+        self.assertEqual(metadata["target_commit"], commit)
+
+        for action in ("check", "apply", "verify"):
+            result = subprocess.run(
+                [sys.executable, str(self.patch / "source_release.py"), action, "--source", str(self.installed)],
+                env={**os.environ, "PATH": str(self.root / "missing-path")},
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(target.source_sha256, result.stdout)
+        receipt = source_release.Release.read(self.installed / source_release.RECEIPT_FILENAME)
+        self.assertEqual(receipt.source_commit, commit)
+        self.assertEqual(source_release.recorded_commit(self.installed), commit)
+        self.assertIn("- Git working tree: modified\n", (self.installed / "commit.md").read_text(encoding="utf-8"))
+
+        scoped_patch = self.root / "scoped patch"
+        source_release.build_patch(self.source, self.bundle, scoped_patch, ("configs/experiment.yaml",))
+        scoped_metadata = source_release.read_mapping(scoped_patch / "PATCH_INFO.json")
+        self.assertEqual(scoped_metadata["target_commit"], "unknown")
+        scoped_payload = self.root / "scoped payload"
+        scoped_payload.mkdir()
+        source_release.extract_source(scoped_patch / source_release.SOURCE_ARCHIVE, scoped_payload)
+        self.assertEqual(source_release.recorded_commit(scoped_payload), "unknown")
+        self.assertIn(f"- Build checkout commit: {commit}\n",
+                      (scoped_payload / "commit.md").read_text(encoding="utf-8"))
+
     def test_scoped_patch_builds_from_disk_and_applies_in_one_invocation(self: SourceReleaseTests) -> None:
         (self.source / "configs/experiment.yaml").write_text("synthetic: scoped update\n", encoding="utf-8")
         (self.source / "new_script.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")

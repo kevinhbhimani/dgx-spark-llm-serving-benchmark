@@ -197,19 +197,12 @@ trap 'if [[ -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]]; then rm -rf -- "$STAG
 
 echo "[offline] archiving source"
 SOURCE_ARCHIVE=dgx-spark-benchmark-src.tar.gz
-SOURCE_BUNDLED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-cat > "$STAGING_DIR/commit.md" <<EOF
-# Bundle source metadata
-
-- Commit: unknown
-- Source bundled at (UTC): $SOURCE_BUNDLED_UTC
-- Git working tree: unknown
-EOF
-python3 "$HERE/source_release.py" snapshot --source "$REPO_ROOT" \
-  --metadata "$STAGING_DIR/commit.md" --output "$STAGING_DIR/$SOURCE_ARCHIVE"
+python3 "$HERE/source_release.py" snapshot --bundle --source "$REPO_ROOT" \
+  --output "$STAGING_DIR/$SOURCE_ARCHIVE"
 BUILD_SOURCE_DIR="$STAGING_DIR/source"
 mkdir "$BUILD_SOURCE_DIR"
 tar --no-same-owner -xzf "$STAGING_DIR/$SOURCE_ARCHIVE" -C "$BUILD_SOURCE_DIR"
+cp "$BUILD_SOURCE_DIR/commit.md" "$STAGING_DIR/commit.md"
 REQUIREMENTS_FILE="$BUILD_SOURCE_DIR/requirements.lock"
 RAY_CONSTRAINTS="$BUILD_SOURCE_DIR/scripts/ray-runtime-constraints.txt"
 cp "$BUILD_SOURCE_DIR/offline/install_offline.sh" "$STAGING_DIR/install_offline.sh"

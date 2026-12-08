@@ -16,9 +16,9 @@ weights are excluded unless `--include-models` is set.
 | `install_offline.sh` | Installer for each target node |
 | `BUNDLE_INFO` | Image, Ray, platform, Python, and requirements metadata |
 | `SHA256SUMS` | Checksums for bundle files except `SHA256SUMS` itself |
-| `SOURCE_RELEASE.json` | Source file hashes, modes, symlink targets, and dependency artifact identities |
+| `SOURCE_RELEASE.json` | Recorded source commit, file hashes, modes, symlink targets, and dependency artifact identities |
 | `source_release.py` | Source update builder, validator, installer, and rollback command |
-| `commit.md` | Bundle timestamp and source metadata |
+| `commit.md` | Build checkout commit, working-tree state, and bundle timestamp |
 
 The builder places `install_offline.sh` at the bundle root so it can be run
 after transfer.
@@ -166,9 +166,9 @@ installer activates its own process. An executed installer cannot change the
 invoking terminal's environment.
 
 New bundles register `.offline-release.json` in the installed source directory.
-The receipt records the source identity, runtime artifact
-identities, and installation time. Registration also caches the packaged source
-under `.offline-release-source/` for subsequent patch validation.
+The receipt records the source commit, source hash, runtime artifact identities,
+and installation time. Registration also caches the packaged source under
+`.offline-release-source/` for subsequent patch validation.
 `.offline-client-environment.json` records the validated client environment.
 Verification lists local differences from the recorded release.
 
@@ -198,9 +198,12 @@ default. Pass an output path to use another directory. `--base` defaults to
 `offline/offline-bundle/`. Pass a different bundle path or the previous patch
 directory if the nodes already applied that patch. Pass `--include FILE [FILE ...]`
 to limit the patch to exact source paths, including additions and deletions.
-A scoped patch combines the selected working files with the baseline and
-identifies that release by its source hash. `PATCH_INFO.json` records the
-baseline and target identities.
+`PATCH_INFO.json` records the baseline and target source hashes and any known
+commits. For full updates, `target_commit` records the build checkout's `HEAD`.
+A scoped patch combines the selected working files with the baseline. Its
+target commit is `unknown`, and `commit.md` records the build checkout commit
+separately when available. The patch builder computes the delta from the
+baseline and target file inventories.
 
 Copy the update directory to each node. Stop campaigns and serving processes
 before applying updates. Patching an active campaign changes its source
@@ -233,6 +236,11 @@ To preview a patch or recheck an installation separately, use these commands:
 python3 "$PATCH_DIR/source_release.py" check --source "$SRC_DIR"
 python3 "$PATCH_DIR/source_release.py" verify --source "$SRC_DIR"
 ```
+
+Use `commit.md` to review Git provenance on a node. To compare nodes, compare
+the source hashes printed by `verify` and review any local file differences it
+reports. Installation and update validation use packaged release metadata and
+file checksums without requiring Git on the nodes.
 
 `check` validates the release receipt, archive contents, dependency inputs,
 file modes, symlinks, and the staged source's client environment. It lists local

@@ -47,6 +47,7 @@ exec python3 "$patch_dir/source_release.py" apply --source="$source_dir"
 BUNDLE_SOURCE_FILES = (SOURCE_ARCHIVE, SOURCE_METADATA, RELEASE_FILENAME, "source_release.py", "install_offline.sh")
 COMMIT_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64}|unknown)")
 HASH_CHUNK_BYTES = 1024 * 1024
+GIT_QUERY_TIMEOUT_SECONDS = 10
 ENVIRONMENT_CHECK_TIMEOUT_SECONDS = 180
 DEPENDENCY_PATHS = (
     "requirements.txt", "requirements.lock", "offline/Dockerfile.ray",
@@ -408,11 +409,44 @@ def verify_payload(directory: Path, release: Release, stage: Path, baseline: Rel
         raise ValueError("source commit differs from its manifest")
 
 
-def write_source_metadata(stage: Path) -> SourceFile:
-    (stage / SOURCE_METADATA).write_text(
-        "# Source release metadata\n\n- Commit: unknown\n- Git working tree: unknown\n",
-        encoding="utf-8",
-    )
+def git_source_metadata(root: Path) -> tuple[str, str]:
+    if not (root / ".git").exists():
+        return "unknown", "unknown"
+
+    def query_git(*arguments: str) -> bytes | None:
+        try:
+            return subprocess.run(
+                ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *arguments],
+                cwd=root, capture_output=True, check=True, timeout=GIT_QUERY_TIMEOUT_SECONDS,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    git_root = query_git("rev-parse", "--show-toplevel")
+    if not git_root or Path(os.fsdecode(git_root.removesuffix(b"\n"))) != root.resolve():
+        return "unknown", "unknown"
+    commit_output = query_git("rev-parse", "--verify", "HEAD^{commit}")
+    commit = (commit_output or b"").decode("ascii", errors="replace").strip()
+    status = query_git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+    worktree_state = "unknown"
+    if status is not None:
+        worktree_state = "modified" if status else "clean"
+    return commit if COMMIT_PATTERN.fullmatch(commit) else "unknown", worktree_state
+
+
+def write_source_metadata(
+    stage: Path, checkout_commit: str, worktree_state: str, *,
+    bundled_at: str | None = None, is_scoped: bool = False,
+) -> SourceFile:
+    heading = "# Bundle source metadata" if bundled_at is not None else "# Source release metadata"
+    release_commit = "unknown" if is_scoped else checkout_commit
+    lines = [heading, "", f"- Commit: {release_commit}"]
+    if bundled_at is not None:
+        lines.append(f"- Source bundled at (UTC): {bundled_at}")
+    if is_scoped and checkout_commit != "unknown":
+        lines.append(f"- Build checkout commit: {checkout_commit}")
+    lines.append(f"- Git working tree: {worktree_state}")
+    (stage / SOURCE_METADATA).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return SourceFile.inspect(stage, SOURCE_METADATA)
 
 
@@ -425,18 +459,19 @@ def copy_source_file(root: Path, stage: Path, entry: SourceFile) -> None:
         shutil.copy2(destination(root, entry.path), target)
 
 
-def source_snapshot(root: Path, output: Path, metadata: Path | None = None) -> None:
+def source_snapshot(root: Path, output: Path, metadata: Path | None = None, *, is_bundle: bool = False) -> None:
     if output.exists():
         raise ValueError(f"output path already exists: {output}")
     entries = inventory(root)
     with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
         stage = Path(temporary)
-        for entry in entries:
-            copy_source_file(root, stage, entry)
         if metadata is not None:
             shutil.copy2(metadata, stage / SOURCE_METADATA)
         else:
-            write_source_metadata(stage)
+            bundled_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if is_bundle else None
+            write_source_metadata(stage, *git_source_metadata(root), bundled_at=bundled_at)
+        for entry in entries:
+            copy_source_file(root, stage, entry)
         for entry in entries:
             if SourceFile.inspect(root, entry.path) != entry:
                 raise ValueError(f"source changed while its snapshot was being copied: {entry.path}")
@@ -494,7 +529,7 @@ def build_patch(
     ):
         stage = Path(temporary)
         payload = Path(payload_directory)
-        metadata = write_source_metadata(payload)
+        metadata = write_source_metadata(payload, *git_source_metadata(root), is_scoped=bool(included_paths))
         entries = tuple(sorted((*source_entries, metadata), key=lambda entry: entry.path))
         changed_dependencies = [
             name for name, checksum in dependency_files(entries).items()
@@ -521,7 +556,7 @@ def build_patch(
             "base_source_sha256": baseline.source_sha256,
             "base_commit": baseline.source_commit or "unknown",
             "target_source_sha256": release.source_sha256,
-            "target_commit": "unknown",
+            "target_commit": release.source_commit,
             "created_utc": datetime.now(timezone.utc).isoformat(),
         })
         shutil.copy2(Path(__file__), stage / "source_release.py")
@@ -865,7 +900,9 @@ def main() -> int:
     snapshot = commands.add_parser("snapshot")
     snapshot.add_argument("--source", type=Path, required=True)
     snapshot.add_argument("--output", type=Path, required=True)
-    snapshot.add_argument("--metadata", type=Path)
+    snapshot_metadata = snapshot.add_mutually_exclusive_group()
+    snapshot_metadata.add_argument("--metadata", type=Path)
+    snapshot_metadata.add_argument("--bundle", action="store_true", help="include the bundle timestamp")
     record = commands.add_parser("record-bundle")
     record.add_argument("--bundle", type=Path, required=True)
     register = commands.add_parser("register")
@@ -893,7 +930,8 @@ def main() -> int:
             release = bundle_release(arguments.bundle.resolve())
             write_json(arguments.bundle / RELEASE_FILENAME, release.serialize())
         elif arguments.command == "snapshot":
-            source_snapshot(arguments.source.resolve(), arguments.output.resolve(), arguments.metadata)
+            source_snapshot(arguments.source.resolve(), arguments.output.resolve(), arguments.metadata,
+                            is_bundle=arguments.bundle)
         elif arguments.command == "build-patch":
             source = arguments.source.resolve()
             base = arguments.base or source / "offline/offline-bundle"

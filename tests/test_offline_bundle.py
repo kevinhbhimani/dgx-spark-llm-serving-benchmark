@@ -199,6 +199,39 @@ destination = Path(arguments[arguments.index("--dest") + 1])
         bundle_metadata = (self.output_directory / "BUNDLE_INFO").read_text(encoding="utf-8")
         self.assertIn(f"derived_config_digest={config_digest}\n", bundle_metadata)
         self.assertIn(f"derived_manifest_digest={manifest_digest}\n", bundle_metadata)
+        source_metadata = (self.output_directory / "commit.md").read_text(encoding="utf-8")
+        self.assertIn("- Commit: unknown\n", source_metadata)
+        self.assertIn("- Git working tree: unknown\n", source_metadata)
+
+    def test_bundle_records_git_checkout_provenance(self: OfflineBundleTests) -> None:
+        git = ["git", "-C", str(self.repository), "-c", "core.hooksPath=/dev/null"]
+        subprocess.run([*git, "init", "--template="], check=True, capture_output=True, timeout=10)
+        subprocess.run([*git, "add", "--all"], check=True, capture_output=True, timeout=10)
+        subprocess.run(
+            [*git, "-c", "commit.gpgSign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit", "-m", "Synthetic source fixture"],
+            check=True, capture_output=True, timeout=10,
+        )
+        commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=10).strip()
+
+        for worktree_state in ("clean", "modified"):
+            with self.subTest(worktree_state=worktree_state):
+                if worktree_state == "modified":
+                    (self.repository / "untracked.txt").write_text("synthetic source input\n", encoding="utf-8")
+                self.output_directory = self.root / f"bundle-{worktree_state}"
+                result = self._run_builder((str(self.output_directory),))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self._assert_bundle_complete()
+                metadata = (self.output_directory / "commit.md").read_bytes()
+                self.assertIn(f"- Commit: {commit}\n".encode(), metadata)
+                self.assertIn(f"- Git working tree: {worktree_state}\n".encode(), metadata)
+                with tarfile.open(self.output_directory / "dgx-spark-benchmark-src.tar.gz", "r:gz") as archive:
+                    archived_metadata = archive.extractfile("commit.md")
+                    assert archived_metadata is not None
+                    with archived_metadata:
+                        self.assertEqual(archived_metadata.read(), metadata)
+                release = json.loads((self.output_directory / "SOURCE_RELEASE.json").read_text(encoding="utf-8"))
+                self.assertEqual(release["source_commit"], commit)
 
     def test_emulated_build_targets_arm_without_host_execution(self: OfflineBundleTests) -> None:
         result = self._run_builder(("--emulated",), {"DOCKER_TEST_PLATFORM": "linux/x86_64"})
