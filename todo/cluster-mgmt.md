@@ -14,6 +14,10 @@ on the head node, we can obviously just use native bash commands. on the worker 
 
 for sending the bundles, patches, etc to the cluster, we only have access to the head from the dev machine. we can send the packages to /opt/shared, which is a shared dir between all the nodes, so we don't have to redistribute to all the nodes. From the head node, we will be ssh'd in, we can run the cluster script with a different sub-command in order to `build` or `patch`. We also have an external disk that we use, and since the transfer speeds are quicker on the disk than rsync, I would like an option to provide arguments for where to send the package when sending from my dev machine.
 
+## pulling results from the cluster.
+
+We should have a subcommand for pulling results from the cluster to another location. I should be able to run the command and provide either just the source path of the results directory from an experiment and the results will be rsync'd to the directory on my local machine we are currently in, or give a src and dst directory, or we should just be able to sync the results, so pull any directories under the `results` on the cluster head that we don't have locally to our resutls direcotyr, careful to not overwrite anything. 
+
 ## activating docker containers
 
 We will use the ssh commands to activate the docker image and start things up to join the cluster in the command. By default, these commands (`start`, `restart`, `status`, `stop`) should run on all nodes, but we should be able to specify specific nodes to send it to.
