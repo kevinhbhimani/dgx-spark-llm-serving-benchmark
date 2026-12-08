@@ -35,11 +35,14 @@ def load_microbench(name: str) -> ModuleType:
 class TransportEvidenceTests(unittest.TestCase):
     def test_allreduce_main_sweeps_large_payloads_and_checks_one_gibibyte_bandwidth(self) -> None:
         expected_sizes: list[int] = [1 << exponent for exponent in (20, 25, 28, 30, 32, 33, 34, 35)]
-        for one_gibibyte_bandwidth, expected_status in ((20e9, 0), (8e9, 1)):
-            with self.subTest(one_gibibyte_bandwidth=one_gibibyte_bandwidth):
+        for sizes, one_gibibyte_bandwidth, expected_status in (
+            (expected_sizes, 20e9, 0), (expected_sizes, 8e9, 1),
+            ([64, 32], 8e9, 0), ([1 << 30, 32], 8e9, 1),
+        ):
+            with self.subTest(sizes=sizes, one_gibibyte_bandwidth=one_gibibyte_bandwidth):
                 benchmark = load_microbench("ray_allreduce_bench")
                 timings: list[tuple[int, float, float]] = []
-                for size in expected_sizes:
+                for size in sizes:
                     bandwidth = one_gibibyte_bandwidth if size == 1 << 30 else 20e9
                     duration = size / bandwidth
                     timings.append((size, duration, duration))
@@ -57,25 +60,30 @@ class TransportEvidenceTests(unittest.TestCase):
                 ])
                 output = io.StringIO()
                 diagnostics = io.StringIO()
+                arguments = ["ray_allreduce_bench.py", "10.10.10.1 10.10.10.2"]
+                if sizes != expected_sizes:
+                    arguments.extend(["29517", "16", " ".join(map(str, sizes))])
                 with (
-                    mock.patch.object(sys, "argv", [
-                        "ray_allreduce_bench.py", "10.10.10.1 10.10.10.2",
-                    ]),
+                    mock.patch.object(sys, "argv", arguments),
                     mock.patch.dict(os.environ, {"NCCL_IB_DISABLE": "0", "SINGLE_NODE_ONLY": "0"}),
                     mock.patch("sys.stdout", output),
                     mock.patch("sys.stderr", diagnostics),
                 ):
                     self.assertEqual(benchmark.main(), expected_status)
                 published_sizes = [int(row["bytes"]) for row in csv.DictReader(io.StringIO(output.getvalue()))]
-                self.assertEqual(published_sizes, expected_sizes)
-                self.assertEqual(remote_call.call_args.args[5], expected_sizes)
-                self.assertIn("32GiB bus bandwidth", diagnostics.getvalue())
+                self.assertEqual(published_sizes, sizes)
+                self.assertEqual(remote_call.call_args.args[5], sizes)
+                if sizes == expected_sizes:
+                    self.assertIn("32GiB bus bandwidth", diagnostics.getvalue())
+                if 1 << 30 not in sizes:
+                    self.assertIn("acceptance check skipped", diagnostics.getvalue())
 
     def test_interconnect_rejects_rank_missing_largest_payload(self) -> None:
         benchmark = load_microbench("ray_interconnect_bench")
         self.assertEqual(benchmark.SIZES, [1 << exponent for exponent in (20, 25, 28, 30, 32, 33, 34, 35)])
+        sizes = [32, 4096]
         timings: list[tuple[int, float, float]] = [
-            (size, 0.001, 0.001) for size in benchmark.SIZES
+            (size, 0.001, 0.001) for size in sizes
         ]
         benchmark.ray.remote = mock.Mock(
             return_value=mock.Mock(return_value=SimpleNamespace(remote=mock.Mock()))
@@ -84,7 +92,7 @@ class TransportEvidenceTests(unittest.TestCase):
             ("roce", timings, ""), ("roce", timings[:-1], ""),
         ])
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaisesRegex(SystemExit, "incomplete"):
-            benchmark._run("sendrecv", "10.10.10.1", "10.10.10.2", 29518)
+            benchmark._run("sendrecv", "10.10.10.1", "10.10.10.2", 29518, sizes)
 
     def test_workers_initialize_nccl_and_clean_up_channel_logs(self) -> None:
         node_ip = "10.10.10.1"
@@ -969,6 +977,47 @@ class ConnectXPreflightTests(unittest.TestCase):
                 result = self.run_script("interconnect_extra_bench.sh", "--nodes", *selection, **environment)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(self.calls.read_text().splitlines(), calls)
+
+    def test_microbench_wrappers_repeat_custom_sweeps(self) -> None:
+        self.command("docker", '''
+          case "$*" in
+            *'ps --format '*) exit 0;;
+            *'inspect -f '*) echo true;;
+            *'python3 - --mode '*) echo '[resources] worker is idle';;
+            *'python3 - '*) echo '[{"node_ip":"192.0.2.1"},{"node_ip":"192.0.2.2"}]';;
+            *'python3 -u - '*)
+              [[ "${@: -1}" == "4096 32" ]] || exit 99
+              if [[ "$*" == *--require-full-cluster* ]]; then
+                echo 'bytes,avg_s,min_s,algbw_GBps,busbw_GBps'
+                printf '%s,0.001,0.001,1,1\n' 4096 32
+              else
+                echo 'collective,transport,bytes,avg_s,min_s,algbw_GBps,busbw_GBps'
+                for collective in allreduce sendrecv; do
+                  for size in 4096 32; do
+                    printf '%s,roce,%s,0.001,0.001,1,1\n' "$collective" "$size"
+                  done
+                done
+              fi;;
+            *) exit 99;;
+          esac
+        ''')
+        for script, expected_sizes in (
+            ("ray_allreduce_bench.sh", [4096, 32]),
+            ("interconnect_extra_bench.sh", [4096, 32, 4096, 32]),
+        ):
+            with self.subTest(script=script):
+                out = self.root / script
+                result = self.run_script(
+                    script, "--sizes", "4KiB", "32", "--repeats", "2",
+                    CAMPAIGN_LOCK_FILE=str(self.root / "campaign.lock"), OUT_DIR=str(out),
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                results = sorted((out / "results").glob("*.csv"))
+                self.assertEqual(len(results), 2)
+                for repeat, path in enumerate(results, start=1):
+                    self.assertTrue(path.stem.endswith(f"-r{repeat}of2"))
+                    with path.open(newline="") as handle:
+                        self.assertEqual([int(row["bytes"]) for row in csv.DictReader(handle)], expected_sizes)
 
     def test_failed_microbench_keeps_diagnostics_without_publishing_csv(self):
         self.command("docker", '''case "$*" in

@@ -15,7 +15,7 @@ Prints one CSV row per size:  bytes,avg_s,min_s,algbw_GBps,busbw_GBps
 (busbw equals algbw for all-reduce at world size 2: 2(n-1)/n = 1).
 
 Usage (inside the container):
-    python3 ray_allreduce_bench.py "RANK0_IP RANK1_IP ..." [PORT [MIN_BW]]
+    python3 ray_allreduce_bench.py "RANK0_IP RANK1_IP ..." [PORT [MIN_BW ["BYTES ..."]]]
 """
 from __future__ import annotations
 import math
@@ -28,6 +28,8 @@ import ray
 from ray.exceptions import GetTimeoutError
 
 SIZES: list[int] = [1 << exponent for exponent in (20, 25, 28, 30, 32, 33, 34, 35)]
+GATE_PAYLOAD_BYTES = 1 << 30
+FLOAT32_BYTES = 4
 RANK_SWEEP_TIMEOUT_SECONDS: int = 3600
 
 
@@ -127,7 +129,7 @@ def _worker(
         dev = torch.device("cuda:0")
         results = []
         for size in sizes:
-            n = max(1, size // 4)
+            n = size // FLOAT32_BYTES
             buf = torch.ones(n, dtype=torch.float32, device=dev)
             for _ in range(warmup):
                 dist.all_reduce(buf)
@@ -164,10 +166,10 @@ def main() -> int:
     requires_full_cluster = arguments[:1] == ["--require-full-cluster"]
     if requires_full_cluster:
         arguments = arguments[1:]
-    if not 1 <= len(arguments) <= 3:
+    if not 1 <= len(arguments) <= 4:
         sys.stderr.write(
             "usage: ray_allreduce_bench.py [--require-full-cluster] 'RANK0_IP RANK1_IP ...' "
-            "[PORT [MIN_BW]]\n"
+            '[PORT [MIN_BW ["BYTES ..."]]]\n'
         )
         return 2
     node_ips = arguments[0].split()
@@ -178,6 +180,7 @@ def main() -> int:
     try:
         port = int(arguments[1]) if len(arguments) > 1 else 29517
         min_bw = float(arguments[2]) if len(arguments) > 2 else 16.0
+        sizes = [int(size) for size in arguments[3].split()] if len(arguments) > 3 else SIZES
     except ValueError as exc:
         sys.stderr.write(f"[microbench] invalid numeric argument: {exc}\n")
         return 2
@@ -186,6 +189,10 @@ def main() -> int:
         return 2
     if not math.isfinite(min_bw) or min_bw <= 0:
         sys.stderr.write("[microbench] thresholds must be finite and positive\n")
+        return 2
+    if (not sizes or len(sizes) != len(set(sizes))
+            or any(not 0 < size < 1 << 63 or size % FLOAT32_BYTES for size in sizes)):
+        sys.stderr.write("[microbench] sizes must be unique positive multiples of 4 bytes within int64\n")
         return 2
 
     iters, warmup = 20, 5
@@ -238,7 +245,7 @@ def main() -> int:
         )(_worker)
         remotes.append(
             fn.remote(
-                rank, len(node_ips), head_ip, ip, port, SIZES, iters, warmup
+                rank, len(node_ips), head_ip, ip, port, sizes, iters, warmup
             )
         )
     try:
@@ -257,7 +264,7 @@ def main() -> int:
         sys.stderr.write(f"[microbench] rank {rank} observed NET/{label}\n{evidence}")
     try:
         results = _validated_results(
-            [(label, rows) for label, rows, _ in all_results], SIZES,
+            [(label, rows) for label, rows, _ in all_results], sizes,
             expected_transport, len(node_ips),
         )
     except ValueError as exc:
@@ -265,20 +272,24 @@ def main() -> int:
         return 1
 
     print("bytes,avg_s,min_s,algbw_GBps,busbw_GBps")
-    rows = {}
+    bandwidths: dict[int, float] = {}
     for size, avg, mn in results:
         bw = size / avg / 1e9
         bus_bandwidth = bw * 2 * (len(node_ips) - 1) / len(node_ips)
-        rows[size] = (avg, mn, bus_bandwidth)
+        bandwidths[size] = bus_bandwidth
         print(f"{size},{avg:.6e},{mn:.6e},{bw:.3f},{bus_bandwidth:.3f}")
 
-    bandwidth = rows.get(1 << 30, (math.nan, math.nan, math.nan))[2]
-    largest_bandwidth: float = rows[SIZES[-1]][2]
-    sys.stderr.write(
-        f"[microbench] 1GiB bus bandwidth {bandwidth:.3f} GB/s "
-        f"(minimum {min_bw:.3f} GB/s); "
-        f"32GiB bus bandwidth {largest_bandwidth:.3f} GB/s\n"
-    )
+    largest_size = max(sizes)
+    largest_label = (f"{largest_size // GATE_PAYLOAD_BYTES}GiB"
+                     if largest_size % GATE_PAYLOAD_BYTES == 0 else f"{largest_size} B")
+    if largest_size != GATE_PAYLOAD_BYTES:
+        sys.stderr.write(f"[microbench] {largest_label} bus bandwidth {bandwidths[largest_size]:.3f} GB/s\n")
+    if GATE_PAYLOAD_BYTES not in bandwidths:
+        sys.stderr.write("[microbench] 1GiB acceptance check skipped for the requested payloads\n")
+        return 0
+    bandwidth = bandwidths[GATE_PAYLOAD_BYTES]
+    sys.stderr.write(f"[microbench] 1GiB bus bandwidth {bandwidth:.3f} GB/s "
+                     f"(minimum {min_bw:.3f} GB/s)\n")
     if not math.isfinite(bandwidth) or bandwidth < min_bw:
         sys.stderr.write(
             "[microbench] interconnect acceptance thresholds were not met\n"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from collections.abc import Sequence
 from pathlib import Path
 import re
 import sys
@@ -30,7 +31,8 @@ INTERCONNECT_FIELDS = (
 
 
 def validate_interconnect_csv(
-    path: str | Path, expected_transport: str | None = None
+    path: str | Path, expected_transport: str | None = None,
+    expected_sizes: Sequence[int] = ALLREDUCE_SIZES,
 ) -> None:
     source = Path(path)
     try:
@@ -69,10 +71,10 @@ def validate_interconnect_csv(
     if len(transports) != 1:
         raise CampaignValidationError(f"interconnect artifact {source} must use one verified transport")
     for collective, observed in sizes.items():
-        if tuple(observed) != ALLREDUCE_SIZES:
+        if observed != list(expected_sizes):
             raise CampaignValidationError(
                 f"interconnect artifact {source} must contain {collective} byte sizes "
-                f"{ALLREDUCE_SIZES} exactly once in order"
+                f"{tuple(expected_sizes)} exactly once in order"
             )
 
 
@@ -81,12 +83,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("kind", choices=("allreduce", "interconnect"))
     parser.add_argument("path")
     parser.add_argument("--expected-transport", choices=("roce", "tcp"))
+    parser.add_argument("--sizes", nargs="+", type=int, default=ALLREDUCE_SIZES)
     args = parser.parse_args(argv)
     try:
         if args.kind == "allreduce":
-            validate_allreduce_csv(args.path)
+            validate_allreduce_csv(args.path, args.sizes)
         else:
-            validate_interconnect_csv(args.path, args.expected_transport)
+            validate_interconnect_csv(args.path, args.expected_transport, args.sizes)
     except (CampaignValidationError, OSError) as exc:
         print(f"validate_microbench.py: {exc}", file=sys.stderr)
         return 1

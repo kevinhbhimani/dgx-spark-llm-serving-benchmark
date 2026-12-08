@@ -42,7 +42,7 @@ ping-pong avg_s/min_s are one-way (round-trip halved) and busbw is the
 one-way size/time.
 
 Usage (inside the container):
-    python3 ray_interconnect_bench.py HEAD_IP WORKER_IP [PORT]
+    python3 ray_interconnect_bench.py HEAD_IP WORKER_IP [PORT ["BYTES ..."]]
 """
 from __future__ import annotations
 import math
@@ -55,6 +55,8 @@ import ray
 from ray.exceptions import GetTimeoutError
 
 SIZES: list[int] = [1 << exponent for exponent in (20, 25, 28, 30, 32, 33, 34, 35)]
+FLOAT32_BYTES = 4
+GIBIBYTE_BYTES = 1 << 30
 RANK_SWEEP_TIMEOUT_SECONDS: int = 3600
 ITERS, WARMUP = 20, 5
 
@@ -144,6 +146,7 @@ def _worker(
     expected_ip: str,
     port: int,
     collective: str,
+    sizes: list[int] | None = None,
 ) -> tuple[str, list[tuple[int, float, float]], str]:
     import datetime
     import tempfile
@@ -173,8 +176,8 @@ def _worker(
         cleanup.callback(dist.destroy_process_group)
         dev = torch.device("cuda:0")
         results = []
-        for size in SIZES:
-            n = max(1, size // 4)
+        for size in SIZES if sizes is None else sizes:
+            n = size // FLOAT32_BYTES
             buf = torch.ones(n, dtype=torch.float32, device=dev)
             if collective == "allreduce":
                 for _ in range(WARMUP):
@@ -235,14 +238,16 @@ def _run(
     head_ip: str,
     worker_ip: str,
     port: int,
+    sizes: list[int] | None = None,
 ) -> tuple[str, list[tuple[int, float, float]]]:
+    sizes = SIZES if sizes is None else sizes
     remotes = []
     for rank, ip in enumerate([head_ip, worker_ip]):
         fn = ray.remote(
             num_cpus=0, num_gpus=1, max_calls=1, resources={f"node:{ip}": 0.001}
         )(_worker)
         remotes.append(
-            fn.remote(rank, 2, head_ip, ip, port, collective)
+            fn.remote(rank, 2, head_ip, ip, port, collective, sizes)
         )
     try:
         all_results = ray.get(remotes, timeout=RANK_SWEEP_TIMEOUT_SECONDS)
@@ -256,7 +261,7 @@ def _run(
         raise
     for rank, (label, rank_results, evidence) in enumerate(all_results):
         sys.stderr.write(f"[microbench] {collective} rank {rank} observed {label}\n{evidence}")
-        if [row[0] for row in rank_results] != SIZES:
+        if [row[0] for row in rank_results] != sizes:
             raise SystemExit(
                 f"[microbench] a rank returned an incomplete {collective} sweep")
         if any(not (math.isfinite(avg) and math.isfinite(minimum)
@@ -277,18 +282,23 @@ def main() -> int:
             "[microbench] interconnect benchmarking requires dual-node execution\n"
         )
         return 2
-    if not 3 <= len(sys.argv) <= 4:
+    if not 3 <= len(sys.argv) <= 5:
         sys.stderr.write(
-            "usage: ray_interconnect_bench.py HEAD_IP WORKER_IP [PORT]\n")
+            'usage: ray_interconnect_bench.py HEAD_IP WORKER_IP [PORT ["BYTES ..."]]\n')
         return 2
     head_ip, worker_ip = sys.argv[1:3]
     try:
         port = int(sys.argv[3]) if len(sys.argv) > 3 else 29518
+        sizes = [int(size) for size in sys.argv[4].split()] if len(sys.argv) > 4 else SIZES
     except ValueError as exc:
-        sys.stderr.write(f"[microbench] invalid PORT: {exc}\n")
+        sys.stderr.write(f"[microbench] invalid numeric argument: {exc}\n")
         return 2
     if not 1 <= port <= 65535:
         sys.stderr.write("[microbench] PORT must be in [1, 65535]\n")
+        return 2
+    if (not sizes or len(sizes) != len(set(sizes))
+            or any(not 0 < size < 1 << 63 or size % FLOAT32_BYTES for size in sizes)):
+        sys.stderr.write("[microbench] sizes must be unique positive multiples of 4 bytes within int64\n")
         return 2
 
     ray.init(address="auto", log_to_driver=True)
@@ -330,19 +340,16 @@ def main() -> int:
     transport_seen = None
     for collective in ("allreduce", "sendrecv"):
         transport, results = _run(
-            collective, head_ip, worker_ip, port
+            collective, head_ip, worker_ip, port, sizes
         )
         transport_seen = transport
+        reported_sizes = {max(sizes), GIBIBYTE_BYTES}
         for size, avg, mn in results:
             bw = size / avg / 1e9
             print(f"{collective},{transport},{size},{avg:.6e},{mn:.6e},"
                   f"{bw:.3f},{bw:.3f}")
-        bw1g = next((sz / avg for sz, avg, _ in results if sz == 1 << 30),
-                    math.nan) / 1e9
-        largest_bandwidth: float = results[-1][0] / results[-1][1] / 1e9
-        sys.stderr.write(
-            f"[microbench] {collective} ({transport}): "
-            f"1GiB {bw1g:.2f} GB/s, 32GiB {largest_bandwidth:.2f} GB/s\n")
+            if size in reported_sizes:
+                sys.stderr.write(f"[microbench] {collective} ({transport}): {size} B {bw:.2f} GB/s\n")
     sys.stderr.write(
         f"[microbench] transport measured: {transport_seen}. To compare, "
         "restart Ray on BOTH nodes under a different NCCL_IB_DISABLE / "

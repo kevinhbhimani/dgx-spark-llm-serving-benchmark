@@ -40,7 +40,8 @@
 # Resume. Each launch runs only missing replicate and concurrency points.
 # Source or experiment changes require a fresh OUT_DIR.
 #
-# Knobs (env): MODELS_YAML (default configs/models.yaml), OUT_DIR (bare prefix
+# Knobs (env): MODELS_YAML (default configs/models.yaml), CONFIG_YAML (default
+#   configs/experiment.yaml), OUT_DIR (bare prefix
 #   or complete path), CAMPAIGN_NAME
 #   (prefix when OUT_DIR is unset), GPU_UTIL (default 0.80, overrides the shared
 #   gpu_util_default for planning, validation, and serving), CONCURRENCIES,
@@ -79,11 +80,8 @@ if [[ "$SINGLE_NODE_ONLY" == "1" && "${PURGE_WORKER:-0}" == "1" ]]; then
   exit 2
 fi
 
-# The unattended paper campaign fixes the experiment and serving policy.
-# MODELS_YAML selects the model matrix for this run and defaults to the shipped
-# matrix.
 export MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
-export CONFIG_YAML="configs/experiment.yaml"
+export CONFIG_YAML="${CONFIG_YAML:-configs/experiment.yaml}"
 export POWER_BACKEND=""
 export CANARY_ONLY=0
 export MODEL_LABELS=""
@@ -308,7 +306,7 @@ if value is None:
 print(f"{float(value):g}")' "$MODELS_YAML")"
   echo "[plan] campaign options valid; no hardware operations will be performed"
   echo "[plan] PYTHON=$PYTHON PYTHONNOUSERSITE=$PYTHONNOUSERSITE OUT_DIR=$OUT_DIR"
-  echo "[plan] canonical inputs: MODELS_YAML=$MODELS_YAML CONFIG_YAML=$CONFIG_YAML POWER_BACKEND=<experiment.yaml> MODEL_LABELS=<all> CANARY_ONLY=$CANARY_ONLY"
+  echo "[plan] canonical inputs: MODELS_YAML=$MODELS_YAML CONFIG_YAML=$CONFIG_YAML POWER_BACKEND=<CONFIG_YAML> MODEL_LABELS=<all> CANARY_ONLY=$CANARY_ONLY"
   echo "[plan] selection: labels=$SELECTED_LABELS configs=$SELECTED_CONFIGS excluded=$EXCLUDED_LABELS"
   echo "[plan] Ray GPU nodes required for distributed configs: $RAY_CLUSTER_NODE_COUNT"
   echo "[plan] GPU_UTIL target: $gpu_util_target (default 0.80; override with GPU_UTIL)"

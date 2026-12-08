@@ -1,0 +1,33 @@
+base_url: "http://127.0.0.1:8000"
+endpoint: "/v1/completions"
+use_token_ids: true
+
+buckets:
+  - {input_len: 128, output_len: 128, weight: 1.0}
+  - {input_len: 1024, output_len: 256, weight: 1.0}
+  - {input_len: 4096, output_len: 256, weight: 1.0}
+  - {input_len: 8192, output_len: 512, weight: 0.5}
+seed: 1234
+balanced_workload: true
+
+mode: "closed"
+warmup_s: 60.0
+measure_s: 300.0
+min_window_requests: 20
+window_extension_step_s: 60.0
+max_measure_s: 900.0
+cooldown_s: 15.0
+request_timeout_s: 600.0
+
+ttft_slo_s: 3.0
+itl_slo_s: 0.10
+itl_slo_s2: 0.20
+
+power_backend: "nvidia_smi"
+power_interval_ms: 100
+scrape_vllm_metrics: true
+require_power_data: true
+require_vllm_metrics_data: true
+require_provenance: true
+require_zero_request_failures: true
+min_successful_requests: 20

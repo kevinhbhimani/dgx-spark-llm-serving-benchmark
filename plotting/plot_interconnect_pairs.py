@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Plot pairwise bandwidth and all-reduce latency from interconnect CSVs."""
+"""Plot pairwise bandwidth and latency from interconnect sweeps."""
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
 from pathlib import Path
 import sys
 from typing import Literal
@@ -12,20 +11,23 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.artist import Artist
-import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from message_sizes import add_message_sizes_argument, select_message_sizes, set_message_size_axis
-from plot_interconnect import (
-    FOOTNOTE_FONT_SIZE,
-    INTERCONNECT_FIGURE_WIDTH_INCHES,
-    LINE_RATE_GBPS,
-    load,
+from interconnect_stats import (
+    METRIC_LABELS,
+    PERCENT_PER_UNIT,
+    CurveView,
+    add_run_view_argument,
+    plot_repeat_curves,
+    summarize_measurements,
+    write_repeat_statistics,
 )
+from message_sizes import add_message_sizes_argument, select_message_sizes, set_message_size_axis
+from plot_interconnect import FOOTNOTE_FONT_SIZE, INTERCONNECT_FIGURE_WIDTH_INCHES, LINE_RATE_GBPS, load
 from plot_results import PANEL_H, save, set_rc
 from utils.campaign_output import resolve_campaign_output_path
 
@@ -37,127 +39,134 @@ NODE_LABELS: dict[str, str] = {
 }
 PAIR_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#56B4E9", "#E69F00")
 PAIR_MARKERS = ("o", "s", "^", "D", "v", "P")
-MICROSECONDS_PER_SECOND = 1e6
 DELL_NODE_IP = "10.65.0.132"
-PERCENT_PER_UNIT = 100
-RELATIVE_AXIS_PADDING = 1.1
-ZERO_DEVIATION_LIMIT = 1.0
+AXIS_PADDING = 1.1
+PANELS = {
+    "pairwise_comparison": (("allreduce", "bw", "All-reduce"), ("sendrecv", "bw", "Send/recv")),
+    "pairwise_latency": (("allreduce", "avg_s", "Average"), ("allreduce", "min_s", "Minimum")),
+    "pairwise_sendrecv_latency": (("sendrecv", "avg_s", "Average"), ("sendrecv", "min_s", "Minimum")),
+}
 
 
-def load_pairs(
-    directory: Path, requested_sizes: Sequence[int] | None = None
-) -> dict[str, pd.DataFrame]:
+def load_pairs(directory: Path) -> pd.DataFrame:
     pair_directories = sorted({path.parent for path in directory.rglob("interconnect_extra_*.csv")})
     if not pair_directories:
         raise ValueError(f"no pairwise interconnect CSVs found under {directory}")
-    pairs: dict[str, pd.DataFrame] = {}
-    transports: set[str] = set()
+    frames: list[pd.DataFrame] = []
+    pairs: set[str] = set()
     for pair_directory in pair_directories:
         pair = pair_directory.name
         addresses = pair.split("--")
         if len(addresses) != 2 or addresses[0] == addresses[1]:
             raise ValueError(f"expected an IP--IP pair directory: {pair_directory}")
         if pair in pairs:
-            raise ValueError(f"pair {pair} occurs in multiple directories; select one campaign")
+            raise ValueError(f"pair {pair} occurs in multiple directories. Select one campaign.")
         measurements = load([str(pair_directory)])
-        if "min_s" not in measurements:
-            raise ValueError(f"{pair_directory} lacks min_s")
-        measurements["min_s"] = pd.to_numeric(measurements["min_s"], errors="coerce")
-        numeric = measurements[["bytes", "avg_s", "min_s", "bw"]]
-        if (not np.isfinite(numeric.to_numpy()).all() or (numeric <= 0).any().any()
-                or (measurements["min_s"] > measurements["avg_s"]).any()):
-            raise ValueError(f"{pair_directory} contains invalid timings or bandwidth")
-        try:
-            measurements = select_message_sizes(measurements, requested_sizes)
-        except ValueError as error:
-            raise ValueError(f"{pair_directory}: {error}") from error
-        if set(measurements["collective"]) != {"allreduce", "sendrecv"}:
-            raise ValueError(f"{pair_directory} requires allreduce and sendrecv rows")
-        transports.update(str(value) for value in measurements["transport"].unique())
-        pairs[pair] = measurements.groupby(
-            ["collective", "transport", "bytes"], as_index=False
-        ).agg(avg_s=("avg_s", "mean"), min_s=("min_s", "mean"), bw=("bw", "mean"))
-    if len(transports) != 1:
-        raise ValueError("pair overlays require one transport across all pairs")
+        if set(measurements["collective"]) != {"allreduce", "sendrecv"} or "min_s" not in measurements:
+            raise ValueError(f"{pair_directory} requires allreduce and sendrecv rows with minimum latency")
+        measurements["pair"] = pair
+        frames.append(measurements)
+        pairs.add(pair)
     if len(pairs) > len(PAIR_COLORS):
         raise ValueError("pair overlays support up to six pairs")
-    return pairs
+    measurements = pd.concat(frames, ignore_index=True)
+    if measurements["transport"].nunique() != 1:
+        raise ValueError("pair overlays require one transport across all pairs")
+    return measurements
 
 
 def fig_pair_overlays(
-    pairs: dict[str, pd.DataFrame], out: str, formats: list[str], *,
-    is_latency: bool, is_relative: bool = False, y_scale: Literal["log", "linear"] | None = None,
+    measurements: pd.DataFrame, summary: pd.DataFrame, out: str, formats: list[str],
+    figure_name: str, view: CurveView, *, is_relative: bool, y_scale: Literal["log", "linear"],
 ) -> None:
-    columns = ("avg_s", "min_s") if is_latency else ("bw", "bw")
-    primitives = ("allreduce", "allreduce") if is_latency else ("allreduce", "sendrecv")
-    titles = ("All-reduce: average", "All-reduce: minimum") if is_latency else ("All-reduce", "Send/recv")
-    vertical_scale = MICROSECONDS_PER_SECOND if is_latency else 1.0
-    y_label = "All-reduce latency (µs)" if is_latency else "Bus bandwidth (GB/s)"
-    figure_name = "pairwise_latency" if is_latency else "pairwise_comparison"
-    if is_relative:
-        titles = (("All-reduce latency: average", "All-reduce latency: minimum") if is_latency
-                  else ("All-reduce bandwidth", "Send/recv bandwidth"))
-        y_label = "Deviation from median (%)"
+    panels = PANELS[figure_name]
+    is_bandwidth = figure_name == "pairwise_comparison"
+    quantity = "Bandwidth" if is_bandwidth else "Latency"
+    if view == "variation":
+        y_label = f"{quantity} CV (%)"
+        figure_name += "_cv"
+    elif is_relative:
+        y_label = "Deviation from pair median (%)"
         figure_name += "_relative"
-    elif y_scale == "linear":
-        figure_name += "_linear"
+    else:
+        y_label = METRIC_LABELS["bw"][0] if is_bandwidth else "Latency (µs)"
+        if y_scale == "linear":
+            figure_name += "_linear"
+    if view == "individual":
+        figure_name += "_runs"
+    panel_keys = {(primitive, metric) for primitive, metric, _ in panels}
+    if is_relative:
+        comparable = summary.duplicated(["collective", "metric", "bytes"], keep=False)
+        summary = summary[comparable]
+        available = summary[["collective", "metric"]]
+        if not panel_keys.intersection(available.itertuples(index=False, name=None)):
+            return
     figure, axes = plt.subplots(
         1, 2, figsize=(INTERCONNECT_FIGURE_WIDTH_INCHES * 2, PANEL_H),
         sharey=True, constrained_layout=False,
     )
     minimum_value = float("inf")
     maximum_value = float("-inf")
-    message_sizes: set[int] = set()
-    for axis, primitive, column in zip(axes, primitives, columns, strict=True):
-        panel = pd.concat({
-            pair: measurements.loc[measurements["collective"] == primitive].set_index("bytes")[column]
-            for pair, measurements in pairs.items()
-        }, axis=1).sort_index()
+    pairs = sorted(measurements["pair"].unique())
+    panel_rows = summary[["collective", "metric"]].apply(tuple, axis=1).isin(panel_keys)
+    message_sizes = sorted(summary.loc[panel_rows, "bytes"].unique())
+    for axis, (primitive, metric, title) in zip(axes, panels, strict=True):
+        values = measurements[measurements["collective"] == primitive].copy()
+        panel = summary[(summary["collective"] == primitive) & (summary["metric"] == metric)].copy()
+        scale = METRIC_LABELS[metric][1]
         if is_relative:
-            panel = (panel.div(panel.median(axis=1), axis=0) - 1) * PERCENT_PER_UNIT
-        else:
-            panel = panel * vertical_scale
-        message_sizes.update(panel.index)
-        for index, (pair, pair_values) in enumerate(panel.items()):
-            values = pair_values.dropna()
-            addresses = pair.split("--")
-            label = " ↔ ".join(NODE_LABELS.get(address, address) for address in addresses)
-            minimum_value = min(minimum_value, float(values.min()))
-            maximum_value = max(maximum_value, float(values.max()))
-            axis.plot(values.index, values, color=PAIR_COLORS[index],
-                      marker=PAIR_MARKERS[index], markersize=2.6, linewidth=1.1, label=label)
-    for axis, title in zip(axes, titles, strict=True):
+            medians = panel.groupby("bytes")["mean"].median()
+            values = values[values["bytes"].isin(medians.index)].copy()
+            values[metric] = (values[metric] / values["bytes"].map(medians) - 1) * PERCENT_PER_UNIT
+            for column in ("mean", "minimum", "maximum"):
+                panel[column] = (panel[column] / panel["bytes"].map(medians) - 1) * PERCENT_PER_UNIT
+            scale = 1.0
+        if not panel.empty:
+            minimum_value = min(minimum_value, float(panel["minimum"].min()) * scale)
+            maximum_value = max(maximum_value, float(panel["maximum"].max()) * scale)
+        for index, pair in enumerate(pairs):
+            pair_summary = panel[panel["pair"] == pair]
+            if pair_summary.empty:
+                continue
+            label = " ↔ ".join(NODE_LABELS.get(address, address) for address in pair.split("--"))
+            plot_repeat_curves(
+                axis, values[values["pair"] == pair], pair_summary, metric, view,
+                color=PAIR_COLORS[index], marker=PAIR_MARKERS[index], label=label, scale=scale,
+            )
+        if not is_bandwidth:
+            primitive_name = "All-reduce" if primitive == "allreduce" else "Send/recv"
+            title = f"{primitive_name} {title.lower()}"
         set_message_size_axis(axis, message_sizes)
+        axis.set_xlim(message_sizes[0] / AXIS_PADDING, message_sizes[-1] * AXIS_PADDING)
         axis.tick_params(labelsize=6.5)
-        axis.set_xlim(min(message_sizes) / 1.1, max(message_sizes) * 1.1)
         axis.set_title(title, fontsize=8)
         axis.set_xlabel("Message size", fontsize=8)
         if is_relative:
             axis.axhline(0, color="0.35", linestyle=":", linewidth=0.9)
-            continue
-        axis.set_yscale(y_scale or "log")
-        if not is_latency:
-            axis.axhline(LINE_RATE_GBPS, color="0.35", linestyle=":", linewidth=0.9)
-            axis.annotate("200 Gb/s line rate (25 GB/s)",
-                          xy=(0.04, LINE_RATE_GBPS), xycoords=("axes fraction", "data"),
-                          xytext=(0, 2), textcoords="offset points", fontsize=6, color="0.25", va="bottom")
+        elif view != "variation":
+            axis.set_yscale(y_scale)
+            if is_bandwidth:
+                axis.axhline(LINE_RATE_GBPS, color="0.35", linestyle=":", linewidth=0.9)
+                axis.annotate("200 Gb/s line rate (25 GB/s)",
+                              xy=(0.04, LINE_RATE_GBPS), xycoords=("axes fraction", "data"),
+                              xytext=(0, 2), textcoords="offset points", fontsize=6, color="0.25", va="bottom")
     axes[0].set_ylabel(y_label, fontsize=8)
     if is_relative:
-        largest_deviation = max(abs(minimum_value), abs(maximum_value))
-        limit = largest_deviation * RELATIVE_AXIS_PADDING if largest_deviation else ZERO_DEVIATION_LIMIT
+        limit = max(abs(minimum_value), abs(maximum_value)) * AXIS_PADDING or 1.0
         axes[0].set_ylim(-limit, limit)
-    elif y_scale == "linear":
-        axes[0].set_ylim(bottom=max(0.0, axes[0].get_ylim()[0]))
+    elif view == "variation" or y_scale == "linear":
+        axes[0].set_ylim(bottom=0)
     else:
-        upper_limit = maximum_value if is_latency else max(maximum_value, LINE_RATE_GBPS)
+        upper_limit = max(maximum_value, LINE_RATE_GBPS) if is_bandwidth else maximum_value
         axes[0].set_ylim(minimum_value / 2, upper_limit * 2)
-    handles: list[Artist]
-    handles, labels = axes[0].get_legend_handles_labels()
-    figure.legend(handles, labels, fontsize=5.8, ncol=3, frameon=False,
+    legend: dict[str, Artist] = {}
+    for axis in axes:
+        handles, labels = axis.get_legend_handles_labels()
+        legend.update(zip(labels, handles, strict=True))
+    figure.legend(legend.values(), legend.keys(), fontsize=5.8, ncol=3, frameon=False,
                   loc="upper center", bbox_to_anchor=(0.5, 0.99))
     if any(DELL_NODE_IP in pair.split("--") for pair in pairs):
-        figure.text(0.1, 0.02, "¹ Dell Spark", fontsize=FOOTNOTE_FONT_SIZE,
-                    ha="left", va="bottom")
+        figure.text(0.1, 0.02, "¹ Dell Spark", fontsize=FOOTNOTE_FONT_SIZE, ha="left", va="bottom")
     figure.subplots_adjust(left=0.1, right=0.99, bottom=0.32, top=0.70, wspace=0.12)
     save(figure, figure_name, out, formats)
 
@@ -168,31 +177,46 @@ def main() -> int:
     parser.add_argument("--out", help="output directory (default: campaign/figs/stats)")
     parser.add_argument("--format", choices=("pdf", "png", "both"), default="both")
     parser.add_argument(
-        "--view", choices=("absolute", "relative"), default="absolute",
-        help="relative shows percent deviation from the pair median at each message size",
+        "--view", choices=("all", "absolute", "relative"), default="all",
+        help="plot absolute values, deviation from the pair median, or both (default)",
     )
-    parser.add_argument(
-        "--y-scale", choices=("log", "linear"),
-        help="y-axis scale for absolute overlays (default: log). Relative overlays are linear.",
-    )
+    parser.add_argument("--y-scale", choices=("log", "linear"), help="scale for absolute measurements (default: log)")
     add_message_sizes_argument(parser)
-    args = parser.parse_args()
-    is_relative = args.view == "relative"
-    if is_relative and args.y_scale == "log":
+    add_run_view_argument(parser)
+    arguments = parser.parse_args()
+    if arguments.view == "relative" and arguments.y_scale == "log":
         parser.error("--view relative requires a linear y-axis")
-    directory = args.directory.expanduser().resolve()
-    if not directory.is_dir():
-        parser.error(f"input directory does not exist: {directory}")
-    output = resolve_campaign_output_path(args.out, directory, default_subdir="figs/stats")
+    directory = arguments.directory.expanduser().resolve()
+    output = resolve_campaign_output_path(arguments.out, directory, default_subdir="figs/stats")
     try:
-        pairs = load_pairs(directory, args.sizes)
+        measurements = select_message_sizes(load_pairs(directory), arguments.sizes)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    summary = summarize_measurements(measurements, ["pair", "collective", "transport"])
     set_rc(200, False)
-    formats = ["png", "pdf"] if args.format == "both" else [args.format]
-    for is_latency in (False, True):
-        fig_pair_overlays(pairs, str(output), formats, is_latency=is_latency,
-                          is_relative=is_relative, y_scale=args.y_scale)
+    formats = ["png", "pdf"] if arguments.format == "both" else [arguments.format]
+    views: list[CurveView] = []
+    if arguments.runs in ("all", "mean"):
+        views.append("mean")
+    if arguments.runs in ("all", "individual"):
+        views.append("individual")
+    for figure_name, panels in PANELS.items():
+        for view in views:
+            for is_relative in (False, True):
+                if arguments.view == "all" or (arguments.view == "relative") == is_relative:
+                    fig_pair_overlays(
+                        measurements, summary, str(output), formats, figure_name, view,
+                        is_relative=is_relative, y_scale="linear" if is_relative else arguments.y_scale or "log",
+                    )
+        panel_keys = {(primitive, metric) for primitive, metric, _ in panels}
+        varied = summary.loc[summary["cv_percent"].notna(), ["collective", "metric"]]
+        if arguments.runs == "all" and panel_keys.intersection(varied.itertuples(index=False, name=None)):
+            fig_pair_overlays(
+                measurements, summary, str(output), formats, figure_name, "variation",
+                is_relative=False, y_scale="linear",
+            )
+    if arguments.runs == "all":
+        write_repeat_statistics(measurements, summary, output, "pairwise")
     return 0
 
 

@@ -677,13 +677,27 @@ results and is keyed to the exact cluster runtime and benchmark source:
 scripts/ray_allreduce_bench.sh
 ```
 
-Both interconnect diagnostics measure eight payload sizes per rank:
+Both interconnect diagnostics measure eight payload sizes per rank by default:
 1 MiB, 32 MiB, 256 MiB, 1 GiB, 4 GiB, 8 GiB, 16 GiB, and 32 GiB.
 Each size uses 5 warmup and 20 measured iterations. Each
 collective's rank sweep has a 60-minute driver timeout. The
 send/recv diagnostic measures sequential ping-pong and reports half the
-round-trip time as one-way time. Payloads below 1 MiB and the 8-byte latency
-gate are removed. `ALLREDUCE_MAX_8B_LATENCY_S` no longer applies.
+round-trip time as one-way time. `ALLREDUCE_MAX_8B_LATENCY_S` no longer applies.
+
+Pass a shell array with `--sizes` to set the payloads in sweep order. Values
+are unique positive multiples of 4 bytes. Counts accept bytes or the suffixes
+`B`, `KiB`, `MiB`, and `GiB`. `--repeats` defaults to one. Each repeat starts
+a fresh Ray driver and NCCL processes. It publishes a CSV and retains its own
+raw and NCCL logs. For a pair sweep, all repeats for a pair finish before the
+next pair starts. A failed repeat stops the command and keeps the earlier
+completed CSVs.
+
+```bash
+export OUT_DIR=results/interconnect-variance
+payloads=(4KiB 1MiB 64MiB 1GiB)
+scripts/ray_allreduce_bench.sh --sizes "${payloads[@]}" --repeats 5
+scripts/interconnect_extra_bench.sh --sizes "${payloads[@]}" --repeats 5
+```
 
 NVIDIA's [nccl-tests source](https://github.com/NVIDIA/nccl-tests/blob/master/src/common.cu)
 limits the requested maximum by available device memory. NVIDIA's
@@ -701,14 +715,19 @@ the measured NCCL RDMA plateau of 19.4-23.6 GB/s at 1 GiB on this two-node clust
 (dual-cable ConnectX, 2026-10-12), set ~13% below the lowest healthy run so a
 healthy RDMA link passes while the TCP-socket fallback (2.09 GB/s) and a
 misrouted path fail. The command fails without publishing an artifact if
-the bandwidth threshold is missed. A campaign run over the TCP fallback must
+the bandwidth threshold is missed. Each repeat checks the floor when its sweep
+includes 1 GiB. A custom standalone sweep without 1 GiB skips the floor. A
+campaign run over the TCP fallback must
 set `ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8` explicitly. The threshold is included in
 the artifact fingerprint.
 
 `scripts/interconnect_extra_bench.sh` measures all-reduce and point-to-point
 send/recv between the head and first worker in address order. Each row records
 the observed NCCL transport. `plotting/plot_interconnect.py` draws both
-primitives by transport.
+primitives by transport. `plotting/plot_allreduce_four_nodes.py` accepts
+cluster-wide and subset CSVs and uses the rank count from the matching NCCL
+log. Older cluster-wide CSVs without rank information use the historical
+four-rank assumption, which appears on their figures.
 
 Run both diagnostics against all live Ray GPU nodes, or pass the same list of
 two or more distinct Ray-advertised IPv4 addresses to each command.
@@ -731,6 +750,24 @@ pair sequentially and writes separate CSVs and logs under
 cluster writes `allreduce_subset_*.csv`. The NCCL diagnostic logs record the
 rank addresses. Set the all-reduce acceptance thresholds for the cluster size
 and fabric under test. The defaults were calibrated on two nodes.
+
+The plotters detect payload sizes from the input CSVs. They generate mean
+bandwidth and latency plots with min–max bands, individual sweep plots, and
+coefficient-of-variation plots where at least two measurements are available.
+`plotting/plot_interconnect_pairs.py` also plots deviation from the median of
+the pair means at payloads measured by at least two pairs. Use `--sizes` to
+select measured payloads, `--runs mean` for mean plots only, or `--runs individual`
+for the individual sweep plots. The two transport plotters also accept
+individual CSV paths. Pass inputs measured on the same node group with
+comparable conditions when overlaying transports.
+
+The `*_stats.csv` files report sample counts, means, min–max ranges, sample
+standard deviations, CV percentages, and 95% confidence interval half-widths
+per payload. Bandwidth is in GB/s and latency is in seconds. Spread and interval
+fields are blank for single observations. The transport plotters also report
+Welch intervals for same-payload, same-primitive transport margins with at
+least two observations per transport. The interval calculations use the
+repository's Student-t lookup and normal approximation beyond its table.
 
 ## Benchmarking Multiple Models
 

@@ -3,26 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import re
 from collections.abc import Iterable, Sequence
 
 import pandas as pd
 from matplotlib.axes import Axes
 from matplotlib.ticker import NullFormatter
 
-BYTES_PER_UNIT: dict[str, int] = {"GiB": 2**30, "MiB": 2**20, "KiB": 2**10, "B": 1}
-MESSAGE_SIZE_PATTERN = re.compile(r"([0-9]+)\s*(GiB|MiB|KiB|B)?")
+from utils.message_sizes import BYTES_PER_UNIT, parse_message_size
+
 MAXIMUM_TICK_COUNT = 8
-
-
-def parse_message_size(value: str) -> int:
-    match = MESSAGE_SIZE_PATTERN.fullmatch(value.strip())
-    if match is None:
-        raise argparse.ArgumentTypeError("expected a positive integer byte count or a B, KiB, MiB, or GiB size")
-    amount = int(match[1])
-    if amount == 0:
-        raise argparse.ArgumentTypeError("message size must be positive")
-    return amount * BYTES_PER_UNIT[match[2] or "B"]
 
 
 def add_message_sizes_argument(parser: argparse.ArgumentParser) -> None:

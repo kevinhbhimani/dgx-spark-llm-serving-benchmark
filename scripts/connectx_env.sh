@@ -236,6 +236,61 @@ print(" ".join([nodes[0]["node_ip"], *(node["node_ip"] for node in nodes[1:])]))
   export HEAD_IP RAY_WORKER_IPS
 }
 
+parse_microbench_options() {
+  local -a payload_sizes=()
+  local repeats=""
+  local sizes=""
+  benchmark_node_args=()
+  benchmark_driver_sizes=()
+  benchmark_validator_sizes=()
+  benchmark_fingerprint_options=()
+  while (( $# )); do
+    case "$1" in
+      --sizes)
+        (( ${#payload_sizes[@]} == 0 && $# > 1 )) && [[ "$2" != --* ]] || break
+        shift
+        while (( $# )) && [[ "$1" != --* ]]; do
+          payload_sizes+=("$1")
+          shift
+        done
+        ;;
+      --repeats)
+        [[ -z "$repeats" && "${2:-}" =~ ^[1-9][0-9]{0,9}$ ]] || break
+        (( $2 <= 2147483647 )) || break
+        repeats="$2"
+        shift 2
+        ;;
+      --nodes|--fingerprint-only)
+        (( ${#benchmark_node_args[@]} == 0 )) || break
+        benchmark_node_args+=("$1")
+        if [[ "$1" == --nodes ]]; then
+          shift
+          while (( $# )) && [[ "$1" != --* ]]; do
+            benchmark_node_args+=("$1")
+            shift
+          done
+        else
+          shift
+        fi
+        ;;
+      *) break ;;
+    esac
+  done
+  if (( $# )); then
+    echo "usage: $(basename "$0") [--nodes all | --nodes IP IP [IP ...] | --fingerprint-only] [--sizes SIZE [SIZE ...]] [--repeats COUNT]" >&2
+    return 2
+  fi
+  if (( ${#payload_sizes[@]} )); then
+    sizes="$(python3 "$HERE/../utils/message_sizes.py" "${payload_sizes[@]}")" || return 2
+    benchmark_driver_sizes=("$sizes")
+    read -r -a benchmark_validator_sizes <<<"$sizes"
+    benchmark_validator_sizes=(--sizes "${benchmark_validator_sizes[@]}")
+    benchmark_fingerprint_options+=("sizes=$sizes")
+  fi
+  benchmark_repeats="${repeats:-1}"
+  if (( benchmark_repeats > 1 )); then benchmark_fingerprint_options+=("repeats=$benchmark_repeats"); fi
+}
+
 resolve_benchmark_nodes() {
   local default_nodes="$1" node_ip
   shift

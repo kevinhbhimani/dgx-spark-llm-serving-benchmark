@@ -753,7 +753,9 @@ def _validate_summary(
     return server_log
 
 
-def validate_allreduce_csv(path: str | os.PathLike[str]) -> None:
+def validate_allreduce_csv(
+    path: str | os.PathLike[str], expected_sizes: Sequence[int] = ALLREDUCE_SIZES
+) -> None:
     """Validate one Ray all-reduce CSV against the benchmark artifact schema."""
     source = Path(path)
     _require_nonempty_file(source, "allreduce artifact")
@@ -795,9 +797,9 @@ def validate_allreduce_csv(path: str | os.PathLike[str]) -> None:
                 )
     except CampaignValidationError:
         raise
-    if tuple(sizes) != ALLREDUCE_SIZES:
+    if sizes != list(expected_sizes):
         raise CampaignValidationError(
-            f"allreduce artifact {source} must contain byte sizes {ALLREDUCE_SIZES} "
+            f"allreduce artifact {source} must contain byte sizes {tuple(expected_sizes)} "
             "exactly once in order"
         )
 

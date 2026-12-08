@@ -11,6 +11,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/connectx_env.sh"
 reject_solo_execution "all-reduce benchmarking" || exit 2
+parse_microbench_options "$@" || exit $?
 source "$HERE/../utils/campaign_output.sh"
 campaign_resolve_out_dir
 campaign_reject_existing_implicit_out_dir || exit 1
@@ -48,7 +49,7 @@ if [[ -z "$RAY_WORKER_IPS" ]]; then
   exit 1
 fi
 all_nodes="$HEAD_IP $RAY_WORKER_IPS"
-selected_nodes="$(resolve_benchmark_nodes "$all_nodes" "$@")" || exit $?
+selected_nodes="$(resolve_benchmark_nodes "$all_nodes" "${benchmark_node_args[@]}")" || exit $?
 observed_runtime_sha256="$(printf '%s' "$cluster_runtime_json" | sha256sum | awk '{print $1}')"
 if [[ -n "${CAMPAIGN_RAY_RUNTIME_SHA256:-}" && "$observed_runtime_sha256" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
   echo "[microbench] Ray membership or runtime changed during the campaign" >&2
@@ -66,8 +67,9 @@ if [[ "$selected_nodes" != "$all_nodes" ]]; then
   driver_flags=()
   result_prefix=allreduce_subset
 fi
-ARTIFACT_FINGERPRINT="$(printf '%s\n' "${fingerprint_inputs[@]}" | sha256sum | awk '{print $1}')"
-if [[ "${1:-}" == "--fingerprint-only" ]]; then
+ARTIFACT_FINGERPRINT="$(printf '%s\n' "${fingerprint_inputs[@]}" \
+  "${benchmark_fingerprint_options[@]}" | sha256sum | awk '{print $1}')"
+if [[ "${benchmark_node_args[0]:-}" == "--fingerprint-only" ]]; then
   printf '%s\n' "$ARTIFACT_FINGERPRINT"
   exit 0
 fi
@@ -75,30 +77,34 @@ fi
 wait_for_resources_idle required || exit 1
 
 mkdir -p "$CAMPAIGN_RESULTS_DIR" "$CAMPAIGN_LOGS_DIR"
-RESULT="$CAMPAIGN_RESULTS_DIR/${result_prefix}_${ARTIFACT_FINGERPRINT}_$(date +%Y%m%d-%H%M%S-%N).csv"
-TMP="$RESULT.tmp.$$"
-RAW="$CAMPAIGN_LOGS_DIR/$(basename "${RESULT%.csv}")_raw.log"
-DIAG="$CAMPAIGN_LOGS_DIR/$(basename "${RESULT%.csv}")_nccl.log"
-trap 'rm -f "$TMP"' EXIT
-docker exec -i \
-  -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG" \
-  "$VLLM_CONTAINER" python3 -u - "${driver_flags[@]}" "$selected_nodes" "$PORT" \
-  "$MIN_1G_BUSBW" \
-  < "$HERE/ray_allreduce_bench.py" 2> >(tee "$DIAG" >&2) | tee "$RAW"
-
-# Ray may print cluster messages on stdout; retain the raw stream but keep the
-# published CSV limited to data. The Python driver verifies every rank sweep.
-grep -E '^(bytes,|[0-9]+,)' "$RAW" > "$TMP"
 validator_python="${PYTHON:-$HERE/../.venv/bin/python}"
 if [[ -z "${PYTHON:-}" && ! -x "$validator_python" ]]; then validator_python=python3; fi
-"$validator_python" "$HERE/validate_microbench.py" allreduce "$TMP"
+batch_stem="${result_prefix}_${ARTIFACT_FINGERPRINT}_$(date +%Y%m%d-%H%M%S-%N)"
 
-# Only a successful complete pipeline becomes a resumable campaign artifact.
-# A failed docker/Ray/NCCL run leaves no allreduce_ray_*.csv for run_job.sh to
-# mistake as completed on its next invocation.
-mv "$TMP" "$RESULT"
-trap - EXIT
+run_allreduce() (
+  local stem="$1" output temporary raw_log diagnostic_log
+  output="$CAMPAIGN_RESULTS_DIR/$stem.csv"
+  temporary="$output.tmp.$$"
+  raw_log="$CAMPAIGN_LOGS_DIR/${stem}_raw.log"
+  diagnostic_log="$CAMPAIGN_LOGS_DIR/${stem}_nccl.log"
+  trap 'rm -f "$temporary"' EXIT
+  docker exec -i \
+    -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG" \
+    "$VLLM_CONTAINER" python3 -u - "${driver_flags[@]}" "$selected_nodes" "$PORT" \
+    "$MIN_1G_BUSBW" "${benchmark_driver_sizes[@]}" \
+    < "$HERE/ray_allreduce_bench.py" 2> >(tee "$diagnostic_log" >&2) | tee "$raw_log"
 
-echo "[microbench] wrote $RESULT"
-echo "[microbench] accepted: 1GiB busbw >= $MIN_1G_BUSBW GB/s"
-echo "[microbench] measured 1MiB through 32GiB; busbw is normalized all-reduce bandwidth"
+  # Ray status and benchmark CSV rows share stdout.
+  grep -E '^(bytes,|[0-9]+,)' "$raw_log" > "$temporary"
+  "$validator_python" "$HERE/validate_microbench.py" allreduce "$temporary" \
+    "${benchmark_validator_sizes[@]}"
+  mv "$temporary" "$output"
+  trap - EXIT
+  echo "[microbench] wrote $output"
+)
+
+for (( repeat = 1; repeat <= benchmark_repeats; repeat++ )); do
+  stem="$batch_stem"
+  if (( benchmark_repeats > 1 )); then stem+="-r${repeat}of${benchmark_repeats}"; fi
+  run_allreduce "$stem"
+done

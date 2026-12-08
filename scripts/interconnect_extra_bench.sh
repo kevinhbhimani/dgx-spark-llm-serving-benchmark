@@ -24,6 +24,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/connectx_env.sh"
 reject_solo_execution "interconnect microbenchmarking" || exit 2
+parse_microbench_options "$@" || exit $?
 source "$HERE/../utils/campaign_output.sh"
 campaign_resolve_out_dir
 campaign_reject_existing_implicit_out_dir || exit 1
@@ -41,7 +42,7 @@ if [[ -z "$RAY_WORKER_IPS" ]]; then
   exit 1
 fi
 read -r first_worker_ip _ <<<"$RAY_WORKER_IPS"
-selected_nodes="$(resolve_benchmark_nodes "$HEAD_IP $first_worker_ip" "$@")" || exit $?
+selected_nodes="$(resolve_benchmark_nodes "$HEAD_IP $first_worker_ip" "${benchmark_node_args[@]}")" || exit $?
 observed_runtime_sha256="$(printf '%s' "$cluster_runtime_json" | sha256sum | awk '{print $1}')"
 if [[ -n "${CAMPAIGN_RAY_RUNTIME_SHA256:-}" && "$observed_runtime_sha256" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
   echo "[microbench] Ray membership or runtime changed during the campaign" >&2
@@ -50,9 +51,9 @@ fi
 CLUSTER_RUNTIME_FINGERPRINT="$observed_runtime_sha256"
 SOURCE_FINGERPRINT="$(sha256sum "$HERE/ray_interconnect_bench.py" \
   "$HERE/interconnect_extra_bench.sh" | sha256sum | awk '{print $1}')"
-ARTIFACT_FINGERPRINT="$(printf '%s\n' "$CLUSTER_RUNTIME_FINGERPRINT" \
-  "$SOURCE_FINGERPRINT" "$PORT" "$NCCL_IB_DISABLE"   | sha256sum | awk '{print $1}')"
-if [[ "${1:-}" == "--fingerprint-only" ]]; then
+ARTIFACT_FINGERPRINT="$(printf '%s\n' "$CLUSTER_RUNTIME_FINGERPRINT" "$SOURCE_FINGERPRINT" \
+  "$PORT" "$NCCL_IB_DISABLE" "${benchmark_fingerprint_options[@]}" | sha256sum | awk '{print $1}')"
+if [[ "${benchmark_node_args[0]:-}" == "--fingerprint-only" ]]; then
   printf '%s\n' "$ARTIFACT_FINGERPRINT"
   exit 0
 fi
@@ -64,11 +65,9 @@ if [[ "$NCCL_IB_DISABLE" == "1" ]]; then expected_transport=tcp; fi
 validator_python="${PYTHON:-$HERE/../.venv/bin/python}"
 if [[ -z "${PYTHON:-}" && ! -x "$validator_python" ]]; then validator_python=python3; fi
 
-run_pair() (
-  local first_ip="$1" second_ip="$2" results_dir="$3" logs_dir="$4" pair_fingerprint="$5"
-  local stem output temporary raw_log diagnostic_log
-  mkdir -p "$results_dir" "$logs_dir"
-  stem="interconnect_extra_${pair_fingerprint}_$(date +%Y%m%d-%H%M%S-%N)"
+run_pair_once() (
+  local first_ip="$1" second_ip="$2" results_dir="$3" logs_dir="$4" stem="$5"
+  local output temporary raw_log diagnostic_log
   output="$results_dir/$stem.csv"
   temporary="$output.tmp.$$"
   raw_log="$logs_dir/${stem}_raw.log"
@@ -78,20 +77,32 @@ run_pair() (
   echo "[microbench] measuring $first_ip and $second_ip"
   docker exec -i \
     -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG" \
-    "$VLLM_CONTAINER" python3 -u - "$first_ip" "$second_ip" "$PORT" \
+    "$VLLM_CONTAINER" python3 -u - "$first_ip" "$second_ip" "$PORT" "${benchmark_driver_sizes[@]}" \
     < "$HERE/ray_interconnect_bench.py" 2> >(tee "$diagnostic_log" >&2) | tee "$raw_log"
 
   # Ray status and benchmark CSV rows share stdout.
   grep -E '^(collective|allreduce|sendrecv),' "$raw_log" > "$temporary"
   "$validator_python" "$HERE/validate_microbench.py" interconnect "$temporary" \
-    --expected-transport "$expected_transport"
+    --expected-transport "$expected_transport" "${benchmark_validator_sizes[@]}"
   mv "$temporary" "$output"
   trap - EXIT
   echo "[microbench] wrote $output"
 )
 
+run_pair() {
+  local first_ip="$1" second_ip="$2" results_dir="$3" logs_dir="$4" pair_fingerprint="$5"
+  local batch_stem stem repeat
+  mkdir -p "$results_dir" "$logs_dir"
+  batch_stem="interconnect_extra_${pair_fingerprint}_$(date +%Y%m%d-%H%M%S-%N)"
+  for (( repeat = 1; repeat <= benchmark_repeats; repeat++ )); do
+    stem="$batch_stem"
+    if (( benchmark_repeats > 1 )); then stem+="-r${repeat}of${benchmark_repeats}"; fi
+    run_pair_once "$first_ip" "$second_ip" "$results_dir" "$logs_dir" "$stem"
+  done
+}
+
 read -r -a node_ips <<<"$selected_nodes"
-if [[ "${1:-}" != --nodes ]]; then
+if [[ "${benchmark_node_args[0]:-}" != --nodes ]]; then
   run_pair "${node_ips[0]}" "${node_ips[1]}" "$CAMPAIGN_RESULTS_DIR" "$CAMPAIGN_LOGS_DIR" "$ARTIFACT_FINGERPRINT"
   exit 0
 fi

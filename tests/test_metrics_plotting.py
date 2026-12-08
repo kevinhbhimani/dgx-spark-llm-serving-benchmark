@@ -14,6 +14,34 @@ from bench.monitors import PowerSampler, VLLMMetricsScraper, WorkerPowerSampler
 # plot_results.py lives in plotting/; put it on the path for direct import.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "plotting"))
 import plot_results  # noqa: E402
+from interconnect_stats import plot_repeat_curves, summarize_measurements  # noqa: E402
+from plot_interconnect import load as load_interconnect  # noqa: E402
+
+
+class InterconnectSweepTests(unittest.TestCase):
+    def test_uneven_sweeps_aggregate_by_payload_and_draw_each_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            first = directory / "interconnect_extra_r1.csv"
+            second = directory / "interconnect_extra_r2.csv"
+            header = "collective,transport,bytes,avg_s,min_s\n"
+            first.write_text(header + "allreduce,roce,64,0.001,0.001\nallreduce,roce,4096,0.001,0.001\n")
+            second.write_text(header + "allreduce,roce,64,0.003,0.002\n")
+            measurements = load_interconnect([str(directory), str(first)])
+            summary = summarize_measurements(measurements, ["collective", "transport"])
+        latencies = summary[summary["metric"] == "avg_s"].set_index("bytes")
+        self.assertEqual(latencies.loc[64, "runs"], 2)
+        self.assertAlmostEqual(latencies.loc[64, "mean"], 0.002)
+        self.assertAlmostEqual(latencies.loc[64, "stddev"], math.sqrt(2) * 0.001)
+        self.assertEqual(latencies.loc[4096, "runs"], 1)
+        self.assertTrue(math.isnan(latencies.loc[4096, "ci95_half_width"]))
+
+        figure, axis = plt.subplots()
+        self.addCleanup(plt.close, figure)
+        plot_repeat_curves(
+            axis, measurements, latencies.reset_index(), "avg_s", "individual", color="black", marker="o",
+        )
+        self.assertEqual([line.get_xdata().tolist() for line in axis.lines], [[64, 4096], [64]])
 
 
 class PowerIntegrationTests(unittest.TestCase):
