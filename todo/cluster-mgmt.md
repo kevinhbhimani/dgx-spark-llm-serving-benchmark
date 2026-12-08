@@ -12,7 +12,7 @@ on the head node, we can obviously just use native bash commands. on the worker 
 
 ## sending to cluster
 
-for sending the bundles, patches, etc to the cluster, we only have access to the head from the dev machine. we can send the packages to /opt/shared, which is a shared dir between all the nodes, so we don't have to redistribute to all the nodes. From the head node, we will be ssh'd in, we can run the cluster script with a different sub-command in order to `build` or `patch`. 
+for sending the bundles, patches, etc to the cluster, we only have access to the head from the dev machine. we can send the packages to /opt/shared, which is a shared dir between all the nodes, so we don't have to redistribute to all the nodes. From the head node, we will be ssh'd in, we can run the cluster script with a different sub-command in order to `build` or `patch`. We also have an external disk that we use, and since the transfer speeds are quicker on the disk than rsync, I would like an option to provide arguments for where to send the package when sending from my dev machine.
 
 ## activating docker containers
 
