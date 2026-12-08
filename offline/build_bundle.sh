@@ -36,7 +36,7 @@ Native builds require no architecture flag. Pass --emulated to build an ARM64
 bundle on an x86_64 Docker host using BuildKit's bundled QEMU emulator.
 
 Model weights are excluded unless --include-models is set. The Hugging Face
-hub cache under MODEL_CACHE_DIR or HF_CACHE is added when that option is used.
+hub cache under MODEL_CACHE_DIR, HF_CACHE, or HF_HOME is added when that option is used.
 EOF
       exit 0
       ;;
@@ -122,10 +122,10 @@ else
 fi
 
 if (( INCLUDE_MODELS )); then
-  MODEL_CACHE_DIR="${MODEL_CACHE_DIR:-${HF_CACHE:-}}"
+  MODEL_CACHE_DIR="${MODEL_CACHE_DIR:-${HF_CACHE:-${HF_HOME:-}}}"
   if [[ -z "$MODEL_CACHE_DIR" || ! -d "$MODEL_CACHE_DIR/hub" || -L "$MODEL_CACHE_DIR/hub" ]] \
       || ! find "$MODEL_CACHE_DIR/hub" -mindepth 1 -print -quit | grep -q .; then
-    echo "[offline] --include-models requires a non-empty hub/ directory under MODEL_CACHE_DIR or HF_CACHE" >&2
+    echo "[offline] --include-models requires a non-empty hub/ directory under MODEL_CACHE_DIR, HF_CACHE, or HF_HOME" >&2
     exit 1
   fi
 fi

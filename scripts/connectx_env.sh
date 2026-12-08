@@ -48,17 +48,46 @@ if [[ "$SINGLE_NODE_ONLY" == "1" && "${CONNECTX_SOLO_CONTAINER_INITIALIZED:-0}" 
   export VLLM_CONTAINER
   export CONNECTX_SOLO_CONTAINER_INITIALIZED=1
 fi
-export HF_CACHE="${HF_CACHE:-$HOME/.cache/huggingface-$UID}"
-# HF_CACHE is the host Hugging Face home. Every host and container process uses
-# its repository cache below that root.
-export HF_HOME="$HF_CACHE"
-export HF_HUB_CACHE="${HF_CACHE%/}/hub"
-export HF_MODULES_CACHE="${HF_CACHE%/}/modules"
+set_host_hf_cache_paths() {
+  local cache_root="$1"
+  export HF_HOME="$cache_root"
+  export HF_HUB_CACHE="${cache_root%/}/hub"
+  export HF_MODULES_CACHE="${cache_root%/}/modules"
+}
+
+# Only an exported HF_CACHE asserts a Ray mount. HF_HOME carries the fallback to child processes.
+if [[ -z "${HF_CACHE:-}" ]]; then
+  HF_CACHE="$HOME/.cache/huggingface-$UID"
+  export -n HF_CACHE
+fi
+set_host_hf_cache_paths "$HF_CACHE"
 export HF_CACHE_UID="$(id -u)"
 export HF_CACHE_GID="$(id -g)"
 # Match the repo-local blob layout used by cache mirroring.
 export HF_HUB_DISABLE_SHARED_BLOBS=1
 export CONTAINER_DNS="${CONTAINER_DNS-}"
+
+load_ray_hf_cache() {
+  local cache_source
+  if ! cache_source="$(docker container inspect --format \
+      '{{if .State.Running}}{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/hf-cache")}}{{.Source}}{{end}}{{end}}{{end}}' \
+      "$VLLM_CONTAINER")"; then
+    printf '[cache] cannot inspect Ray container %s; start the head with HF_CACHE set\n' "$VLLM_CONTAINER" >&2
+    return 1
+  fi
+  if [[ "$cache_source" != /* || ! -d "$cache_source" ]]; then
+    printf '[cache] running Ray container %s requires an accessible host bind mount at /hf-cache (source: %s)\n' \
+      "$VLLM_CONTAINER" "${cache_source:-missing}" >&2
+    return 1
+  fi
+  if [[ "${HF_CACHE@a}" == *x* && ! "$HF_CACHE" -ef "$cache_source" ]]; then
+    printf '[cache] HF_CACHE=%s conflicts with the Ray container %s /hf-cache bind source %s\n' \
+      "$HF_CACHE" "$VLLM_CONTAINER" "$cache_source" >&2
+    return 1
+  fi
+  export HF_CACHE="$cache_source"
+  set_host_hf_cache_paths "$cache_source"
+}
 
 check_hf_cache_access() {
   local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

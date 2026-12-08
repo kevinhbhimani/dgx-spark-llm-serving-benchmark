@@ -144,6 +144,9 @@ if [[ -n "$TRUST_REMOTE_CODE" ]]; then common+=( --trust-remote-code ); fi
 validate_execution_environment "serving role" 0 || exit 1
 refuse_solo_ray_container_collision || exit 1
 acquire_resource_lock || exit 1
+if [[ "$CONFIG" != "single" || "$SINGLE_CONTAINER" == "ray" ]]; then
+  load_ray_hf_cache || exit 1
+fi
 if [[ "$CONFIG" == "single" ]]; then
   wait_for_resources_idle auto || exit 1
 else

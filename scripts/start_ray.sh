@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Start a Ray head or join one worker inside the vLLM container.
+# HF_CACHE selects the node-local host directory mounted at /hf-cache.
 #   scripts/start_ray.sh head
 #   scripts/start_ray.sh worker <head-address>:6379
 #   scripts/start_ray.sh stop

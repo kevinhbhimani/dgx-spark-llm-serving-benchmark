@@ -923,10 +923,11 @@ after each canary group and after each measurement group when the existing
 For a four-node launch, stage both Qwen snapshots from
 `configs/nodes4-test.yaml` and the default smoke model
 `nvidia/Llama-3.1-8B-Instruct-NVFP4` from `configs/models.yaml`. Set
-`VLLM_IMAGE` and `HF_CACHE` on every node before starting Ray. Run on the head:
+`VLLM_IMAGE` and `HF_CACHE` on every node before starting Ray. Preflight and
+campaign runs use the head container's `/hf-cache` bind mount. An explicit
+`HF_CACHE` on a run must match that mount. Run the campaign on the head.
 
 ```bash
-HF_CACHE=/path/to/huggingface-cache \
 MODELS_YAML=configs/nodes4-test.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
 REPEATS=2 CONCURRENCIES='1 4 8 16 32 64' \
 scripts/run_preflight_then_benchmark.sh

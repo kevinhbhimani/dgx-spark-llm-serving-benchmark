@@ -1,0 +1,38 @@
+{
+  "campaign_date": null,
+  "campaign_directory": "campaign",
+  "campaign_name": "campaign",
+  "created_at_utc": "2026-12-03T21:53:25.631746+00:00",
+  "identity": {
+    "files": {
+      "experiment.yaml": "99beffecffa15012c105e28ffc95cab527958db482d9a8e78254aac68d336805",
+      "nodes4-test.yaml": "2f6e4d51ca7c2977e32f13545c922f643340a4fb4fac156df12cbcf0537d2dbe"
+    },
+    "sha256": "10ce300ed675753de980f90a2d106eb4998e04ac2e7f9a323836e57312bcfa17",
+    "values": {
+      "campaign_configs": "tp4 pp4",
+      "campaign_labels": "",
+      "concurrencies": "1 4 8 16 32 64 128",
+      "connectx_iface": "",
+      "dtype": "auto",
+      "flashinfer_autotune": "0",
+      "generation_config": "vllm",
+      "gid_index": "",
+      "gpu_util_override": "",
+      "harness_source_sha256": "47d5fcfd001a61d4ff20a2035fe32c773af7939dba17b30477565671b6555c56",
+      "head_ip": "10.65.0.129",
+      "hf_cache": "/media/dmihovch/MODELS/huggingface-cache",
+      "ib_hca": "",
+      "image": "sha256:a2db2c3758bf98410e46700096508a8de9cc1d8c306df40785ea6c80a57e5a40",
+      "inductor_cache": "0",
+      "net_plugin": "",
+      "network_policy": "0",
+      "prefix_caching": "0",
+      "ray_runtime_sha256": "0f0ff87070a8d479b02538ccb1637ac35c48cc5be8e4ddd8858324ccc1f2c5fb",
+      "ray_version": "2.56.1",
+      "repeats": "1",
+      "single_container": "ray"
+    }
+  },
+  "resolved_out_dir": "/home/dmihovch/dgx-spark-llm-serving-benchmark/results/benchmark-2026-12-03-001/preflight/20261203-215308-464000/campaign"
+}

@@ -341,11 +341,13 @@ The all-reduce output is written to
 Install the serving image and locked client dependencies from the bundle.
 Copy the complete `hub/` cache or install the bundled model cache. Set
 `HF_CACHE` to the directory containing `hub/` on each node before starting Ray.
+Distributed preflight and campaign runs read the head container's `/hf-cache`
+bind mount. An explicit `HF_CACHE` on a run must match that mount.
 
 ```bash
 source scripts/activate.sh
 HF_CACHE=/media/external-drive/huggingface scripts/predownload.sh all
-HF_CACHE=/media/external-drive/huggingface scripts/run_preflight_then_benchmark.sh
+scripts/run_preflight_then_benchmark.sh
 ```
 
 The master preflight also requires the pinned single-node smoke snapshot.

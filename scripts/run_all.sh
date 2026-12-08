@@ -72,6 +72,9 @@ fi
 
 validate_execution_environment "benchmark role" 0 || exit 1
 acquire_campaign_lock || exit 1
+if [[ "$SINGLE_NODE_ONLY" != "1" && ( "$LABEL" != "single" || "${SINGLE_CONTAINER:-standalone}" == "ray" ) ]]; then
+  load_ray_hf_cache || exit 1
+fi
 if [[ "$LABEL" != "single" ]]; then
   runner_runtime="$(collect_ray_runtime "$PARALLEL_NODE_COUNT")" || exit 1
   load_ray_runtime "$runner_runtime" || exit 1

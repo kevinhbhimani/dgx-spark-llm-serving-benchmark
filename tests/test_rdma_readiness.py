@@ -351,6 +351,8 @@ class ConnectXPreflightTests(unittest.TestCase):
         api_probed = self.root / "mock-api-probed"
         server_stop = self.root / "mock-server-stop"
         api_responses = self.root / "mock-api-responses"
+        ray_cache = self.root / "ray cache"
+        ray_cache.mkdir()
 
         self.env.update(
             BASE_URL="http://127.0.0.1:8000",
@@ -364,6 +366,7 @@ class ConnectXPreflightTests(unittest.TestCase):
             MOCK_SERVER_STARTED_FILE=str(server_started),
             MOCK_SERVER_STOP_FILE=str(server_stop),
             MOCK_API_READY_FILE=str(api_ready),
+            MOCK_RAY_CACHE=str(ray_cache),
         )
         self.command("sleep", "exec /bin/sleep 0.01")
         self.command("curl", """
@@ -413,6 +416,7 @@ class ConnectXPreflightTests(unittest.TestCase):
           'ps --format {{.Names}}') printf '%s\\n' "$VLLM_CONTAINER";;
           'top '*) printf 'PID COMMAND\\n';;
           'inspect -f {{.State.Running}} '*) echo true;;
+          'container inspect --format '*) printf '%s\\n' "$MOCK_RAY_CACHE";;
           *'ray status'*) printf 'Active:\\n';;
           *'--ray'*) printf '[resources] active Ray nodes are idle\n';;
           *'printenv BENCH_RAY_ROLE'*) echo head;;
@@ -535,7 +539,7 @@ class ConnectXPreflightTests(unittest.TestCase):
                 MAX_NUM_SEQS="4",
                 SINGLE_CONTAINER="ray",
                 GPU_UTIL="0.85",
-                HF_CACHE=str(self.root / "empty-cache"),
+                HF_CACHE="",
             )
             try:
                 self._wait_for_file(server_started, process)
@@ -581,6 +585,32 @@ class ConnectXPreflightTests(unittest.TestCase):
                 new_responses,
             )
             self.assertTrue(api_probed.is_file())
+        self.assertTrue((Path(self.env["MOCK_RAY_CACHE"]) / "hub").is_dir())
+
+    def test_preflight_rejects_a_conflicting_ray_cache_before_launch(
+        self: ConnectXPreflightTests,
+    ) -> None:
+        configured_cache = Path(self.env["HF_CACHE"])
+        configured_cache.mkdir()
+        mounted_cache = self.root / "ray cache"
+        mounted_cache.mkdir()
+        self.command("docker", '''printf '%s\\n' "$1 $2" >> "$CALL_LOG"
+          case "$1 $2" in
+            'image inspect') exit 0;;
+            'container inspect') printf '%s\\n' "$MOCK_RAY_CACHE";;
+            *) exit 99;;
+          esac''')
+        result = self.run_script(
+            "preflight.sh", MOCK_RAY_CACHE=str(mounted_cache),
+            OUT_DIR=str(self.root / "campaign"),
+            CAMPAIGN_LOCK_FILE=str(self.root / "resource.lock"),
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"HF_CACHE={configured_cache} conflicts", result.stderr)
+        self.assertIn(str(mounted_cache), result.stderr)
+        self.assertEqual(
+            self.calls.read_text().splitlines(), ["image inspect", "container inspect"],
+        )
 
     def test_direct_launch_defaults_gpu_memory_fraction_to_80_percent(
         self: ConnectXPreflightTests,
@@ -599,7 +629,7 @@ class ConnectXPreflightTests(unittest.TestCase):
             "single",
             SINGLE_CONTAINER="ray",
             GPU_UTIL="",
-            HF_CACHE=str(self.root / "empty-cache"),
+            HF_CACHE=self.env["MOCK_RAY_CACHE"],
         )
         try:
             self._wait_for_file(server_started, process)
@@ -650,7 +680,7 @@ class ConnectXPreflightTests(unittest.TestCase):
             "launch_server.sh",
             "pp2",
             FLASHINFER_AUTOTUNE="1",
-            HF_CACHE=str(self.root / "empty-cache"),
+            HF_CACHE=self.env["MOCK_RAY_CACHE"],
         )
         try:
             self._wait_for_file(server_started, process)
@@ -691,7 +721,7 @@ class ConnectXPreflightTests(unittest.TestCase):
             "launch_server.sh",
             "single",
             SINGLE_CONTAINER="ray",
-            HF_CACHE=str(self.root / "empty-cache"),
+            HF_CACHE=self.env["MOCK_RAY_CACHE"],
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("server command exited before the API became ready", result.stderr)
@@ -777,6 +807,7 @@ class ConnectXPreflightTests(unittest.TestCase):
         self.assertIn("NCCL_NSOCKS_PERTHREAD=4", args)
         self.assertIn("NCCL_SOCKET_NTHREADS=4", args)
         self.assertIn("BENCH_RAY_ROLE=head", args)
+        self.assertIn(f"{self.env['HF_CACHE']}:/hf-cache", args)
         self.assertIn(f"BENCH_VLLM_IMAGE={image_id}", args)
         self.assertRegex("\n".join(args), r"BENCH_VLLM_IMAGE_RUNTIME_DIGEST=sha256:[0-9a-f]{64}\n")
         host_platform_argument = next(value for value in args if value.startswith("BENCH_HOST_PLATFORM="))

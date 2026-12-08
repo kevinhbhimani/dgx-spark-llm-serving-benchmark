@@ -16,6 +16,9 @@ if [[ "$SINGLE_NODE_ONLY" == "1" && "${PURGE_WORKER:-0}" == "1" ]]; then
 fi
 validate_execution_environment "preflight role" 0 || exit 1
 acquire_resource_lock || exit 1
+if [[ "$SINGLE_NODE_ONLY" != "1" ]]; then
+  load_ray_hf_cache || exit 1
+fi
 
 if [[ -z "${PYTHON:-}" ]]; then
   if [[ -x "$HERE/.venv/bin/python" ]]; then

@@ -47,7 +47,7 @@
 #   REPEATS (default 3), CANARY_FIRST
 #   (auto|0|1), STOP_AFTER_CANARY, ALLOW_CANARY_FAILURES, PURGE_WEIGHTS (compile cache cleanup),
 #   CAMPAIGN_LABELS / CAMPAIGN_CONFIGS (space-separated subsets, e.g. for the
-#   TCP transport ablation), PLAN_ONLY, HF_CACHE (local snapshot cache root).
+#   TCP transport ablation), PLAN_ONLY, HF_CACHE (solo cache root or Ray mount check).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
@@ -211,6 +211,7 @@ if [[ "$PLAN_ONLY" != "1" ]]; then
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     refuse_solo_ray_container_collision || exit 1
   else
+    load_ray_hf_cache || exit 1
     CLUSTER_RUNTIME_JSON="$(collect_ray_runtime "$RAY_CLUSTER_NODE_COUNT")" || exit 1
     load_ray_runtime "$CLUSTER_RUNTIME_JSON" || exit 1
     CAMPAIGN_RAY_RUNTIME_SHA256="$(printf '%s' "$CLUSTER_RUNTIME_JSON" | sha256sum | awk '{print $1}')"
@@ -325,7 +326,11 @@ print(f"{float(value):g}")' "$MODELS_YAML")"
   done
   echo "[plan] minimum scheduled phase time: ~${minimum_h} h (${point_s:-?} s per window before automatic extensions)"
   echo "[plan] canary pass: CANARY_FIRST=$CANARY_FIRST STOP_AFTER_CANARY=$STOP_AFTER_CANARY ALLOW_CANARY_FAILURES=$ALLOW_CANARY_FAILURES"
-  echo "[plan] local snapshots: HF_CACHE=$HF_CACHE (validate, mirror for distributed runs, retain)"
+  if [[ "$PLAN_ONLY" == "1" && "$SINGLE_NODE_ONLY" != "1" && "${HF_CACHE@a}" != *x* ]]; then
+    echo "[plan] local snapshots: use the Ray head's /hf-cache bind mount at execution"
+  else
+    echo "[plan] local snapshots: HF_CACHE=$HF_CACHE (validate, mirror for distributed runs, retain)"
+  fi
   echo "[plan] compile-cache cleanup: canaries always; measurements when PURGE_WEIGHTS=$PURGE_WEIGHTS is 1"
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     echo "[plan] SINGLE_NODE_ONLY=1; local-only readiness, standalone serving, and local cache cleanup"

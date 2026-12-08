@@ -228,6 +228,9 @@ if [[ "$STATUS_ONLY" != "1" ]]; then
   refuse_solo_ray_container_collision || exit 1
 fi
 acquire_campaign_lock || exit 1
+if [[ "$STATUS_ONLY" != "1" && ( "$CONFIG" != "single" || "$SINGLE_CONTAINER" == "ray" ) ]]; then
+  load_ray_hf_cache || exit 1
+fi
 
 # Resume requires the same discovered Ray runtime or single-host GPU facts.
 RUNTIME_SCOPE="single-host"
