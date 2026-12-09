@@ -357,7 +357,12 @@ def check_runtime(root: Path, settings: dict[str, str]) -> dict[str, object]:
     inspected = inspect_docker(["image", "inspect", image_id])
     if f"{inspected.get('Os')}/{inspected.get('Architecture')}" != runtime.get("platform"):
         raise ValueError(f"installed image platform differs from runtime receipt: {image_id}")
-    image_fingerprint = runtime.get("image_fingerprint")
+    declared_fingerprint = runtime.get("image_fingerprint")
+    image_fingerprint = declared_fingerprint or receipt.get("installed_image_fingerprint")
+    if not declared_fingerprint and inspected.get("Id") not in {
+        runtime.get("image_config_digest"), runtime.get("image_manifest_digest"),
+    }:
+        raise ValueError(f"local image ID differs from the registered config and manifest digests: {image_id}")
     if image_fingerprint:
         process = subprocess.run(
             [sys.executable, "-B", str(root / "scripts/ray_image_fingerprint.py"), image_id],
@@ -365,8 +370,6 @@ def check_runtime(root: Path, settings: dict[str, str]) -> dict[str, object]:
         )
         if process.returncode or process.stdout.strip() != image_fingerprint:
             raise ValueError(f"local image fingerprint differs from the registered runtime: {image_id}")
-    elif inspected.get("Id") != runtime.get("image_config_digest"):
-        raise ValueError(f"local image ID differs from the registered configuration digest: {image_id}")
     if runtime.get("schema_version") != 1 or any(not runtime.get(key) for key in COMPATIBILITY_KEYS):
         raise ValueError("installed runtime receipt has missing compatibility fields")
     inputs = mapping(runtime["image_inputs"])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import re
@@ -23,7 +24,10 @@ HOST_SETTINGS = frozenset({
 })
 NODE_SETTINGS = frozenset({"source_dir", "python", "container", "env"})
 RESERVED_NAMES = frozenset({"all", "ungrouped", "localhost", "cluster_nodes"})
-PYTHON_EXEC = "import os, sys; os.execv(os.path.expanduser(sys.argv[1]), sys.argv[1:])"
+PYTHON_EXEC = (
+    "import base64, os, sys; path = os.path.expanduser(os.fsdecode(base64.b64decode(sys.argv[1]))); "
+    "os.execv(path, [path, *sys.argv[2:]])"
+)
 
 
 class InventoryError(ValueError):
@@ -98,15 +102,11 @@ class Inventory:
                 "ansible_host": "localhost" if is_controller else node.ssh_target,
                 "ansible_python_interpreter": "auto_silent",
                 "cluster_hostname": node.hostname,
-                "cluster_ray_ip": node.ray_ip,
-                "cluster_source_dir": node.source_dir,
-                "cluster_python": node.python,
                 "cluster_python_argv": (
-                    ["/usr/bin/python3", "-c", PYTHON_EXEC, node.python]
-                    if node.python.startswith("~/") else [node.python]
+                    ["/usr/bin/python3", "-c", PYTHON_EXEC, base64.b64encode(node.python.encode()).decode("ascii")]
+                    if node.python.startswith("~") or any(marker in node.python for marker in ("{{", "{%", "{#"))
+                    else [node.python]
                 ),
-                "cluster_container": node.container,
-                "cluster_env": node.env,
             }
         return {"cluster_nodes": {"hosts": hosts}}
 

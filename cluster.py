@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import json
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -207,12 +209,21 @@ def run_release(
         raise OSError("The controller release backend is missing. Install a complete controller release.")
     identity = verify_artifact(artifact)
     operation.record.update(artifact_path=str(artifact), artifact_identity=identity)
+    requests: dict[str, str] = {}
+    for node_id in selected:
+        node = inventory.nodes[node_id]
+        payload = {
+            "arguments": [
+                options.command, "--source", node.source_dir, "--artifact", str(artifact), "--identity", identity,
+                "--container", node.container,
+            ],
+            "environment": {key: node.env[key] for key in ("HF_CACHE",) if key in node.env},
+        }
+        requests[node_id] = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
     variables: dict[str, object] = {
         "cluster_operation_targets": list(selected),
-        "cluster_release_artifact": str(artifact),
-        "cluster_release_backend": str(backend),
-        "cluster_release_identity": identity,
-        "cluster_release_command": options.command,
+        "cluster_release_requests": requests,
+        "cluster_release_backend": base64.b64encode(str(backend).encode()).decode("ascii"),
         "cluster_release_batch": len(selected),
         "cluster_release_readers": inventory.install_batch,
         "cluster_release_check": True,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -9,9 +10,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from cluster_management.ansible_runner import AnsibleRunner
+import yaml
+
+import cluster
+
+from cluster_management.ansible_runner import AnsibleRunner, PlayResult
 from cluster_management.inventory import InventoryError, load_inventory
 from cluster_management.operation import Operation
 
@@ -70,6 +75,51 @@ class InventoryTests(unittest.TestCase):
 
 
 class AnsibleRunnerTests(unittest.TestCase):
+    def test_release_preflight_preserves_literals_and_blocks_mutation(self) -> None:
+        playbook = ROOT / "cluster_management/ansible/release.yml"
+        invocation = yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["vars"]["cluster_release_entrypoint"]
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"HOME": temporary}):
+            root = Path(temporary)
+            artifact = root / "{{ fixture }} bundle"
+            artifact.mkdir()
+            config = root / "cluster.toml"
+            cache = "~/cache with $ and {{ braces }}"
+            source = "~/source with {{ braces }}"
+            contents = SAMPLE.read_text(encoding="utf-8")
+            contents = contents.replace('"/opt/shared/dgx-cluster"', json.dumps(temporary))
+            contents = contents.replace('"~/dgx-spark-llm-serving-benchmark"', json.dumps(source))
+            contents = contents.replace("[defaults.env]", f"[defaults.env]\nHF_CACHE = {json.dumps(cache)}")
+            config.write_text(contents, encoding="utf-8")
+            inventory = load_inventory(config)
+            _, _, selected = inventory.select("all", ["gx10-00"])
+            backend = root / "cluster-release.pyz"
+            backend.write_text(
+                'import json, os, sys\nprint(json.dumps([sys.argv[1:], os.environ["HF_CACHE"]]))\n',
+                encoding="utf-8",
+            )
+            runner = Mock(spec=AnsibleRunner)
+            runner.run.return_value = PlayResult(False, [], "", "")
+            options = cluster.parser().parse_args(["install", str(artifact)], namespace=cluster.Options())
+            operation = Operation(["install", str(artifact)], ROOT)
+            with (
+                patch.object(cluster, "ROOT", root),
+                patch("cluster_management.transfer.verify_artifact", return_value="1" * 64),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertFalse(cluster.run_release(options, inventory, selected, operation, runner))
+            runner.run.assert_called_once()
+            variables = runner.run.call_args.args[1]
+            self.assertTrue(variables["cluster_release_check"])
+            self.assertNotIn("{{", json.dumps(variables))
+            encoded = variables["cluster_release_requests"]["gx10-00"]
+            payload = json.loads(base64.b64decode(encoded))
+            result = subprocess.run(
+                [sys.executable, "-c", invocation, str(backend), encoded, "--check"],
+                capture_output=True, check=True, text=True,
+            )
+            self.assertEqual(json.loads(result.stdout), [payload["arguments"] + ["--check"], cache])
+            self.assertIn(source, payload["arguments"])
+
     def test_unreachable_and_incomplete_events_fail_and_logs_are_ordered(self) -> None:
         fixture = """
 import json

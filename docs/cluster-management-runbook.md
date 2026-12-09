@@ -1,6 +1,6 @@
 # DGX Spark cluster management operator runbook
 
-These commands describe the planned interface in the [implementation specification](cluster-management-spec.md). They are available after the corresponding work in the [implementation plan](cluster-management-plan.md) is complete.
+The controller commands and artifact formats are defined in the [implementation specification](cluster-management-spec.md). The [implementation plan](cluster-management-plan.md#verification-and-rollout-gates) defines the site rollout gates.
 
 Build and transfer artifacts from the workstation. After site provisioning, install, configure, patch, and check the selected Sparks from the management head. Each command targets the entire profile unless you pass `--nodes`.
 

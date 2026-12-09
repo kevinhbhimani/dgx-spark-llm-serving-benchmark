@@ -5,15 +5,30 @@
   strategy: linear
   serial: "{{ cluster_release_batch }}"
   any_errors_fatal: "{{ not (cluster_release_check | bool) }}"
+  vars:
+    cluster_hostname_probe: |
+      import socket
+      import sys
+
+      actual = socket.gethostname().split(".")[0].lower()
+      expected = sys.argv[1].split(".")[0].lower()
+      if actual != expected:
+          sys.exit(f"Expected hostname {expected}, reached {actual}")
+    cluster_release_entrypoint: |
+      import base64
+      import json
+      import os
+      import sys
+
+      request = json.loads(base64.b64decode(sys.argv[2]))
+      environment = os.environ | request["environment"]
+      arguments = [sys.executable, "-I", "-B", sys.argv[1], *request["arguments"], *sys.argv[3:]]
+      os.execve(sys.executable, arguments, environment)
   tasks:
     - name: Confirm the target hostname
       ansible.builtin.command:
         argv: >-
-          {{ cluster_python_argv + [
-            '-c',
-            'import socket, sys; actual = socket.gethostname().split(".")[0].lower(); expected = sys.argv[1].split(".")[0].lower(); sys.exit(0 if actual == expected else f"Expected hostname {expected}, reached {actual}")',
-            cluster_hostname
-          ] }}
+          {{ cluster_python_argv + ['-I', '-B', '-c', cluster_hostname_probe, cluster_hostname] }}
         chdir: /
         expand_argument_vars: false
       changed_when: false
@@ -28,7 +43,7 @@
 
         - name: Transfer the controller release backend
           ansible.builtin.copy:
-            src: "{{ cluster_release_backend }}"
+            src: "{{ cluster_release_backend | b64decode }}"
             dest: "{{ cluster_backend_directory.path }}/cluster-release.pyz"
             mode: "0600"
 
@@ -36,16 +51,12 @@
           ansible.builtin.command:
             argv: >-
               {{ cluster_python_argv + [
+                '-I', '-B', '-c', cluster_release_entrypoint,
                 cluster_backend_directory.path ~ '/cluster-release.pyz',
-                cluster_release_command,
-                '--source', cluster_source_dir,
-                '--artifact', cluster_release_artifact,
-                '--identity', cluster_release_identity,
-                '--container', cluster_container
+                cluster_release_requests[inventory_hostname]
               ] + (['--check'] if cluster_release_check else []) }}
             chdir: /
             expand_argument_vars: false
-          environment: "{{ {'HF_CACHE': cluster_env.HF_CACHE} if 'HF_CACHE' in cluster_env else {} }}"
           throttle: "{{ cluster_release_readers }}"
           changed_when: not cluster_release_check
       always:
