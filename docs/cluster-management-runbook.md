@@ -7,12 +7,12 @@ Build and transfer artifacts from the workstation. After site provisioning, inst
 ## Prerequisites
 
 - The connected x86 development machine needs Python 3.12, Docker Buildx with ARM64 build support, OpenSSH, rsync, `tar`, and `sha256sum`. The existing bundle builder uses `zstd` when available and otherwise uses gzip. See the [offline build prerequisites](../offline/README.md#build).
-- Site provisioning supplies working internal networking, user accounts, SSH access, Python, Docker permissions, drivers, and writable node-local storage. The head needs Python 3.12 with `venv` support and enough home directory space for the controller and Ansible environment. After provisioning, the workstation connects only to the management head and the controller reaches workers over Ansible SSH. The head and workers have no internet access.
-- Add workstation-side OpenSSH configuration for the management head alias and head-side OpenSSH configuration for the worker aliases. Verify the host keys through the site's existing procedure. Edit the [sample inventory](cluster-management-spec.md#inventory) for your SSH aliases, results root, and writable shared root. Use the same logical inventory on the workstation and head. Verify that selected workers can read the same shared path.
+- Site provisioning supplies working internal networking, user accounts, SSH access, Python, Docker permissions, drivers, and writable node-local storage. The head needs ARM64 CPython 3.12 with `venv` support, rsync for transfers, and home directory space for the controller and Ansible environment. The workstation connects to the management head. The controller reaches workers over Ansible SSH. The head and workers have no internet access.
+- Add workstation-side OpenSSH configuration for the management head alias and head-side OpenSSH configuration for the worker aliases. Verify the host keys through the site's existing procedure. Edit the [sample inventory](../cluster_management/cluster.example.toml) for the SSH aliases, results root, and writable shared root. Use the same logical inventory on the workstation and head. Verify that selected workers can read the same shared path. Set `install_batch = 1` when nodes share the campaign resource lock.
 
 ## Build the offline controller on x86
 
-From the repository root on the development machine, choose a fresh artifact directory. Save the edited inventory as `~/.config/dgx-cluster/cluster.toml`.
+From the repository root on the development machine, choose a fresh artifact directory. Save the edited inventory as `~/.config/dgx-cluster/cluster.toml`. The controller release includes `cluster_management/cluster.example.toml`.
 
 ```bash
 artifacts="$HOME/cluster-artifacts"

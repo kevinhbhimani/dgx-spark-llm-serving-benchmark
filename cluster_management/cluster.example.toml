@@ -1,0 +1,48 @@
+schema_version = 1
+default_profile = "all"
+
+[controller]
+node = "gx10-00"
+ssh_target = "spark-head"
+shared_root = "/opt/shared/dgx-cluster"
+results_root = "~/dgx-spark-llm-serving-benchmark/results"
+
+[defaults]
+source_dir = "~/dgx-spark-llm-serving-benchmark"
+python = "/usr/bin/python3"
+ray_port = 6379
+container = "vllm-spark"
+forks = 4
+install_batch = 1
+
+[defaults.env]
+NCCL_IB_DISABLE = "0"
+NCCL_SOCKET_IFNAME = "enP7s7"
+GLOO_SOCKET_IFNAME = "enP7s7"
+
+[nodes.gx10-00]
+hostname = "gx10-00"
+ray_ip = "10.65.0.129"
+
+[nodes.gx10-01]
+hostname = "gx10-01"
+ssh_target = "gx10-01"
+ray_ip = "10.65.0.130"
+
+[nodes.gx10-02]
+hostname = "gx10-02"
+ssh_target = "gx10-02"
+ray_ip = "10.65.0.131"
+
+[nodes.gx10-03]
+hostname = "gx10-03"
+ssh_target = "gx10-03"
+ray_ip = "10.65.0.132"
+
+[profiles.all]
+head = "gx10-00"
+nodes = ["gx10-00", "gx10-01", "gx10-02", "gx10-03"]
+
+[profiles.pair]
+head = "gx10-01"
+nodes = ["gx10-01", "gx10-02"]

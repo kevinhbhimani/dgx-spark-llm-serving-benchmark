@@ -1,0 +1,60 @@
+---
+- name: Verify or apply the harness release
+  hosts: "{{ cluster_operation_targets | join(':') }}"
+  gather_facts: false
+  strategy: linear
+  serial: "{{ cluster_release_batch }}"
+  any_errors_fatal: "{{ not (cluster_release_check | bool) }}"
+  tasks:
+    - name: Confirm the target hostname
+      ansible.builtin.command:
+        argv: >-
+          {{ cluster_python_argv + [
+            '-c',
+            'import socket, sys; actual = socket.gethostname().split(".")[0].lower(); expected = sys.argv[1].split(".")[0].lower(); sys.exit(0 if actual == expected else f"Expected hostname {expected}, reached {actual}")',
+            cluster_hostname
+          ] }}
+        chdir: /
+        expand_argument_vars: false
+      changed_when: false
+
+    - name: Run the portable release backend
+      block:
+        - name: Allocate private module transport directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: dgx-cluster-release-
+          register: cluster_backend_directory
+
+        - name: Transfer the controller release backend
+          ansible.builtin.copy:
+            src: "{{ cluster_release_backend }}"
+            dest: "{{ cluster_backend_directory.path }}/cluster-release.pyz"
+            mode: "0600"
+
+        - name: Run harness release operation
+          ansible.builtin.command:
+            argv: >-
+              {{ cluster_python_argv + [
+                cluster_backend_directory.path ~ '/cluster-release.pyz',
+                cluster_release_command,
+                '--source', cluster_source_dir,
+                '--artifact', cluster_release_artifact,
+                '--identity', cluster_release_identity,
+                '--container', cluster_container
+              ] + (['--check'] if cluster_release_check else []) }}
+            chdir: /
+            expand_argument_vars: false
+          environment: "{{ {'HF_CACHE': cluster_env.HF_CACHE} if 'HF_CACHE' in cluster_env else {} }}"
+          throttle: "{{ cluster_release_readers }}"
+          changed_when: not cluster_release_check
+      always:
+        - name: Remove the module transport directory
+          ansible.builtin.file:
+            path: "{{ cluster_backend_directory.path }}"
+            state: absent
+          when: cluster_backend_directory.path is defined
+
+    - name: Complete cluster phase
+      ansible.builtin.debug:
+        msg: "Harness release operation complete"
