@@ -30,6 +30,8 @@ def run_build(arguments: list[str], root: Path) -> None:
 
 
 def build_controller(root: Path, output: Path) -> str:
+    from offline.source_release import git_source_metadata
+
     package = root / "cluster_management"
     output = output.expanduser().absolute()
     if output.exists() or output.is_symlink():
@@ -39,6 +41,7 @@ def build_controller(root: Path, output: Path) -> str:
     backend = root / "offline/cluster_release.py"
     if not backend.is_file():
         raise OSError("Build the controller from the development checkout")
+    revision, working_tree = git_source_metadata(root)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".controller-build-", dir=output.parent) as directory:
         staging = Path(directory)
@@ -69,6 +72,8 @@ def build_controller(root: Path, output: Path) -> str:
             "platform": "linux/arm64",
             "python": "3.12",
             "ansible_core": pins["ansible-core"],
+            "source_revision": revision,
+            "source_working_tree": working_tree,
             "built_utc": datetime.now(timezone.utc).isoformat(),
             "buildx_metadata": json.loads(metadata_path.read_text(encoding="utf-8")),
         }

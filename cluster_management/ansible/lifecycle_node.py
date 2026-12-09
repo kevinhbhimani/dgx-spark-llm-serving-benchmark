@@ -164,13 +164,15 @@ def string(value: object) -> str:
 
 def run(arguments: list[str], *, environment: dict[str, str] | None = None,
         cwd: Path | None = None, timeout: int = COMMAND_TIMEOUT,
-        pass_fds: tuple[int, ...] = ()) -> str:
+        pass_fds: tuple[int, ...] = (), report_diagnostics: bool = False) -> str:
     result = subprocess.run(arguments, env=environment, cwd=cwd, timeout=timeout,
                             capture_output=True, text=True, pass_fds=pass_fds)
     if result.returncode:
         description = " ".join(arguments[:2]) if arguments[0] in ("docker", "ip") else arguments[0]
         detail = (result.stderr or result.stdout).strip()
         raise ValueError(f"{description} failed (exit {result.returncode}): {detail}")
+    if report_diagnostics and result.stderr:
+        print(result.stderr.rstrip(), file=sys.stderr)
     return result.stdout
 
 
@@ -498,7 +500,7 @@ def launch(request: Request, settings: dict[str, str], descriptor: int, starting
     if starting and request.role == "worker":
         args.append(request.endpoint)
     output = run(["bash", str(request.root / "scripts/start_ray.sh"), *args], cwd=request.root,
-                 environment=environment, timeout=600, pass_fds=(descriptor,))
+                 environment=environment, timeout=600, pass_fds=(descriptor,), report_diagnostics=True)
     if output:
         print(output.rstrip(), file=sys.stderr)
 

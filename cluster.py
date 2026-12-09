@@ -182,7 +182,7 @@ def transfer_command(options: Options, inventory: Inventory, operation: Operatio
         else:
             report = stage_artifact(source, Path(endpoint.shared_root).expanduser(), options.check)
         operation.record["artifact_identity"] = report.identity
-        print(report.summary)
+        print(f"{report.summary} (SHA256SUMS {report.identity})")
         return True
     destination = options.destination.expanduser().absolute() if options.destination is not None else None
     if options.action == "results":
