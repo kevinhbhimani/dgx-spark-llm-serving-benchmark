@@ -81,7 +81,9 @@ def excluded_path(name: str) -> bool:
 
 
 def is_packaged_path(root: Path, name: str) -> bool:
-    if excluded_path(name) or name == SOURCE_METADATA:
+    if excluded_path(name) or name == SOURCE_METADATA or PurePosixPath(name).parts[0] in {
+        "cluster.py", "cluster_management",
+    }:
         return False
     path = root / name
     for candidate in (path, *path.parents):
@@ -89,6 +91,7 @@ def is_packaged_path(root: Path, name: str) -> bool:
             break
         if not candidate.is_symlink() and candidate.is_dir() and (
             (candidate / "BUNDLE_INFO").is_file() or (candidate / "PATCH_INFO.json").is_file()
+            or (candidate / "controller-release.json").is_file()
         ):
             return False
     return True
@@ -849,6 +852,8 @@ def apply_bundle(bundle: Path, patch: Path) -> None:
 
 def recover_transaction(root: Path) -> None:
     journal = read_mapping(root / TRANSACTION_FILENAME)
+    if "cluster_transaction_version" in journal:
+        raise ValueError("interrupted cluster release operation; retry install or patch from the management head")
     with tempfile.TemporaryDirectory(prefix="offline-source-") as temporary:
         stage = Path(temporary)
         for key in ("before", "after"):

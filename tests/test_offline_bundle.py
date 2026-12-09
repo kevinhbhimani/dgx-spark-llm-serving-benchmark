@@ -27,10 +27,12 @@ class OfflineBundleTests(unittest.TestCase):
         for directory in (self.offline_directory, self.scripts_directory, self.commands_directory):
             directory.mkdir(parents=True)
         for name in ("build_bundle.sh", "Dockerfile.ray", "image_archive_platform.py",
-                     "install_offline.sh", "source_release.py"):
+                     "install_offline.sh", "source_release.py", "cluster_release.py"):
             shutil.copy2(ROOT / "offline" / name, self.offline_directory / name)
-        for name in ("load_env.sh", "runtime_defaults.sh", "ray-runtime-constraints.txt"):
+        for name in ("load_env.sh", "runtime_defaults.sh", "ray-runtime-constraints.txt",
+                     "resource_manager.py", "ray_image_fingerprint.py"):
             shutil.copy2(ROOT / "scripts" / name, self.scripts_directory / name)
+        shutil.copytree(ROOT / "scripts/contracts", self.scripts_directory / "contracts")
         shutil.copy2(ROOT / "requirements.lock", self.repository / "requirements.lock")
         self.command_log = self.root / "commands.jsonl"
         self.output_directory = self.offline_directory / "offline-bundle"

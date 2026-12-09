@@ -24,6 +24,14 @@ fi
 echo "[offline] verifying checksums"
 sha256sum -c SHA256SUMS
 
+if grep -Eq '^[0-9a-f]{64}  (\./)?cluster-release\.pyz$' SHA256SUMS; then
+  bundle_identity="$(sha256sum SHA256SUMS)"
+  exec python3 "$BUNDLE_DIR/cluster-release.pyz" install \
+    --source="${SRC_DIR:-$HOME/dgx-spark-llm-serving-benchmark}" \
+    --artifact="$BUNDLE_DIR" --identity="${bundle_identity%% *}" \
+    --container="${VLLM_CONTAINER:-vllm-spark}"
+fi
+
 bundle_format=""
 derived_image=""
 derived_config_digest=""
