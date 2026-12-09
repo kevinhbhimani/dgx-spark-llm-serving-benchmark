@@ -4,7 +4,8 @@
 # MODELS_YAML=configs/nodes4-qwen-llama.yaml \
 # CONFIG_YAML=configs/experiment-nodes4-qwen-llama.yaml \
 # CONCURRENCIES='1 8 32 64 128' REPEATS=1 CANARY_FIRST=0 \
-# OUT_DIR=nodes4-qwen-llama timeout --kill-after=5m 1795m scripts/run_job.sh
+# SMOKE_LABEL=llama3.1-8b-nvfp4 SMOKE_CONCURRENCIES=1 \
+# OUT_DIR=nodes4-qwen-llama scripts/run_preflight_then_benchmark.sh
 gpu_util_default: 0.75
 
 models:

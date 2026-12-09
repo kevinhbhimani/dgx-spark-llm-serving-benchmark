@@ -1,0 +1,10 @@
+% Requires \usepackage{booktabs}.
+\begin{tabular}{l r r r r r r r r r r r r r r }
+\toprule
+Config & HF weight (GiB) & HF KV (GiB) & Worker weight (GiB) & Worker KV (GiB) & KV tokens & GPU blocks & Block & KV dtype & GPU mem util & max\_model\_len & max conc. & Hybrid cache & KV token source & vLLM \\
+\midrule
+tp4 & -- & -- & 1.4 & 38.3 & 2,422,288 & 151,393 & 16 & fp8\_e4m3 & 0.35 & 8,704 & 278.3 & no & vllm\_startup\_log & 0.29.0+5013de39.dev \\
+pp4 & -- & -- & 1.0 & 38.5 & 2,509,648 & 156,853 & 16 & fp8\_e4m3 & 0.35 & 8,704 & 288.3 & no & vllm\_startup\_log & 0.29.0+5013de39.dev \\
+\bottomrule
+\end{tabular}
+% HF weight/KV columns are optional full-model estimates. Worker columns come from the vLLM startup log and are per serving worker.
