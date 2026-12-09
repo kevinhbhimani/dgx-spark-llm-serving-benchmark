@@ -57,6 +57,9 @@ class SweepFailureIsolationTests(unittest.TestCase):
             "  shift\n"
             "done\n"
             "printf '%s\\n' \"$concurrency\" >> \"$FAKE_PYTHON_LOG\"\n"
+            "if [[ \"$concurrency\" == 2 && \"${FAKE_SERVER_OOM:-0}\" == 1 ]]; then\n"
+            "  echo 'torch.OutOfMemoryError: CUDA out of memory' >> \"$SERVER_LOG\"\n"
+            "fi\n"
             "[[ \"$concurrency\" != 2 ]] || exit 19\n"
             "exit 0\n",
         )
@@ -103,8 +106,12 @@ class SweepFailureIsolationTests(unittest.TestCase):
         server_down: bool = False,
         model_mismatch: bool = False,
         worker_selected_as_head: bool = False,
+        server_oom: bool = False,
+        startup_oom: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
+        server_log = self.root / "server.log"
+        server_log.write_text("torch.OutOfMemoryError: CUDA out of memory\n" if startup_oom else "")
         env.update({
             "PATH": f"{self.bin}:{env['PATH']}",
             "OUT_DIR": str(self.out_dir),
@@ -121,6 +128,8 @@ class SweepFailureIsolationTests(unittest.TestCase):
             "FAKE_PYTHON_LOG": str(self.python_log),
             "FAKE_SERVER_DOWN": "1" if server_down else "0",
             "FAKE_MODEL_MISMATCH": "1" if model_mismatch else "0",
+            "FAKE_SERVER_OOM": "1" if server_oom else "0",
+            "SERVER_LOG": str(server_log),
             "ENV_FILE": str(self.root / "missing.env"),
         })
         command = [str(ROOT / "scripts/run_all.sh"), "single"]
@@ -158,6 +167,19 @@ class SweepFailureIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.python_log.read_text().splitlines(), ["1", "2"])
         self.assertIn("expected model org/model is not served", result.stderr)
+
+    def test_serving_oom_stops_the_model_sweep_with_a_distinct_status(self) -> None:
+        result = self._run_sweep(server_oom=True)
+
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.python_log.read_text().splitlines(), ["1", "2"])
+        self.assertIn("stopping after a serving memory failure", result.stderr)
+
+    def test_startup_log_does_not_classify_a_later_point_failure_as_oom(self) -> None:
+        result = self._run_sweep(startup_oom=True)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.python_log.read_text().splitlines(), ["1", "2", "3"])
 
     def test_yaml_selected_worker_can_run_as_head(self) -> None:
         result = self._run_sweep(worker_selected_as_head=True)

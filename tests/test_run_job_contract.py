@@ -197,6 +197,8 @@ PURGE_WEIGHTS=1
 REPEATS=2
 CONCURRENCIES='1 4'
 ALLOW_CANARY_FAILURES=0
+MODEL_MEMORY_FAILURE_STATUS=4
+declare -A MEMORY_FAILED_PLACEMENTS=()
 FAILED=()
 MODEL_GROUPS=('model-a|1|1:single:model-a;1:tp2:model-a;2:tp2:model-a;2:single:model-a')
 '''
@@ -217,6 +219,59 @@ MODEL_GROUPS=('model-a|1|1:single:model-a;1:tp2:model-a;2:tp2:model-a;2:single:m
                 self.assertIn("PURGE_COMPILE_CACHE=1", cleanup)
                 self.assertIn("PURGE_WEIGHTS=0", cleanup)
                 self.assertIn("PURGE_CACHE_GARBAGE=0", cleanup)
+
+    def test_campaign_continues_after_canary_and_measurement_memory_failures(self) -> None:
+        source = (ROOT / "scripts/run_job.sh").read_text()
+        functions: list[str] = []
+        for name in ("leg", "canary_pass", "measure_group"):
+            start = source.index(f"\n{name}() {{\n") + 1
+            end = source.index("\n}\n", start) + 3
+            functions.append(source[start:end])
+        setup = r'''
+set -euo pipefail
+log() { echo "$*" >&2; }
+ray_ok() { return 0; }
+run_child() { "$@"; }
+acquire_group() { return 0; }
+purge_group() { return 0; }
+wait_for_resources_idle() { return 0; }
+group_status() { return 3; }
+env() {
+  local configuration="${@: -1}"
+  if [[ "$*" == *CANARY_ONLY=1* ]]; then
+    echo "canary:$configuration"
+    [[ "$configuration" == single ]] && return "$FIRST_CANARY_STATUS"
+    return "$OTHER_CANARY_STATUS"
+  fi
+  configuration="${@: -2:1}"
+  echo "measure:$configuration"
+  [[ "$configuration" == tp2 ]] && return "$MODEL_MEMORY_FAILURE_STATUS"
+  return 0
+}
+SINGLE_NODE_ONLY=0 WORKER_SCOPE=required PURGE_WEIGHTS=1 REPEATS=2 CONCURRENCIES=1
+ALLOW_CANARY_FAILURES=0 MODEL_MEMORY_FAILURE_STATUS=4
+FAILED=()
+declare -A MEMORY_FAILED_PLACEMENTS=()
+MODEL_GROUPS=('model-a|1|1:single:model-a;1:tp2:model-a;1:pp2:model-a;2:tp2:model-a;2:pp2:model-a;2:single:model-a')
+'''
+        for first_status, other_status, expected_status in ((4, 0, 0), (1, 0, 1), (4, 4, 1)):
+            with self.subTest(first_status=first_status, other_status=other_status):
+                result = subprocess.run(
+                    ["bash", "-c", setup + "\n".join(functions)
+                     + '\ncanary_pass\nmeasure_group model-a 1 "${MODEL_GROUPS[0]##*|}"\n'],
+                    env={**os.environ, "FIRST_CANARY_STATUS": str(first_status),
+                         "OTHER_CANARY_STATUS": str(other_status)},
+                    text=True, capture_output=True, timeout=15, check=False,
+                )
+                self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
+                expected_commands = ["canary:single", "canary:tp2", "canary:pp2"]
+                if expected_status == 0:
+                    expected_commands += ["measure:tp2", "measure:pp2", "measure:pp2"]
+                self.assertEqual(
+                    [line for line in result.stdout.splitlines()
+                     if line.startswith(("canary:", "measure:"))],
+                    expected_commands,
+                )
 
     def test_smoke_reuses_validated_cache_for_canary_and_replicates(self) -> None:
         source = (ROOT / "scripts/hardware_smoke.sh").read_text()

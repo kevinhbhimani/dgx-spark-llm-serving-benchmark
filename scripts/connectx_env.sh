@@ -11,6 +11,14 @@ if [[ "${DROP_CACHES:-0}" != "0" ]]; then
 fi
 resolve_single_node_mode || return $? 2>/dev/null || exit $?
 
+MODEL_MEMORY_FAILURE_STATUS=4
+has_model_memory_error() {
+  grep -iE \
+    -e 'MEMORY PREFLIGHT FAILED:|out of memory|OutOfMemoryError|CUDA error: memory allocation' \
+    -e 'No available memory for the cache blocks|Free memory on device .*less than desired GPU memory utilization' \
+    >/dev/null
+}
+
 LOCAL_HOSTNAME="$(hostname -s | tr '[:upper:]' '[:lower:]')"
 SOLO_LOOPBACK_ADDRESS=127.0.0.1
 LOCAL_IP="${RAY_NODE_IP:-$SOLO_LOOPBACK_ADDRESS}"

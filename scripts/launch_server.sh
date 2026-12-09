@@ -298,11 +298,14 @@ PY
 # Grace exposes one unified CPU/GPU memory pool. Reclaim clean Hugging Face
 # file pages without host-wide cache eviction or anonymous-memory pressure.
 _check_local_memory() {
-  echo "[launch] preflight: local free memory vs GPU_UTIL=$GPU_UTIL"
+  echo "[launch] preflight: local MemAvailable vs GPU_UTIL=$GPU_UTIL"
   GPU_UTIL="$GPU_UTIL" HF_CACHE="$HF_CACHE" python3 - <<'PY'
 import os
 
-def meminfo():
+GIBIBYTE = 1 << 30
+CACHE_RECLAIM_RESERVE = 2 * GIBIBYTE
+
+def meminfo() -> tuple[int, int, int]:
     fields = {}
     with open("/proc/meminfo") as handle:
         for line in handle:
@@ -313,9 +316,9 @@ def meminfo():
 util = float(os.environ["GPU_UTIL"])
 free, available, total = meminfo()
 need = util * total
-if free < need <= available - (2 << 30):
-    print(f"[launch]   free {free / 2**30:.1f} GiB, available "
-          f"{available / 2**30:.1f} GiB: dropping clean HF file cache")
+if free < need <= available - CACHE_RECLAIM_RESERVE:
+    print(f"[launch]   attempting clean HF file-page reclamation "
+          f"(free {free / GIBIBYTE:.1f} GiB, available {available / GIBIBYTE:.1f} GiB)")
     cache = os.environ.get("HF_CACHE", "")
     for root, _dirs, files in os.walk(cache):
         for name in files:
@@ -331,36 +334,32 @@ if free < need <= available - (2 << 30):
             except OSError:
                 pass
     free, available, total = meminfo()
-ok = free >= need
-print(f"[launch]   free {free / 2**30:.1f} (available "
-      f"{available / 2**30:.1f}) of {total / 2**30:.1f} GiB, "
-      f"need {need / 2**30:.1f} GiB: {'ok' if ok else 'LOW'}")
-if not ok:
+has_enough_memory = available >= need
+print(f"[launch]   available {available / GIBIBYTE:.1f} of {total / GIBIBYTE:.1f} GiB "
+      f"(free {free / GIBIBYTE:.1f} GiB), need {need / GIBIBYTE:.1f} GiB: "
+      f"{'ok' if has_enough_memory else 'LOW'}")
+if not has_enough_memory:
     raise SystemExit(
-        "[launch] PREFLIGHT FAILED: local memory remains low; release memory "
-        "from your own processes or ask the administrator to inspect the node")
+        "[launch] MEMORY PREFLIGHT FAILED: local MemAvailable is below the target")
 PY
 }
 
-# vLLM refuses to start when any node's free memory is below GPU_UTIL x total
-# (on Grace unified memory, CUDA free tracks the host's MemFree, measured ~0.5
-# GiB apart). Check every Ray node up front so the failure names the offending
-# node, instead of surfacing minutes later as an EngineCore traceback from a
-# remote worker. When a node is only low because of page cache (MemAvailable
-# high and MemFree low, the false-OOM mode described in README troubleshooting,
-# reclaim checkpoint pages directly on a pinned Ray task. If unrelated cache
-# remains, fail rather than creating memory pressure across the shared node.
+# vLLM also checks CUDA free memory during startup. Clean checkpoint pages
+# can be reclaimed on each Ray node before that check.
 _check_cluster_memory() {
-  echo "[launch] preflight: free memory on all Ray nodes vs GPU_UTIL=$GPU_UTIL"
+  echo "[launch] preflight: MemAvailable on all Ray nodes vs GPU_UTIL=$GPU_UTIL"
   if ! docker exec -i "${hf_cache_env[@]}" -e GPU_UTIL="$GPU_UTIL" \
     -e "EXPECTED_RAY_IPS=$HEAD_IP $RAY_WORKER_IPS" "$VLLM_CONTAINER" python3 -u - <<'PY'
 import os, sys
 import ray
 
+GIBIBYTE = 1 << 30
+CACHE_RECLAIM_RESERVE = 2 * GIBIBYTE
+
 util = float(os.environ["GPU_UTIL"])
 ray.init(address="auto", log_to_driver=False)
 
-def meminfo():
+def meminfo() -> tuple[int, int, int]:
     fields = {}
     with open("/proc/meminfo") as f:
         for line in f:
@@ -368,7 +367,7 @@ def meminfo():
             fields[key] = int(value.split()[0]) * 1024
     return fields["MemFree"], fields["MemAvailable"], fields["MemTotal"]
 
-def reclaim_cache(need):
+def reclaim_cache() -> None:
     # Drop only clean checkpoint pages. Never allocate against the node just to
     # force general cache eviction: doing so can swap unrelated user processes.
     cache_root = os.environ.get("HF_HUB_CACHE", "/hf-cache/hub")
@@ -397,21 +396,22 @@ low = []
 for ip in sorted(expected_ips):
     pin = {"resources": {f"node:{ip}": 0.001}, "num_cpus": 0}
     probe = ray.remote(**pin)(meminfo)
-    free, avail, total = ray.get(probe.remote(), timeout=60)
+    free, available, total = ray.get(probe.remote(), timeout=60)
     need = util * total
-    if free < need <= avail - (2 << 30):
-        print(f"[launch]   node {ip}: free {free / 2**30:.1f} GiB but available "
-              f"{avail / 2**30:.1f} GiB is page cache; reclaiming")
-        ray.get(ray.remote(**pin)(reclaim_cache).remote(int(need)), timeout=600)
-        free, avail, total = ray.get(probe.remote(), timeout=60)
-    ok = free >= need
-    print(f"[launch]   node {ip}: free {free / 2**30:.1f} (available "
-          f"{avail / 2**30:.1f}) of {total / 2**30:.1f} GiB, "
-          f"need {need / 2**30:.1f} GiB: {'ok' if ok else 'LOW'}")
-    if not ok:
+    if free < need <= available - CACHE_RECLAIM_RESERVE:
+        print(f"[launch]   node {ip}: attempting clean HF file-page reclamation "
+              f"(free {free / GIBIBYTE:.1f} GiB, available {available / GIBIBYTE:.1f} GiB)")
+        ray.get(ray.remote(**pin)(reclaim_cache).remote(), timeout=600)
+        free, available, total = ray.get(probe.remote(), timeout=60)
+    has_enough_memory = available >= need
+    print(f"[launch]   node {ip}: available {available / GIBIBYTE:.1f} of "
+          f"{total / GIBIBYTE:.1f} GiB (free {free / GIBIBYTE:.1f} GiB), "
+          f"need {need / GIBIBYTE:.1f} GiB: {'ok' if has_enough_memory else 'LOW'}")
+    if not has_enough_memory:
         low.append(ip)
 if low:
-    print(f"[launch] PREFLIGHT FAILED: low free memory on {', '.join(low)}", file=sys.stderr)
+    print(f"[launch] MEMORY PREFLIGHT FAILED: MemAvailable is below the target on "
+          f"{', '.join(low)}", file=sys.stderr)
     sys.exit(1)
 PY
   then

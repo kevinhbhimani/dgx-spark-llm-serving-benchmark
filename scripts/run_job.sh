@@ -29,10 +29,10 @@
 #      campaign plan, Ray health, idle GPUs, Ray runtime identity, Ray
 #      all-reduce gate; the send/recv microbench is recorded too (non-fatal)
 #   2. canary pass: every model is launched once under every config
-#      with the strict stream contract. Failures are collected and
-#      the job stops before any measurement if one failed. CANARY_FIRST=auto
-#      (default) skips the pass once it has succeeded for this source,
-#      matrix, image, and network policy.
+#      with the strict stream contract. Memory failures skip the affected
+#      model/configuration. Other failures require ALLOW_CANARY_FAILURES=1.
+#      CANARY_FIRST=auto skips a successful pass for the same source, matrix,
+#      image, and network policy.
 #   3. measurement pass: run the scheduled model groups
 #   4. finalization: verify, plots and tables, replicate statistics, NCCL
 #      transport audit, comparison with the TCP baseline, sealed manifest
@@ -373,6 +373,7 @@ exec > >(tee -a "$LOG") 2>&1
 
 log() { echo "[job $(date '+%F %T')] $*"; }
 FAILED=()
+declare -A MEMORY_FAILED_PLACEMENTS=()
 ACTIVE_CHILD=""
 WORKER_SCOPE="$(solo_resource_scope)"
 if (( RAY_CLUSTER_NODE_COUNT == 0 )) && [[ "$SINGLE_NODE_ONLY" != "1" ]]; then
@@ -462,6 +463,9 @@ leg() {
       exit 1
     fi
     log "shared resources are idle; continuing to the next independent leg"
+    if (( ! is_optional )); then
+      return "$status"
+    fi
   fi
 }
 
@@ -588,6 +592,7 @@ group_status() {
   IFS=';' read -ra step_list <<<"$steps"
   for step in "${step_list[@]}"; do
     IFS=':' read -r rep config label <<<"$step"
+    [[ -n "${MEMORY_FAILED_PLACEMENTS[$label/$config]:-}" ]] && continue
     [[ -n "${seen[$config:$label]:-}" ]] && continue
     seen[$config:$label]=1
     rc=0
@@ -604,7 +609,7 @@ group_status() {
 }
 
 canary_pass() {
-  local entry labels needs_dual steps step rep config label purge_status
+  local entry labels needs_dual steps step rep config label status passed=0
   local -a failures=() step_list=()
   log "=== canary pass: ${#MODEL_GROUPS[@]} model group(s) ==="
   for entry in "${MODEL_GROUPS[@]}"; do
@@ -624,10 +629,18 @@ canary_pass() {
         if [[ "$SINGLE_NODE_ONLY" != "1" ]]; then
           ray_ok || { log "Ray cluster lost during the canary pass"; exit 1; }
         fi
-        if ! run_child env RUN_JOB_CACHE_READY=1 CANARY_ONLY=1 \
+        if run_child env RUN_JOB_CACHE_READY=1 CANARY_ONLY=1 \
             SKIP_DONE=0 MODEL_LABELS="$label" \
             scripts/run_models.sh "$config"; then
-          failures+=("$label/$config")
+          passed=$((passed + 1))
+        else
+          status=$?
+          if (( status == MODEL_MEMORY_FAILURE_STATUS )); then
+            MEMORY_FAILED_PLACEMENTS[$label/$config]=1
+            log "canary memory failure for $label/$config. Skipping its measurements."
+          else
+            failures+=("$label/$config")
+          fi
           if ! wait_for_resources_idle "$WORKER_SCOPE"; then
             log "shared resources are not idle after canary $label/$config; stopping the canary pass"
             exit 1
@@ -638,8 +651,8 @@ canary_pass() {
     if run_child purge_group "$labels"; then
       :
     else
-      purge_status=$?
-      log "cache purge failed (rc=$purge_status) for $labels; aborting because cache state is shared"
+      status=$?
+      log "cache purge failed (rc=$status) for $labels; aborting because cache state is shared"
       exit 1
     fi
   done
@@ -650,7 +663,15 @@ canary_pass() {
       log "fix the model cache, matrix, or image and rerun"
       exit 1
     fi
-    log "ALLOW_CANARY_FAILURES=1: measuring the models that passed"
+    log "ALLOW_CANARY_FAILURES=1: continuing after canary failures"
+    return 0
+  fi
+  if (( ${#MEMORY_FAILED_PLACEMENTS[@]} )); then
+    if (( passed == 0 )); then
+      log "canary pass FAILED: all placements ran out of memory or fell below the memory target"
+      exit 1
+    fi
+    log "canary pass completed with memory failures in ${#MEMORY_FAILED_PLACEMENTS[@]} placement(s)"
     return 0
   fi
   canary_identity > "$CAMPAIGN_RESULTS_DIR/.canary_passed"
@@ -667,7 +688,7 @@ measure_group() {
   status=0
   group_status "$steps" || status=$?
   if [[ "$status" == "0" ]]; then
-    log "$labels: every replicate is complete"
+    log "$labels: no remaining replicates to launch"
     return 0
   elif [[ "$status" != "3" ]]; then
     log "$labels: resume status validation failed; aborting because campaign state is not trustworthy"
@@ -690,14 +711,20 @@ measure_group() {
   IFS=';' read -ra step_list <<<"$steps"
   for step in "${step_list[@]}"; do
     IFS=':' read -r rep config label <<<"$step"
+    [[ -n "${MEMORY_FAILED_PLACEMENTS[$label/$config]:-}" ]] && continue
     if [[ "$SINGLE_NODE_ONLY" != "1" ]]; then
       ray_ok || { log "Ray cluster lost during measurements"; exit 1; }
     fi
+    status=0
     leg "$label $config replicate $rep/$REPEATS" \
       env RUN_JOB_CACHE_READY=1 REPEATS="$REPEATS" ONLY_REPEAT="$rep" \
           MODEL_LABELS="$label" \
           CONCURRENCIES="$CONCURRENCIES" EXPECTED_CONCURRENCIES="$CONCURRENCIES" \
-          scripts/run_models.sh "$config" --skip-done
+          scripts/run_models.sh "$config" --skip-done || status=$?
+    if (( status == MODEL_MEMORY_FAILURE_STATUS )); then
+      MEMORY_FAILED_PLACEMENTS[$label/$config]=1
+      log "memory failure for $label/$config. Skipping its remaining replicates."
+    fi
   done
   if [[ "$PURGE_WEIGHTS" == "1" ]]; then
     log "=== cleanup: purge $labels ==="
@@ -771,6 +798,9 @@ if [[ "$STOP_AFTER_CANARY" == "1" ]]; then
   exit 0
 fi
 
+for placement in "${!MEMORY_FAILED_PLACEMENTS[@]}"; do
+  FAILED+=("$placement: canary memory failure")
+done
 for entry in "${MODEL_GROUPS[@]}"; do
   IFS='|' read -r group_labels group_dual group_steps <<<"$entry"
   measure_group "$group_labels" "$group_dual" "$group_steps"

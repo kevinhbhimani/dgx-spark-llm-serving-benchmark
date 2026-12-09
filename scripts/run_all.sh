@@ -142,7 +142,7 @@ run_point() {
 }
 
 POINT_FAILURES=()
-CAMPAIGN_ABORTED=0
+SWEEP_ABORT_STATUS=0
 
 server_is_healthy() {
   local body
@@ -166,7 +166,10 @@ raise SystemExit(0 if any(model.get("id") == sys.argv[1] for model in models)
 }
 
 run_scheduled_point() {
-  local rep="$1" c="$2" status=0
+  local rep="$1" c="$2" status=0 server_log_bytes=""
+  if [[ -f "$SERVER_LOG" ]]; then
+    server_log_bytes="$(stat -c %s -- "$SERVER_LOG" 2>/dev/null)" || server_log_bytes=""
+  fi
   if run_point "$rep" "$c"; then
     return 0
   else
@@ -178,10 +181,16 @@ run_scheduled_point() {
        "model=${MODEL:-unknown} revision=${MODEL_REVISION:-unknown} config=$LABEL" \
        "repeat=$rep concurrency=$c head=${HEAD_IP:-unknown}" \
        "workers=${RAY_WORKER_IPS:-none} results=$OUT_DIR" \
-       "server_log=${SERVER_LOG:-none}; checking shared serving state" >&2
+       "server_log=${SERVER_LOG:-none}" >&2
+  if [[ -n "$server_log_bytes" ]] && \
+      tail -c "+$((server_log_bytes + 1))" -- "$SERVER_LOG" | has_model_memory_error; then
+    echo "[sweep] stopping after a serving memory failure" >&2
+    SWEEP_ABORT_STATUS="$MODEL_MEMORY_FAILURE_STATUS"
+    return 1
+  fi
   if ! server_is_healthy; then
     echo "[sweep] stopping because shared serving state is unhealthy" >&2
-    CAMPAIGN_ABORTED=1
+    SWEEP_ABORT_STATUS=1
     return 1
   fi
   echo "[sweep] shared serving state is healthy; continuing to the next point" >&2
@@ -204,14 +213,14 @@ if [[ -n "$SWEEP_SCHEDULE" ]]; then
       echo "[sweep] schedule concurrency $c is outside EXPECTED_CONCURRENCIES" >&2
       exit 1
     fi
-    if ! run_scheduled_point "$rep" "$c" && (( CAMPAIGN_ABORTED )); then
+    if ! run_scheduled_point "$rep" "$c" && (( SWEEP_ABORT_STATUS )); then
       break
     fi
   done
 else
   for rep in $(seq 1 "$REPEATS"); do
     for c in $CONCURRENCIES; do
-      if ! run_scheduled_point "$rep" "$c" && (( CAMPAIGN_ABORTED )); then
+      if ! run_scheduled_point "$rep" "$c" && (( SWEEP_ABORT_STATUS )); then
         break 2
       fi
     done
@@ -219,13 +228,16 @@ else
 fi
 
 if (( ${#POINT_FAILURES[@]} )); then
-  if (( CAMPAIGN_ABORTED )); then
-    echo "[sweep] ${#POINT_FAILURES[@]} independent point(s) failed before shared serving state became unhealthy:" >&2
+  if (( SWEEP_ABORT_STATUS )); then
+    echo "[sweep] ${#POINT_FAILURES[@]} independent point(s) failed before the sweep stopped:" >&2
   else
     echo "[sweep] ${#POINT_FAILURES[@]} independent point(s) failed; completed remaining safe points:" >&2
   fi
   printf '  - %s\n' "${POINT_FAILURES[@]}" >&2
   echo "[sweep] results are partial; rerun with --skip-done to fill the missing points" >&2
+  if (( SWEEP_ABORT_STATUS )); then
+    exit "$SWEEP_ABORT_STATUS"
+  fi
   exit 1
 fi
 

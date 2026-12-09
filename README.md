@@ -490,12 +490,12 @@ generated tokens. The default full workload needs at least `8704` because its
 largest request is `8192` input tokens and `512` output tokens. The launcher
 defaults to `8704`; if you lower it, also lower the largest workload bucket.
 
-On Grace unified memory, clean page cache can make `MemFree` smaller than
-`MemAvailable`. The server memory preflight attempts to reclaim clean Hugging
-Face file pages with `posix_fadvise` when `MemAvailable` covers the target plus
-its 2 GiB reserve. It checks the `GPU_UTIL x MemTotal` threshold and stops the
-launch if memory remains insufficient. It does not flush unrelated host cache.
-Reclamation is advisory and does not guarantee enough free memory.
+On Grace unified memory, the launch preflight requires `MemAvailable` from
+`/proc/meminfo` to meet `GPU_UTIL x MemTotal`. When `MemFree` is below the target
+and `MemAvailable` exceeds it by at least 2 GiB, the launcher requests clean
+Hugging Face file-page reclamation with `posix_fadvise`. The launch proceeds
+if `MemAvailable` meets the target after that request. vLLM applies its own
+CUDA memory check during startup.
 
 This procedure differs from revisions that flushed host-wide page cache
 before each model launch. Use a fresh campaign output directory after this
@@ -630,16 +630,10 @@ CONCURRENCIES="1 4 8 16 32 64" scripts/run_models.sh pp2
 scripts/start_ray.sh stop
 ```
 
-For distributed configurations the launcher runs a preflight over the Ray cluster before
-starting `vllm serve`: it reads free memory on every node and fails fast if any
-node is below `GPU_UTIL x total`, which is the same bound vLLM enforces per
-worker at startup (on Grace unified memory, CUDA free memory tracks the host's
-`MemFree`). The preflight attempts clean Hugging Face file-page reclamation
-on each node when reclaimable memory covers the target plus its reserve. It
-checks every node and stops before measurement if free memory remains below
-the target. Without the preflight, the same condition surfaces minutes later
-as an `EngineCore failed to start` traceback from a remote Ray worker. If free
-memory stays tens of GiB below the target, no process owns the allocation,
+The distributed launch preflight applies the `MemAvailable` threshold and
+the clean file-page reclamation rule on every Ray GPU node. It reports each
+node's `MemAvailable`, `MemFree`, and target. If available memory stays tens
+of GiB below the target, no process owns the allocation,
 `nvidia-smi` lists no processes, and `buff/cache` is small, a killed CUDA
 process may have left unified memory allocated in the NVIDIA driver. Dropping
 page cache does not recover that memory. Stop the Ray container
@@ -894,6 +888,12 @@ state remain healthy. Invalid resume state, failed resource preflight, loss of
 Ray, or a failed cache purge stops the campaign. Rerun the same `OUT_DIR` with
 `--skip-done` to fill missing points.
 
+A memory preflight rejection or a logged serving OOM skips the remaining
+runs for that model and configuration during the current campaign. The
+campaign continues with other configurations and models once cleanup confirms
+the serving resources are idle. Skipped work leaves the campaign partial and
+the measurement command returns a failure status after the remaining work.
+
 ### Final unattended campaign
 
 `OUT_DIR` selects a campaign prefix or a complete campaign path. A bare name
@@ -972,9 +972,10 @@ scripts/run_preflight_then_benchmark.sh
 ```
 
 The wrapper starts measurement after the smoke test and forced campaign canary
-pass. `STOP_AFTER_CANARY=1 scripts/run_job.sh` runs the campaign canary alone.
-`ALLOW_CANARY_FAILURES=1` permits measurements of passing placements when
-running `scripts/run_job.sh` directly.
+pass. The campaign canary permits memory skips when at least one model and
+configuration passes. `STOP_AFTER_CANARY=1 scripts/run_job.sh` runs the
+campaign canary alone. `ALLOW_CANARY_FAILURES=1` permits measurement after
+other canary failures when running `scripts/run_job.sh` directly.
 
 A paper point is published only with zero failed requests, at least 20
 successful requests, complete required power coverage, and complete unambiguous
@@ -1652,12 +1653,9 @@ log and does not gate a result.
 - A campaign run over the TCP fallback (`NCCL_IB_DISABLE=1`) fails the
   allreduce gate: the default floor of 16 GB/s at 1 GiB is calibrated for
   RDMA. Set `ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8` for the fallback campaign.
-- `PREFLIGHT FAILED` for local memory, or `low free memory` before a tp2/pp2
-  launch: both preflights already drop clean file pages from the Hugging Face
-  cache without applying anonymous-memory pressure. A remaining
-  shortage may be unrelated clean cache, another
-  process on that node (check `ps aux --sort=-rss`), or a `gpu_util` too high
-  for its baseline usage (`util x MemTotal` must fit in `MemFree`).
+- `MEMORY PREFLIGHT FAILED` during launch means `MemAvailable` is below
+  `GPU_UTIL x MemTotal` on the logged node. Inspect node memory with `free -g`
+  and `ps aux --sort=-rss`.
 - `tp2`/`pp2` launch fails with `ray.exceptions.OutOfMemoryError: Task was
   killed due to the node running low on memory` naming one node's IP: Ray's
   node memory monitor killed a worker. Inspect `MemFree`, `MemAvailable`, and
@@ -1677,11 +1675,9 @@ log and does not gate a result.
   an older `index.csv` row was likely missing a trailing newline before another
   run appended, concatenating two rows. New runs guard against this; split the
   concatenated row or start a fresh `OUT_DIR`.
-- The canary pass stops the job: every failure is listed at the end of the
-  pass. Fix the entry or image (a model card's minimum vLLM version is the
-  usual cause), commit, and rerun; the marker `OUT_DIR/.canary_passed` makes
-  later runs skip a pass that already succeeded. `ALLOW_CANARY_FAILURES=1`
-  measures the models that passed.
+- For a blocking canary failure, inspect the failed model and configuration
+  in the canary summary and its server log. A fully successful canary writes
+  `OUT_DIR/results/.canary_passed` for later runs with the same identity.
 - `NCCL used NET/Socket ... although NCCL_IB_DISABLE=0`: the RoCE handshake
   failed and NCCL fell back to TCP, so the launch was refused rather than
   measured as RDMA. Check `ibdev2netdev` on both nodes and the

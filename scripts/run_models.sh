@@ -1182,7 +1182,7 @@ run_one() {
     return 1
   fi
   LAST_SERVER_LOG="$log"
-  echo "[memory] policy: no host-wide cache flush; launch preflights reclaim clean HF file pages when needed" >>"$log"
+  echo "[memory] MemAvailable gates launch. Clean HF file-page reclamation is advisory." >>"$log"
   thermal_log="$CAMPAIGN_LOGS_DIR/thermal_${label}_${CONFIG}_${fingerprint_prefix}_${launch_timestamp}_pid$$.log"
   start_thermal_capture "$thermal_log"
 
@@ -1214,6 +1214,9 @@ run_one() {
   if ! wait_ready "$name" "$log"; then
     echo "[models] skipping $label; see $log" >&2
     cleanup_server || return 1
+    if has_model_memory_error <"$log"; then
+      return "$MODEL_MEMORY_FAILURE_STATUS"
+    fi
     return 1
   fi
   LAST_FAILURE_STAGE="transport-audit"
@@ -1282,9 +1285,9 @@ PY
   LAST_FAILURE_STAGE="measurement"
   env "${sweep_env[@]}" "$HERE/run_all.sh" "$CONFIG" &
   ACTIVE_CHILD=$!
-  if ! wait "$ACTIVE_CHILD"; then
+  wait "$ACTIVE_CHILD" || status=$?
+  if (( status != 0 )); then
     echo "[models] sweep for $label returned an error" >&2
-    status=1
   fi
   ACTIVE_CHILD=""
 
@@ -1292,6 +1295,9 @@ PY
   cleanup_server || return 1
   echo "[models] done $label"
   sleep 5
+  if (( status != 0 )); then
+    LAST_FAILURE_STAGE="measurement"
+  fi
   return "$status"
 }
 
@@ -1300,6 +1306,7 @@ trap 'handle_signal 130' INT
 trap 'handle_signal 143' TERM
 
 FAILURES=0
+FAILURE_STATUS="$MODEL_MEMORY_FAILURE_STATUS"
 FAILED_ITEMS=()
 REQUESTED_REPEAT="$ONLY_REPEAT"
 REPLICATE_IDS=("$REQUESTED_REPEAT")
@@ -1326,13 +1333,9 @@ for entry in "${ENTRIES[@]}"; do
       FAILED_ITEMS+=("$failure")
       echo "[models] FAILURE: $failure; inspect campaign and server logs," \
            "then rerun with --skip-done" >&2
-      # A failed launcher preflight means a node is short on memory; every later
-      # model would fail the same way, so stop instead of cycling through them.
       if [[ -n "$LAST_SERVER_LOG" ]] && \
-          grep -q "PREFLIGHT FAILED" "$LAST_SERVER_LOG" 2>/dev/null; then
-        echo "[models] cluster memory preflight failed for $label; aborting the" \
-             "sweep. Free memory on the low node (see the log), then rerun" \
-             "with --skip-done." >&2
+          grep -qF '[launch] CACHE PREFLIGHT FAILED' "$LAST_SERVER_LOG" 2>/dev/null; then
+        echo "[models] cluster cache preflight failed for $label. Aborting the sweep." >&2
         exit 1
       fi
       if [[ "$CONFIG" != "single" || "$SINGLE_CONTAINER" == "ray" ]]; then
@@ -1354,6 +1357,11 @@ for entry in "${ENTRIES[@]}"; do
         echo "[models] shared resources are not idle after $label; aborting further launches" >&2
         exit 1
       fi
+      if (( status == MODEL_MEMORY_FAILURE_STATUS )); then
+        echo "[models] memory failure for $label/$CONFIG. Skipping its remaining replicates." >&2
+        break
+      fi
+      FAILURE_STATUS=1
       echo "[models] $label replicate $replicate did not complete; continuing to independent work" >&2
     fi
   done
@@ -1362,7 +1370,7 @@ done
 if (( FAILURES > 0 )); then
   echo "[models] $FAILURES model launch(es) failed for $CONFIG; see logs in $CAMPAIGN_LOGS_DIR" >&2
   printf '  - %s\n' "${FAILED_ITEMS[@]}" >&2
-  exit 1
+  exit "$FAILURE_STATUS"
 fi
 
 if [[ "$STATUS_ONLY" == "1" ]]; then

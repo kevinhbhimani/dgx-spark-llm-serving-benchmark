@@ -42,7 +42,7 @@ else
 fi
 echo "[serial] campaign output: $CAMPAIGN_OUT_DIR"
 if env OUT_DIR="$CAMPAIGN_OUT_DIR" SINGLE_NODE_ONLY="$SINGLE_NODE_ONLY" "$HERE/scripts/preflight.sh"; then
-  echo "[serial] all preflights and the canary passed"
+  echo "[serial] preflight gates passed"
 else
   status=$?
   echo "[serial] preflight failed with exit $status; full benchmark was not started" >&2

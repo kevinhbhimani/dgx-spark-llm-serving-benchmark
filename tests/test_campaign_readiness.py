@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import csv
 import hashlib
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -232,6 +234,62 @@ class MicrobenchArtifactTests(unittest.TestCase):
         self.assertIn("RERUN", self._exercise_gate("interconnect", transport="tcp"))
 
 
+class LaunchMemoryTests(unittest.TestCase):
+    def _check_memory(self, scope: str, readings: list[tuple[int, int]]) -> tuple[bool, str]:
+        source = (ROOT / "scripts/launch_server.sh").read_text()
+        function = source.split(f"\n_check_{scope}_memory() {{\n", 1)[1]
+        program = function.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        gibibyte_in_kibibytes = 1 << 20
+        meminfo = mock.Mock(side_effect=[
+            StringIO(f"MemTotal: {100 * gibibyte_in_kibibytes} kB\n"
+                     f"MemFree: {free * gibibyte_in_kibibytes} kB\n"
+                     f"MemAvailable: {available * gibibyte_in_kibibytes} kB\n")
+            for free, available in readings
+        ])
+        ray = mock.Mock()
+        ray.nodes.return_value = [
+            {"NodeManagerAddress": ip, "Alive": True, "Resources": {"GPU": 1}}
+            for ip in ("head", "worker")
+        ]
+        ray.remote.side_effect = lambda **_: lambda function: mock.Mock(remote=function)
+        ray.get.side_effect = lambda result, **_: result
+        output = StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"ray": ray}),
+            mock.patch.dict(os.environ, {"GPU_UTIL": "0.8", "EXPECTED_RAY_IPS": "head worker"}),
+            mock.patch("os.walk", return_value=[]),
+            redirect_stdout(output),
+            redirect_stderr(output),
+        ):
+            try:
+                exec(compile(program, "launch_server.sh", "exec"), {"open": meminfo})
+            except SystemExit as error:
+                print(error, file=sys.stderr)
+                return False, output.getvalue()
+        return True, output.getvalue()
+
+    def test_available_memory_allows_low_free_memory_after_reclaim_attempt(self) -> None:
+        for scope, readings in (
+            ("local", [(63, 90), (63, 90)]),
+            ("cluster", [(63, 90), (63, 90), (70, 80)]),
+        ):
+            with self.subTest(scope=scope):
+                passed, output = self._check_memory(scope, readings)
+                self.assertTrue(passed, output)
+                self.assertIn("attempting clean HF file-page reclamation", output)
+                self.assertIn("(free 63.0 GiB), need 80.0 GiB: ok", output)
+
+    def test_available_memory_below_target_rejects_local_or_worker_launch(self) -> None:
+        for scope, readings, node in (
+            ("local", [(81, 79)], "local"),
+            ("cluster", [(83, 90), (81, 79)], "worker"),
+        ):
+            with self.subTest(scope=scope):
+                passed, output = self._check_memory(scope, readings)
+                self.assertFalse(passed, output)
+                self.assertRegex(output, f"MEMORY PREFLIGHT FAILED:.*{node}")
+
+
 class ReplicateLaunchTests(unittest.TestCase):
     def _launch_ids(self, **overrides):
         source = (ROOT / "scripts/run_models.sh").read_text()
@@ -242,7 +300,7 @@ class ReplicateLaunchTests(unittest.TestCase):
             REPEATS="3", ONLY_REPEAT="", STATUS_ONLY="0", CANARY_ONLY="0",
             STATUS_MISSING="0", CONFIG="single", OUT_DIR="results",
             CAMPAIGN_RESULTS_DIR="results/results",
-            LAST_SERVER_LOG="",
+            LAST_SERVER_LOG="", MODEL_MEMORY_FAILURE_STATUS="4",
         )
         environment.update(overrides)
         result = subprocess.run(
@@ -260,6 +318,30 @@ class ReplicateLaunchTests(unittest.TestCase):
     def test_status_and_canary_are_not_repeated(self):
         self.assertEqual(self._launch_ids(STATUS_ONLY="1"), ["LAUNCH= LIMIT=4"])
         self.assertEqual(self._launch_ids(CANARY_ONLY="1"), ["LAUNCH= LIMIT=4"])
+
+    def test_memory_failure_skips_replicates_and_advances_to_next_model(self) -> None:
+        source = (ROOT / "scripts/run_models.sh").read_text()
+        body = "FAILURES=0" + source.split("\nFAILURES=0", 1)[1]
+        setup = r'''
+set -euo pipefail
+ENTRIES=('large|org/large|revision|64|0.9' 'small|org/small|revision|64|0.8')
+MODEL_MEMORY_FAILURE_STATUS=4
+CONFIG=single SINGLE_CONTAINER=standalone STATUS_ONLY=0 CANARY_ONLY=0
+ONLY_REPEAT='' REPEATS=2 LAST_SERVER_LOG='' RUNTIME_SCOPE=local LOCAL_IP=127.0.0.1
+OUT_DIR=campaign CAMPAIGN_LOGS_DIR=campaign/logs CAMPAIGN_RESULTS_DIR=campaign/results
+wait_for_resources_idle() { return 0; }
+run_one() {
+  echo "$1:$ONLY_REPEAT"
+  LAST_FAILURE_STAGE=readiness-canary
+  if [[ "$1" == large ]]; then return "$MODEL_MEMORY_FAILURE_STATUS"; fi
+}
+'''
+        result = subprocess.run(
+            ["bash", "-c", setup + body],
+            cwd=ROOT, text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["large:1", "small:1", "small:2"])
 
 
 class StartupStallWatchdogTests(unittest.TestCase):
