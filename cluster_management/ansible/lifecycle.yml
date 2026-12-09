@@ -1,0 +1,22 @@
+---
+- name: Probe or operate on cluster nodes
+  hosts: "{{ cluster_operation_targets | join(':') }}"
+  gather_facts: false
+  serial: "{{ 1 if cluster_lifecycle_mutating else '100%' }}"
+  any_errors_fatal: "{{ cluster_lifecycle_mutating | bool }}"
+  tasks:
+    - name: Run node lifecycle action
+      ansible.builtin.command:
+        argv: "{{ cluster_python_argv + ['-B', '-c', cluster_lifecycle_backend | b64decode,
+                  cluster_lifecycle_requests[inventory_hostname]] }}"
+        chdir: /
+        expand_argument_vars: false
+      register: cluster_lifecycle_result
+      changed_when: cluster_lifecycle_mutating and cluster_lifecycle_result.rc == 0
+      until: cluster_lifecycle_result is succeeded
+      retries: "{{ cluster_lifecycle_attempts - 1 }}"
+      delay: 3
+
+    - name: Complete cluster phase
+      ansible.builtin.debug:
+        msg: "{{ cluster_lifecycle_action }} completed"
