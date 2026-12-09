@@ -208,6 +208,8 @@ RAY_CONSTRAINTS="$BUILD_SOURCE_DIR/scripts/ray-runtime-constraints.txt"
 cp "$BUILD_SOURCE_DIR/offline/install_offline.sh" "$STAGING_DIR/install_offline.sh"
 cp "$BUILD_SOURCE_DIR/offline/source_release.py" "$STAGING_DIR/source_release.py"
 chmod +x "$STAGING_DIR/install_offline.sh"
+python3 "$BUILD_SOURCE_DIR/offline/cluster_release.py" pack-backend --source "$BUILD_SOURCE_DIR" \
+  --output "$STAGING_DIR/cluster-release.pyz"
 
 echo "[offline] pulling $VLLM_IMAGE for $TARGET_PLATFORM"
 docker pull --platform "$TARGET_PLATFORM" "$VLLM_IMAGE"
@@ -235,11 +237,14 @@ rm -rf -- "$BUILD_CONTEXT"
 
 echo "[offline] checking image identity in $IMAGE_ARCHIVE"
 IMAGE_IDENTITY="$("${IMAGE_DECOMPRESS_COMMAND[@]}" "$STAGING_DIR/$IMAGE_ARCHIVE" \
-  | python3 "$BUILD_SOURCE_DIR/offline/image_archive_platform.py")"
-read -r IMAGE_PLATFORM DERIVED_CONFIG_DIGEST DERIVED_MANIFEST_DIGEST <<<"$IMAGE_IDENTITY"
+  | python3 "$BUILD_SOURCE_DIR/offline/image_archive_platform.py" --fingerprint)"
+IFS='|' read -r IMAGE_PLATFORM DERIVED_CONFIG_DIGEST DERIVED_MANIFEST_DIGEST DERIVED_FINGERPRINT <<<"$IMAGE_IDENTITY"
 if [[ "$IMAGE_PLATFORM" != "$TARGET_PLATFORM" ]]; then
   echo "[offline] built image platform is $IMAGE_PLATFORM, expected $TARGET_PLATFORM" >&2
   exit 1
+fi
+if [[ -n "$DERIVED_FINGERPRINT" ]]; then
+  printf '%s\n' "$DERIVED_FINGERPRINT" > "$STAGING_DIR/IMAGE_FINGERPRINT"
 fi
 echo "[offline] Ray import verified during the image build"
 
