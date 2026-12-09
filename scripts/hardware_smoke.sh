@@ -110,6 +110,14 @@ print(f"[smoke] {label}: single, gpu_util {gpu_util}, 30 s windows, "
 PY
 
 step() { echo; echo "[smoke] === $* ==="; }
+optional_report() {
+  local name="$1"; shift
+  if "$@"; then
+    step "$name complete"
+  else
+    printf '[smoke] WARNING: optional report failed (rc=%s): %s\n' "$?" "$name" >&2
+  fi
+}
 export MODEL_LABELS="$SMOKE_LABEL" CONCURRENCIES="$SMOKE_CONCURRENCIES"
 export EXPECTED_CONCURRENCIES="$SMOKE_CONCURRENCIES" REPEATS=2
 
@@ -129,17 +137,24 @@ step "resume status (must report complete)"
 STATUS_ONLY=1 scripts/run_models.sh single
 
 step "figures, tables, replicate statistics"
-"$PYTHON" plotting/plot_results.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
+optional_report "figures and summary table" \
+  "$PYTHON" plotting/plot_results.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
   --out "$CAMPAIGN_FIGURES_DIR" --format png --table
-mkdir -p "$CAMPAIGN_FIGURES_DIR/stats"
-"$PYTHON" scripts/variance_report.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
+optional_report "statistics output directory" mkdir -p "$CAMPAIGN_FIGURES_DIR/stats"
+optional_report "replicate statistics" \
+  "$PYTHON" scripts/variance_report.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
   --md "$CAMPAIGN_FIGURES_DIR/stats/replicate_stats.md" >/dev/null
-"$PYTHON" scripts/compare_campaigns.py --new "$CAMPAIGN_RESULTS_DIR/index.csv" \
+optional_report "comparison with the PMBS26 TCP baseline" \
+  "$PYTHON" scripts/compare_campaigns.py --new "$CAMPAIGN_RESULTS_DIR/index.csv" \
   --baseline baselines/pmbs26-tcp/index.csv \
-  --md "$CAMPAIGN_FIGURES_DIR/stats/compare_vs_pmbs26_tcp.md" >/dev/null || true
+  --md "$CAMPAIGN_FIGURES_DIR/stats/compare_vs_pmbs26_tcp.md" >/dev/null
 
 rows="$(($(wc -l < "$CAMPAIGN_RESULTS_DIR/index.csv") - 1))"
 echo
 echo "[smoke] PASSED: $rows measurement rows in $CAMPAIGN_RESULTS_DIR/index.csv"
-echo "[smoke] summary table: $CAMPAIGN_FIGURES_DIR/summary_table.md"
-echo "[smoke] replicate statistics: $CAMPAIGN_FIGURES_DIR/stats/replicate_stats.md"
+if [[ -f "$CAMPAIGN_FIGURES_DIR/summary_table.md" ]]; then
+  echo "[smoke] summary table: $CAMPAIGN_FIGURES_DIR/summary_table.md"
+fi
+if [[ -f "$CAMPAIGN_FIGURES_DIR/stats/replicate_stats.md" ]]; then
+  echo "[smoke] replicate statistics: $CAMPAIGN_FIGURES_DIR/stats/replicate_stats.md"
+fi

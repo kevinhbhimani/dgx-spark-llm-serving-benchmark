@@ -1,10 +1,14 @@
 """Regression checks for independently verified workload and token counts."""
 import asyncio
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from bench import run_benchmark
 from bench.client import (_extract_usage_input_tokens,
                           _extract_usage_output_tokens, RequestRecord, send_request)
 from bench.config import ExperimentConfig
@@ -132,6 +136,50 @@ class WindowFailureTests(unittest.TestCase):
         summary = aggregate([success, warmup_failure], cfg, 10.0, 20.0)
         self.assertEqual(summary["failed_requests_with_window_tokens"], 0)
         _validate_result_quality(summary, cfg)
+
+
+class ThermalCaptureTests(unittest.TestCase):
+    def test_measurement_preserves_available_log_and_tolerates_unreadable_log(self) -> None:
+        phase = {
+            "phase_start": 0.0, "window_start": 1.0, "window_end": 2.0,
+            "nominal_stop": 2.0, "load_stop": 2.0, "actual_end": 2.0,
+        }
+        for has_thermal_log in (True, False):
+            with self.subTest(has_thermal_log=has_thermal_log), tempfile.TemporaryDirectory() as directory:
+                results = Path(directory) / "results"
+                config = Path(directory) / "fixture.yaml"
+                config.write_text("scrape_vllm_metrics: false\n", encoding="utf-8")
+                capture = mock.Mock()
+                capture.poll.return_value = 0
+                warning_log = io.StringIO()
+
+                def start_capture(output_path: Path, **_capture_options: str | None) -> mock.Mock:
+                    if has_thermal_log:
+                        output_path.write_text("synthetic thermal output\n", encoding="utf-8")
+                    else:
+                        output_path.mkdir()
+                    return capture
+
+                with (
+                    mock.patch.object(run_benchmark.sys, "argv", [
+                        "run_benchmark", "--config", str(config), "--out-dir", directory,
+                        "--model", "fixture-model", "--concurrency", "1",
+                    ]),
+                    mock.patch.object(run_benchmark, "_start_thermal_capture", side_effect=start_capture),
+                    mock.patch.object(run_benchmark, "run_phase", return_value=([], phase)) as run_phase,
+                    mock.patch.object(run_benchmark, "collect_deployment_info", return_value={}),
+                    mock.patch.object(run_benchmark, "deployment_fingerprint", return_value="fixture"),
+                    redirect_stderr(warning_log),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    run_benchmark.main()
+
+                run_phase.assert_awaited_once()
+                self.assertTrue((results / "index.csv").is_file())
+                summary_path = next(results.glob("*.summary.json"))
+                artifacts = json.loads(summary_path.read_text(encoding="utf-8"))["artifacts"]
+                self.assertEqual("thermal_samples" in artifacts, has_thermal_log)
+                self.assertEqual("could not read thermal log" in warning_log.getvalue(), not has_thermal_log)
 
 
 if __name__ == "__main__":

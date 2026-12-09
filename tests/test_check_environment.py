@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -180,6 +181,20 @@ class RuntimeIsolationTests(unittest.TestCase):
 
 
 class DistributionValidationTests(unittest.TestCase):
+    def test_absent_report_distribution_warns_and_retains_the_manifest_pin(self) -> None:
+        pin = check_environment.LockedDistribution("matplotlib", "3.11.2")
+        diagnostics = io.StringIO()
+        with (
+            mock.patch.object(check_environment.importlib.metadata, "version",
+                              side_effect=check_environment.importlib.metadata.PackageNotFoundError(pin.name)),
+            mock.patch.object(check_environment.sys, "stderr", diagnostics),
+        ):
+            issues, locked = check_environment.verify_locked_distributions([pin])
+
+        self.assertEqual(issues, [])
+        self.assertEqual(locked, [pin.as_dict()])
+        self.assertIn("WARNING: optional report distribution is missing: matplotlib", diagnostics.getvalue())
+
     def test_every_pin_is_checked_and_missing_or_mismatch_fails(self):
         pins = [
             check_environment.LockedDistribution("one", "1.0"),

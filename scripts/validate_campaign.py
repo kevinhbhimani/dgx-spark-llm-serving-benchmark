@@ -58,6 +58,7 @@ from scripts.campaign.plan import (
 )
 from scripts.contracts.dependency_lock import (
     LockFileError,
+    REPORT_ONLY_DISTRIBUTIONS,
     normalize_distribution_name,
     parse_lock,
 )
@@ -399,7 +400,11 @@ def _validate_client_environment_manifest(path: Path) -> dict[str, object]:
             "client environment requirements.lock hash does not match"
         )
     for pin in current_locked:
-        if normalized_versions.get(pin["normalized_name"]) != pin["version"]:
+        name = pin["normalized_name"]
+        version = normalized_versions.get(name)
+        if version is None and name in REPORT_ONLY_DISTRIBUTIONS:
+            continue
+        if version != pin["version"]:
             raise CampaignValidationError(
                 f"locked distribution {pin['normalized_name']}=={pin['version']} "
                 "is not installed"

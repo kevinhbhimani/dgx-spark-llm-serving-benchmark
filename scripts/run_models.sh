@@ -529,8 +529,12 @@ stop_thermal_capture() {
   if [[ -z "$THERMAL_PID" ]]; then
     return 0
   fi
+  local status=0
   kill -TERM "$THERMAL_PID" 2>/dev/null || true
-  wait "$THERMAL_PID" 2>/dev/null || true
+  wait "$THERMAL_PID" 2>/dev/null || status=$?
+  if (( status != 0 && status != 143 )); then
+    echo "[models] WARNING: thermal sensor capture exited with status $status" >&2
+  fi
   THERMAL_PID=""
 }
 

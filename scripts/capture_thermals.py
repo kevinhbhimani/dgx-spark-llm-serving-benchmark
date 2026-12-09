@@ -10,6 +10,7 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -98,9 +99,18 @@ def write_capture(
     stderr: str,
     return_code: int | None,
     error: str | None,
-) -> None:
+    warn_on_failure: bool = False,
+) -> bool:
     """Append one readable, timestamped sensor-command result."""
     identity = f"node={node_role} ip={node_ip or 'unknown'}"
+    failure = error
+    if not failure and return_code not in (None, 0):
+        failure = f"sensors exited with status {return_code}"
+    if not failure and not stdout.strip():
+        failure = "sensors produced no output"
+    if failure and warn_on_failure:
+        detail = f" ({stderr.strip()})" if stderr.strip() else ""
+        print(f"[thermal] WARNING: {identity}: {failure}{detail}", file=sys.stderr, flush=True)
     with output_lock:
         output.write(f"=== {captured_at_utc} | {identity} | sensors ===\n")
         if stdout.strip():
@@ -115,6 +125,7 @@ def write_capture(
             output.write(f"[sensor capture error: {error}]\n")
         output.write("\n")
         output.flush()
+    return failure is not None
 
 
 def capture_local_sensors(
@@ -126,6 +137,7 @@ def capture_local_sensors(
     interval_seconds: float,
 ) -> None:
     """Periodically capture the local host's sensors output."""
+    has_warned = False
     while not stop_event.is_set():
         started_at = time.monotonic()
         captured_at_utc = timestamp_utc()
@@ -145,7 +157,7 @@ def capture_local_sensors(
         except (OSError, subprocess.TimeoutExpired) as capture_error:
             stdout, stderr, return_code = "", "", None
             error = str(capture_error)
-        write_capture(
+        failed = write_capture(
             output,
             output_lock,
             captured_at_utc=captured_at_utc,
@@ -155,7 +167,9 @@ def capture_local_sensors(
             stderr=stderr,
             return_code=return_code,
             error=error,
+            warn_on_failure=not has_warned,
         )
+        has_warned = has_warned or failed
         if error == "sensors command not found":
             return
         stop_event.wait(max(0.0, interval_seconds - (time.monotonic() - started_at)))
@@ -180,6 +194,7 @@ def capture_worker_sensors(
     """Read timestamped worker sensor output from its persistent SSH stream."""
     if process.stdout is None:
         return
+    has_warned = False
     for line in process.stdout:
         try:
             sample: object = json.loads(line)
@@ -194,11 +209,13 @@ def capture_worker_sensors(
                 stderr=line.rstrip(),
                 return_code=None,
                 error="invalid worker sensor record",
+                warn_on_failure=not has_warned,
             )
+            has_warned = True
             continue
         if not isinstance(sample, dict):
             continue
-        write_capture(
+        failed = write_capture(
             output,
             output_lock,
             captured_at_utc=str(sample.get("captured_at_utc") or timestamp_utc()),
@@ -209,7 +226,9 @@ def capture_worker_sensors(
             return_code=(sample.get("return_code")
                          if isinstance(sample.get("return_code"), int) else None),
             error=(str(sample["error"]) if sample.get("error") else None),
+            warn_on_failure=not has_warned,
         )
+        has_warned = has_warned or failed
         if sample.get("error") == "sensors command not found":
             return
 
@@ -295,6 +314,7 @@ def main() -> int:
                     stderr="",
                     return_code=None,
                     error=f"could not start ssh sensor capture: {error}",
+                    warn_on_failure=True,
                 )
             else:
                 worker_thread = threading.Thread(
@@ -315,6 +335,7 @@ def main() -> int:
                 stderr="",
                 return_code=None,
                 error="worker SSH target was not configured",
+                warn_on_failure=True,
             )
 
         try:
@@ -346,7 +367,7 @@ def main() -> int:
                         )
                 if worker_process.stderr is not None:
                     stderr = worker_process.stderr.read().strip()
-                    if stderr:
+                    if stderr or worker_process.returncode:
                         write_capture(
                             output,
                             output_lock,
@@ -357,6 +378,7 @@ def main() -> int:
                             stderr=stderr,
                             return_code=worker_process.returncode,
                             error="ssh sensor stream ended",
+                            warn_on_failure=worker_process.returncode != 0,
                         )
             local_thread.join(
                 timeout=SENSOR_COMMAND_TIMEOUT_SECONDS + SENSOR_STOP_GRACE_SECONDS

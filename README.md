@@ -228,9 +228,10 @@ Client-side requirements:
 
 - Python 3.12 or newer in a real virtual environment, with user-site packages
   disabled.
-- The exact direct and transitive packages from `requirements.lock` for final
-  results. Use `requirements.txt` only when intentionally developing or
-  refreshing the lock.
+- The exact benchmark client packages from `requirements.lock` for final
+  results. The environment check warns when report-only packages are absent.
+  Installed packages are checked against their pins. Use `requirements.txt`
+  when developing or refreshing the lock.
 - Network access from the benchmark client to the vLLM server and its `/metrics`
   endpoint.
 - A Hugging Face tokenizer matching the served model for exact input lengths.
@@ -1234,10 +1235,10 @@ Every measurement point writes these files under `out_dir`:
   power samples used for window integration, with GPU temperature in Celsius
   and GPU/node identity when the sensor reports it. It is written whenever a
   power backend is active.
-- `<run_tag>.thermal.log`: timestamped output from `sensors`, sampled once per
-  second on the head and, for dual-node runs, the worker. The summary records
-  its path, SHA-256, and byte count under `artifacts.thermal_samples`. Canary
-  captures use the same format in the campaign `logs/` directory.
+- `<run_tag>.thermal.log`: optional timestamped output from `sensors` on the
+  head. The summary records the path, SHA-256, and byte count when the log is
+  readable. Canary captures use the same format in the campaign `logs/`
+  directory. Missing sensor tools and capture failures produce warnings.
 - `<run_tag>.vllm_metrics.jsonl`: timestamped raw values and label sets for the
   required vLLM Prometheus series whenever metrics scraping is active.
 - `<run_tag>.summary.json`: aggregate metrics, capacity samples, server-side

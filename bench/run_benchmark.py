@@ -87,7 +87,8 @@ def _start_thermal_capture(
             text=True,
         )
     except OSError as error:
-        print(f"[bench] WARNING: could not start sensors capture: {error}")
+        print(f"[bench] WARNING: could not start sensors capture: {error}",
+              file=sys.stderr)
         return None
 
 
@@ -95,13 +96,21 @@ def _stop_thermal_capture(process: subprocess.Popen[str] | None) -> None:
     """Stop the sensor capture subprocess without changing benchmark status."""
     if process is None:
         return
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=THERMAL_CAPTURE_STOP_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=THERMAL_CAPTURE_KILL_TIMEOUT_SECONDS)
+    try:
+        status = process.poll()
+        if status is None:
+            process.terminate()
+            try:
+                status = process.wait(timeout=THERMAL_CAPTURE_STOP_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                status = process.wait(timeout=THERMAL_CAPTURE_KILL_TIMEOUT_SECONDS)
+        if status != 0:
+            print(f"[bench] WARNING: sensors capture exited with status {status}",
+                  file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"[bench] WARNING: could not stop sensors capture: {error}",
+              file=sys.stderr)
 
 
 def _capture_client_environment() -> tuple[dict[str, object], str]:
@@ -426,6 +435,8 @@ def main() -> None:
         if cfg.power_backend != "none" and cfg.worker_power_container
     }
     vmet = VLLMMetricsScraper(cfg.base_url) if cfg.scrape_vllm_metrics else None
+    thermal_name = f"{tag}.thermal.log"
+    thermal_path = Path(cfg.out_dir) / thermal_name
     thermal_capture = _start_thermal_capture(
         thermal_path,
         head_node_ip=cfg.head_node_ip or os.environ.get("HEAD_IP"),
@@ -477,6 +488,8 @@ def main() -> None:
     for worker_ip, sampler in worker_power.items():
         if sampler.sample_count() == 0:
             print(f"[bench] WARNING: no power samples from Ray worker {worker_ip}")
+    if cfg.power_backend != "none" and not cfg.require_power_data and power.sample_count() == 0:
+        print(f"[bench] WARNING: no local power samples from {cfg.power_backend}", file=sys.stderr)
     # Re-collect the serving identity after the window. Required capacity fields
     # are retried and must still match the launch-time deployment fingerprint.
     info = collect_deployment_info(
@@ -568,10 +581,14 @@ def main() -> None:
         for record in records
     ).encode()
     artifacts = {"raw": _artifact_metadata(raw_name, raw_data)}
-    if thermal_path.is_file():
-        artifacts["thermal_samples"] = _artifact_metadata(
-            thermal_name, thermal_path.read_bytes()
-        )
+    if thermal_capture is not None:
+        try:
+            thermal_data = thermal_path.read_bytes()
+        except OSError as error:
+            print(f"[bench] WARNING: could not read thermal log {thermal_path}: {error}",
+                  file=sys.stderr)
+        else:
+            artifacts["thermal_samples"] = _artifact_metadata(thermal_name, thermal_data)
     if serving_policy_artifact is not None:
         artifacts["serving_policy"] = serving_policy_artifact
 
@@ -612,6 +629,8 @@ def main() -> None:
                     "t_perf": t,
                     "value": value,
                 })
+        if not metric_rows and not cfg.require_vllm_metrics_data:
+            print(f"[bench] WARNING: no vLLM metrics samples from {vmet.url}", file=sys.stderr)
         metric_rows.sort(key=lambda row: (row["t_perf"], row["metric"]))
         vllm_data = "".join(
             json.dumps(_json_safe(row), sort_keys=True) + "\n"

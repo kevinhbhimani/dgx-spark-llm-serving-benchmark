@@ -13,6 +13,10 @@ _PIN_RE = re.compile(
     r"==(?P<version>[A-Za-z0-9][A-Za-z0-9._+!-]*)"
 )
 LockErrorCode = Literal["missing", "unreadable", "invalid_pin", "duplicate", "empty"]
+REPORT_ONLY_DISTRIBUTIONS: frozenset[str] = frozenset({
+    "contourpy", "cycler", "fonttools", "kiwisolver", "matplotlib", "pandas",
+    "pillow", "pyparsing", "python-dateutil", "six",
+})
 
 
 class LockFileError(ValueError):

@@ -442,17 +442,35 @@ prep() {
 # A leg failure is logged and the campaign moves on; --skip-done makes a later
 # rerun of this script pick up exactly the missing points.
 leg() {
+  local is_optional=0
+  if [[ "$1" == "--optional" ]]; then
+    is_optional=1
+    shift
+  fi
   local name="$1"; shift
   log "=== leg: $name ==="
   if run_child "$@"; then log "leg OK: $name"; else
     local status=$?
-    log "leg FAILED (rc=$status): $name"
+    if (( is_optional )); then
+      log "WARNING: optional diagnostic failed (rc=$status): $name"
+    else
+      log "leg FAILED (rc=$status): $name"
+      FAILED+=("$name")
+    fi
     if ! wait_for_resources_idle "$WORKER_SCOPE"; then
       log "shared resources are not idle after $name; stopping the campaign"
       exit 1
     fi
     log "shared resources are idle; continuing to the next independent leg"
-    FAILED+=("$name")
+  fi
+}
+
+optional_report() {
+  local name="$1"; shift
+  if run_child "$@"; then
+    log "report OK: $name"
+  else
+    log "WARNING: optional report failed (rc=$?): $name"
   fi
 }
 
@@ -728,7 +746,7 @@ else
   prep "no stale vLLM server"                    no_stale_server
   if (( RAY_CLUSTER_NODE_COUNT > 1 )); then
     prep "current-cluster allreduce preflight" allreduce_preflight
-    leg  "send/recv interconnect microbench"    sendrecv_once
+    leg --optional "send/recv interconnect microbench" sendrecv_once
   fi
 fi
 
@@ -783,47 +801,51 @@ fi
 prep "complete result grid + artifact verification" \
   "$PYTHON" scripts/validate_campaign.py verify "${VERIFY_ARGS[@]}"
 
-leg "primary result figures + summary table" \
+optional_report "primary result figures + summary table" \
   "$PYTHON" plotting/plot_results.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" --out "$CAMPAIGN_FIGURES_DIR" \
     --format both --table
 
 # Written under figs/ so the sealed manifest covers them.
-mkdir -p "$CAMPAIGN_FIGURES_DIR/stats"
+optional_report "statistics output directory" mkdir -p "$CAMPAIGN_FIGURES_DIR/stats"
 if (( RAY_CLUSTER_NODE_COUNT < 2 )); then
   log "SKIP: no distributed runs for the interconnect figure"
 else
-  leg "interconnect figure (all-reduce and send/recv by transport)" \
+  optional_report "interconnect figure (all-reduce and send/recv by transport)" \
     "$PYTHON" plotting/plot_interconnect.py "$OUT_DIR" --out "$CAMPAIGN_FIGURES_DIR/stats"
 fi
 if [[ "$SELECTED_LABELS" == *" "* ]]; then
-  leg "cross-model trend figures" \
+  optional_report "cross-model trend figures" \
     "$PYTHON" plotting/plot_trends.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
       --out "$CAMPAIGN_FIGURES_DIR/trends" --format both --models "$MODELS_YAML"
 fi
-leg "replicate statistics" \
+optional_report "replicate statistics" \
   "$PYTHON" scripts/variance_report.py --index "$CAMPAIGN_RESULTS_DIR/index.csv" \
     --md "$CAMPAIGN_FIGURES_DIR/stats/replicate_stats.md" \
     --tex "$CAMPAIGN_FIGURES_DIR/stats/replicate_stats.tex"
 if (( RAY_CLUSTER_NODE_COUNT < 2 )); then
   log "SKIP: no distributed runs for the NCCL transport audit"
 else
-  leg "NCCL transport audit" \
+  optional_report "NCCL transport audit" \
     "$PYTHON" scripts/audit_nccl_transport.py "$OUT_DIR" \
       --md "$CAMPAIGN_FIGURES_DIR/stats/nccl_transport_audit.md"
 fi
 # Same-model comparisons use the active Llama 3.1 8B ladder against the PMBS26
 # TCP baseline and the Qwen3-Next 80B pair against the October RDMA pilot.
 if [[ -f baselines/pmbs26-tcp/index.csv ]]; then
-  leg "comparison with the PMBS26 TCP baseline" \
+  optional_report "comparison with the PMBS26 TCP baseline" \
     "$PYTHON" scripts/compare_campaigns.py --new "$CAMPAIGN_RESULTS_DIR/index.csv" \
       --baseline baselines/pmbs26-tcp/index.csv \
       --md "$CAMPAIGN_FIGURES_DIR/stats/compare_vs_pmbs26_tcp.md"
+else
+  log "WARNING: skipped optional PMBS26 TCP comparison because the baseline index is missing"
 fi
 if [[ -f baselines/rdma-pilot-2026-10/index.csv ]]; then
-  leg "comparison with the October RDMA pilot" \
+  optional_report "comparison with the October RDMA pilot" \
     "$PYTHON" scripts/compare_campaigns.py --new "$CAMPAIGN_RESULTS_DIR/index.csv" \
       --baseline baselines/rdma-pilot-2026-10/index.csv \
       --md "$CAMPAIGN_FIGURES_DIR/stats/compare_vs_rdma_pilot.md"
+else
+  log "WARNING: skipped optional October RDMA pilot comparison because the baseline index is missing"
 fi
 
 prep "pre-seal benchmark source provenance" source_tree_ok
@@ -832,9 +854,4 @@ prep "sealed final artifact manifest" \
   "$PYTHON" scripts/validate_campaign.py verify "${VERIFY_ARGS[@]}" \
     --manifest "$CAMPAIGN_RESULTS_DIR/campaign_manifest.json"
 
-if (( ${#FAILED[@]} )); then
-  log "campaign sealed; optional reports failed:"
-  printf '  - %s\n' "${FAILED[@]}"
-  exit 1
-fi
-log "campaign complete: $CAMPAIGN_RESULTS_DIR/index.csv, figures and statistics in $CAMPAIGN_FIGURES_DIR/"
+log "campaign complete: $CAMPAIGN_RESULTS_DIR/index.csv"

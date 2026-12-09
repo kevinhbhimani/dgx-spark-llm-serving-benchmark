@@ -78,7 +78,7 @@ class PowerSampler:
         # lock, so after this second call no child can appear later.
         self._terminate_proc()
 
-    def _spawn_proc(self, cmd):
+    def _spawn_proc(self, cmd: list[str]) -> subprocess.Popen[str] | None:
         with self._proc_lock:
             if self._stop.is_set():
                 return None
@@ -86,7 +86,8 @@ class PowerSampler:
                 self._proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, text=True
                 )
-            except FileNotFoundError:
+            except OSError as error:
+                print(f"[bench] WARNING: could not start {cmd[0]} for power sampling: {error}")
                 return None
             return self._proc
 
@@ -464,7 +465,7 @@ class WorkerPowerSampler(PowerSampler):
         self.identity_ip = ""
         self.identity_node_id = ""
 
-    def start(self):
+    def start(self) -> None:
         cmd = ["docker", "exec", "-i", self.container, "python3", "-u", "-c",
                _WORKER_POWER_SCRIPT, self.node_ip,
                str(int(self.interval * 1000))]
@@ -472,9 +473,9 @@ class WorkerPowerSampler(PowerSampler):
             self._proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True)
-        except FileNotFoundError:
-            print(f"[bench] WARNING: docker not found; worker power for "
-                  f"{self.node_ip} will not be sampled")
+        except OSError as error:
+            print(f"[bench] WARNING: could not start power sampling for worker "
+                  f"{self.node_ip}: {error}")
             return
         self._thread = threading.Thread(target=self._consume, daemon=True)
         self._thread.start()

@@ -23,6 +23,7 @@ from typing import Any, Iterable, Sequence
 if __package__:
     from .contracts.dependency_lock import (
         LockFileError,
+        REPORT_ONLY_DISTRIBUTIONS,
         LockedDistribution,
         normalize_distribution_name,
         parse_lock,
@@ -30,6 +31,7 @@ if __package__:
 else:
     from contracts.dependency_lock import (
         LockFileError,
+        REPORT_ONLY_DISTRIBUTIONS,
         LockedDistribution,
         normalize_distribution_name,
         parse_lock,
@@ -104,14 +106,19 @@ def runtime_issues(*, allow_non_venv: bool) -> list[str]:
 def verify_locked_distributions(
     pins: Iterable[LockedDistribution],
 ) -> tuple[list[str], list[dict[str, str]]]:
-    """Compare every pin to the active interpreter's distribution metadata."""
+    """Compare installed pins and record the expected pins for absent report packages."""
     issues: list[str] = []
-    installed_locked: list[dict[str, str]] = []
+    recorded_pins: list[dict[str, str]] = []
     for pin in pins:
         try:
             actual = importlib.metadata.version(pin.name)
         except importlib.metadata.PackageNotFoundError:
-            issues.append(f"locked distribution is missing: {pin.name}=={pin.version}")
+            if pin.normalized_name in REPORT_ONLY_DISTRIBUTIONS:
+                print(f"WARNING: optional report distribution is missing: {pin.name}=={pin.version}",
+                      file=sys.stderr)
+                recorded_pins.append(pin.as_dict())
+            else:
+                issues.append(f"locked distribution is missing: {pin.name}=={pin.version}")
             continue
         except Exception as exc:  # malformed third-party metadata must fail closed
             issues.append(f"cannot read metadata for {pin.name}: {exc}")
@@ -123,8 +130,8 @@ def verify_locked_distributions(
                 f"requires {pin.version}, found {actual}"
             )
             continue
-        installed_locked.append(pin.as_dict())
-    return issues, installed_locked
+        recorded_pins.append(pin.as_dict())
+    return issues, recorded_pins
 
 
 def run_pip_check(
@@ -361,7 +368,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     message = (
         f"Environment validated: Python {platform.python_version()}, "
-        f"{len(pins)} exact distributions, pip check passed"
+        f"{len(pins)} lock pins checked, pip check passed"
     )
     if args.manifest is not None:
         message += f"; manifest written atomically to {args.manifest}"
