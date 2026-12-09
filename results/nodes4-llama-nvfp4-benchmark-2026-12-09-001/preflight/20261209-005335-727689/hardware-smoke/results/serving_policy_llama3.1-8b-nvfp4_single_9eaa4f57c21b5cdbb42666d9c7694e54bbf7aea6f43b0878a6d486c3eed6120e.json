@@ -1,0 +1,67 @@
+{
+  "cluster_runtime": "4e79bf7d4c31f52def4852bb2871ec3fb4dd6d1b1cc1b91f67ea86ffdd250b0f",
+  "config": "single",
+  "connectx_iface": "",
+  "dtype": "auto",
+  "flashinfer_autotune": "0",
+  "generation_config": "vllm",
+  "gpu_util": "0.35",
+  "head_ip": "127.0.0.1",
+  "hf_hub_offline": "1",
+  "image": "sha256:a2db2c3758bf98410e46700096508a8de9cc1d8c306df40785ea6c80a57e5a40",
+  "max_model_len": "8704",
+  "max_num_seqs": "",
+  "model": "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+  "nccl_ib_disable": "0",
+  "nccl_ib_gid_index": "",
+  "nccl_ib_hca": "",
+  "nccl_net_plugin": "",
+  "power_backend": "nvidia_smi",
+  "prefix_caching": "0",
+  "quant": "",
+  "ray_version": "2.56.1",
+  "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
+  "runtime_facts": {
+    "gpus": [
+      {
+        "application_graphics_clock_mhz": "2418",
+        "compute_capability": "12.1",
+        "default_application_graphics_clock_mhz": "2418",
+        "driver": "580.173.02",
+        "gpu_name": "NVIDIA GB10",
+        "gpu_uuid": "GPU-77cd1b27-946e-335e-e91b-626809847c12",
+        "max_graphics_clock_mhz": "3003",
+        "power_limit_w": "[N/A]"
+      }
+    ],
+    "hostname": "gx10-00",
+    "query_fields": [
+      "name",
+      "uuid",
+      "driver_version",
+      "power.limit",
+      "compute_cap",
+      "clocks.max.graphics",
+      "clocks.applications.graphics",
+      "clocks.default_applications.graphics"
+    ],
+    "runtime_env": {
+      "GLOO_SOCKET_IFNAME": "",
+      "NCCL_IB_DISABLE": "0",
+      "NCCL_IB_GID_INDEX": "",
+      "NCCL_IB_HCA": "",
+      "NCCL_NET_PLUGIN": "",
+      "NCCL_SOCKET_IFNAME": ""
+    },
+    "serving_container": "standalone",
+    "source": "host-nvidia-smi"
+  },
+  "runtime_facts_sha256": "4e79bf7d4c31f52def4852bb2871ec3fb4dd6d1b1cc1b91f67ea86ffdd250b0f",
+  "runtime_scope": "single-host",
+  "schema": "serving-v4",
+  "serving_fingerprint": "9eaa4f57c21b5cdbb42666d9c7694e54bbf7aea6f43b0878a6d486c3eed6120e",
+  "tokenizer": "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+  "tokenizer_revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
+  "torchinductor_autograd_cache": "0",
+  "trust_remote_code": ""
+}
