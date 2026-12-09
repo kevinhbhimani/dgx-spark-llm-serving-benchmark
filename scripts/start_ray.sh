@@ -57,7 +57,7 @@ if [[ -z "$LOCKED_RAY_VERSION" || "$RAY_VERSION" != "$LOCKED_RAY_VERSION" ]]; th
   exit 2
 fi
 
-docker_common=( --pull=never --name "$VLLM_CONTAINER" --gpus all --network host --ipc=host --cap-add=IPC_LOCK --ulimit memlock=-1:-1
+docker_common=( --pull=never --name "$VLLM_CONTAINER" --label org.dgx-spark.benchmark.ray=1 --gpus all --network host --ipc=host --cap-add=IPC_LOCK --ulimit memlock=-1:-1
   -e NCCL_IB_DISABLE="$NCCL_IB_DISABLE" -e NCCL_DEBUG="$NCCL_DEBUG"
   -e BENCH_RAY_ROLE="$ROLE" -e BENCH_HOSTNAME="$LOCAL_HOSTNAME"
   -e NCCL_DEBUG_SUBSYS="$NCCL_DEBUG_SUBSYS"
@@ -114,9 +114,36 @@ require_running() {
   printf '%s\n' "$status"
 }
 
-if [[ "$ROLE" == "stop" ]]; then
-  docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
+remove_ray_container() {
+  local container_ids
+  if [[ ! "$VLLM_CONTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    echo "[ray] invalid container name: $VLLM_CONTAINER" >&2
+    return 1
+  fi
+  container_ids="$(docker ps -a --no-trunc --filter "name=^/${VLLM_CONTAINER//./\\.}$" --format '{{.ID}}')" || return 1
+  if [[ -v DGX_CLUSTER_EXPECTED_CONTAINER_ID && "$container_ids" != "$DGX_CLUSTER_EXPECTED_CONTAINER_ID" ]]; then
+    echo "[ray] container identity changed before removal: $VLLM_CONTAINER" >&2
+    return 1
+  fi
+  if [[ -z "$container_ids" ]]; then
+    echo "[ray] container absent"
+    return 0
+  fi
+  if [[ ! "$container_ids" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "[ray] cannot establish a unique container identity: $VLLM_CONTAINER" >&2
+    return 1
+  fi
+  docker rm -f "$container_ids" >/dev/null || return 1
+  container_ids="$(docker ps -a --no-trunc --filter "name=^/${VLLM_CONTAINER//./\\.}$" --format '{{.ID}}')" || return 1
+  if [[ -n "$container_ids" ]]; then
+    echo "[ray] container still present: $VLLM_CONTAINER" >&2
+    return 1
+  fi
   echo "[ray] container removed"
+}
+
+if [[ "$ROLE" == "stop" ]]; then
+  remove_ray_container
   exit 0
 fi
 
@@ -175,7 +202,11 @@ PY_HOST_PLATFORM
 else
   echo "[ray] WARNING: host platform inventory unavailable; continuing" >&2
 fi
-docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
+if [[ -v DGX_CLUSTER_EXPECTED_CONTAINER_ID ]]; then
+  remove_ray_container || exit 1
+else
+  docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
+fi
 docker run -d "${docker_common[@]}" -e VLLM_HOST_IP="${RAY_NODE_IP:-}" "$VLLM_IMAGE" \
   -lc 'umask 0002
     if [[ -z "$VLLM_HOST_IP" ]]; then
