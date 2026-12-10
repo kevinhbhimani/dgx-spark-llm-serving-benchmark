@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Validate pinned model and tokenizer snapshots in the mounted Hugging Face cache.
-# Usage: scripts/predownload.sh [single|tpN|ppN|tpNppM|all]
+# Validate pinned snapshots and stage them from HF_ARCHIVE when configured.
+# Usage: scripts/predownload.sh [single|tpN|ppN|tpNppM|all] [--archive-only]
 # MODELS_YAML selects the matrix. MODEL_LABELS filters labels. DRY_RUN=1 lists snapshots.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/connectx_env.sh"
 
 CONFIG="${1:-single}"
+ARCHIVE_ONLY=0
+if [[ "${2:-}" == "--archive-only" && $# -eq 2 && -n "${HF_ARCHIVE:-}" ]]; then
+  ARCHIVE_ONLY=1
+elif (( $# > 1 )); then
+  echo "[predownload] the only option is --archive-only with HF_ARCHIVE set" >&2
+  exit 2
+fi
 if [[ "$CONFIG" != "all" ]]; then
   read_parallelism "$CONFIG" || exit 2
   if [[ "$SINGLE_NODE_ONLY" == "1" && "$CONFIG" != "single" ]]; then
@@ -83,15 +90,39 @@ if [[ "${#SPECS[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-echo "[predownload] ${#SPECS[@]} pinned snapshot(s) for '$CONFIG' -> $HF_CACHE"
+cache_root="$HF_CACHE"
+if (( ARCHIVE_ONLY )); then cache_root="$HF_ARCHIVE"; fi
+echo "[predownload] ${#SPECS[@]} pinned snapshot(s) for '$CONFIG' -> $cache_root"
 printf '  %s\n' "${SPECS[@]}"
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
   echo "[predownload] DRY_RUN=1, snapshot validation skipped"
   exit 0
 fi
 
-check_hf_cache_access
-check_hf_cache_access_in_image
+source_hub=/hf-cache/hub
+serving_hub=""
+mounts=( -v "$HERE/cache_snapshot.py:/tmp/cache_snapshot.py:ro" )
+if [[ -n "${HF_ARCHIVE:-}" ]]; then
+  if [[ "$HF_ARCHIVE" != /* ]] || ! archive_root="$(realpath -e -- "$HF_ARCHIVE")" ||
+      [[ ! -d "$archive_root/hub" || "$archive_root" == *:* ]]; then
+    echo "[predownload] HF_ARCHIVE must be an absolute path to a cache containing hub/" >&2
+    exit 1
+  fi
+  cache_directory="$(realpath -m -- "$HF_CACHE")"
+  if [[ "$archive_root/" == "$cache_directory/"* || "$cache_directory/" == "$archive_root/"* ||
+        "$archive_root" -ef "$cache_directory" ]]; then
+    echo "[predownload] HF_ARCHIVE and HF_CACHE must be separate directories" >&2
+    exit 1
+  fi
+  source_hub=/hf-archive/hub
+  mounts+=( -v "$archive_root:/hf-archive:ro" )
+  if (( ! ARCHIVE_ONLY )); then serving_hub=/hf-cache/hub; fi
+fi
+if (( ! ARCHIVE_ONLY )); then
+  check_hf_cache_access
+  check_hf_cache_access_in_image
+  mounts+=( -v "$HF_CACHE:/hf-cache" )
+fi
 
 run_env=( -e HF_HOME=/hf-cache -e HF_HUB_CACHE=/hf-cache/hub
   -e HF_MODULES_CACHE=/hf-cache/modules
@@ -105,54 +136,10 @@ for spec in "${SPECS[@]}"; do
   kind="${SEEN["$repo|$revision"]}"
   check_args+=("$repo" "$revision" "$kind")
 done
-echo "[predownload] validating local pinned snapshots"
+echo "[predownload] validating pinned snapshots"
 # Cache operations only need Python; do not run the serving image entrypoint
 # that may initialize GPU and driver support.
 docker run --rm --pull=never --network none --user "$HF_CACHE_UID:$HF_CACHE_GID" \
-  --entrypoint python3 \
-  -e HOME=/tmp -v "$HF_CACHE":/hf-cache \
-  "${run_env[@]}" "$VLLM_IMAGE" \
-  -c 'import json, sys
-from pathlib import Path
-from huggingface_hub import snapshot_download
-
-errors = []
-args = sys.argv[1:]
-for i in range(0, len(args), 3):
-    repo, revision, kind = args[i:i + 3]
-    try:
-        path = Path(snapshot_download(
-            repo, revision=revision or None, local_files_only=True,
-        ))
-        if revision and path.name != revision:
-            raise RuntimeError(f"resolved snapshot is {path.name}, expected {revision}")
-        broken = [str(p.relative_to(path)) for p in path.rglob("*")
-                  if p.is_symlink() and not p.exists()]
-        repo_root = path.parents[1]
-        partial = list((repo_root / "blobs").glob("*.incomplete"))
-        missing = []
-        if kind == "model":
-            indexes = list(path.glob("*.safetensors.index.json"))
-            indexes += list(path.glob("*.bin.index.json"))
-            for index in indexes:
-                weight_map = json.loads(index.read_text()).get("weight_map", {})
-                missing.extend(name for name in set(weight_map.values())
-                               if not (path / name).is_file())
-            if not indexes and not (list(path.glob("*.safetensors"))
-                                    or list(path.glob("*.bin"))):
-                missing.append("no model weight files found")
-        if broken or partial or missing:
-            detail = []
-            if broken: detail.append("broken links: " + ", ".join(broken[:5]))
-            if partial: detail.append(f"{len(partial)} incomplete blob(s)")
-            if missing: detail.append("missing weights: " + ", ".join(missing[:5]))
-            raise RuntimeError("; ".join(detail))
-        print(f"[predownload] OK {repo}@{revision or 'main'} -> {path}")
-    except Exception as exc:
-        errors.append(f"{repo}@{revision or 'main'}: {type(exc).__name__}: {exc}")
-if errors:
-    print("[predownload] CACHE PREFLIGHT FAILED:", file=sys.stderr)
-    for error in errors:
-        print("  " + error, file=sys.stderr)
-    raise SystemExit(1)' "${check_args[@]}"
+  --entrypoint python3 -e HOME=/tmp -e MIRROR_MARGIN_GB "${mounts[@]}" \
+  "${run_env[@]}" "$VLLM_IMAGE" /tmp/cache_snapshot.py "$source_hub" "$serving_hub" "${check_args[@]}"
 echo "[predownload] all pinned snapshots for '$CONFIG' are complete"

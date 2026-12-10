@@ -25,6 +25,11 @@ import time
 import ray
 from ray.exceptions import GetTimeoutError
 
+if __package__:
+    from .cache_snapshot import snapshot_manifest
+else:
+    from cache_snapshot import snapshot_manifest
+
 HUB = os.environ.get("HF_HUB_CACHE", "/hf-cache/hub")
 MARGIN = int(os.environ.get("MIRROR_MARGIN_GB", "10")) << 30
 CHUNK = 4 << 20
@@ -54,82 +59,6 @@ def parse_spec(raw: str) -> tuple[str, str, str]:
     return repo, revision, kind
 
 
-def path_is_within(path: str, root: str) -> bool:
-    try:
-        return os.path.commonpath([path, root]) == root
-    except ValueError:
-        return False
-
-
-def snapshot_manifest(repo: str, revision: str) -> tuple[dict[str, int], dict[str, str]]:
-    """Return a pinned snapshot and every repo-local or shared blob it references."""
-    dirname = repo_dir(repo)
-    repo_root = os.path.join(HUB, dirname)
-    snapshot = os.path.join(repo_root, "snapshots", revision)
-    hub_root = os.path.realpath(HUB)
-    repo_root_real = os.path.realpath(repo_root)
-    repo_blob_root = os.path.realpath(os.path.join(repo_root, "blobs"))
-    shared_blob_root = os.path.realpath(os.path.join(HUB, "blobs"))
-    if not all(path_is_within(root, hub_root) for root in
-               (repo_root_real, repo_blob_root, shared_blob_root)):
-        raise RuntimeError(f"cache blob directory escapes {HUB}")
-    if not os.path.isdir(snapshot):
-        raise FileNotFoundError(
-            f"{repo}@{revision} is not in the head cache; acquire the pinned "
-            "snapshot first"
-        )
-
-    files: dict[str, int] = {}
-    links: dict[str, str] = {}
-    for root, dirs, names in os.walk(snapshot, followlinks=False):
-        linked_dirs = [name for name in dirs if os.path.islink(os.path.join(root, name))]
-        if linked_dirs:
-            raise RuntimeError(
-                f"{repo}@{revision} contains unsupported directory symlink(s): "
-                + ", ".join(linked_dirs[:3])
-            )
-        for name in names:
-            path = os.path.join(root, name)
-            if name.endswith((".incomplete", ".lock")):
-                raise RuntimeError(f"partial cache file in pinned snapshot: {path}")
-            rel = os.path.relpath(path, HUB)
-            if "\n" in rel:
-                raise RuntimeError(f"newline in cache path is unsupported: {rel!r}")
-            if os.path.islink(path):
-                target = os.readlink(path)
-                if os.path.isabs(target):
-                    raise RuntimeError(f"broken or unsafe snapshot link: {rel} -> {target}")
-                links[rel] = target
-                blob_path = os.path.normpath(os.path.join(os.path.dirname(path), target))
-                if os.path.islink(blob_path):
-                    if not path_is_within(blob_path, repo_root_real):
-                        raise RuntimeError(
-                            f"unsafe repo blob link: {os.path.relpath(blob_path, HUB)}"
-                        )
-                    blob_rel = os.path.relpath(blob_path, HUB)
-                    blob_target = os.readlink(blob_path)
-                    if "\n" in blob_rel or os.path.isabs(blob_target):
-                        raise RuntimeError(f"unsafe repo blob link: {blob_rel}")
-                    links[blob_rel] = blob_target
-                    blob_path = os.path.normpath(
-                        os.path.join(os.path.dirname(blob_path), blob_target)
-                    )
-                resolved = os.path.realpath(blob_path)
-                if not (path_is_within(resolved, repo_blob_root)
-                        or path_is_within(resolved, shared_blob_root)) \
-                        or not os.path.isfile(resolved):
-                    raise RuntimeError(f"broken or unsafe snapshot link: {rel} -> {target}")
-                blob_rel = os.path.relpath(resolved, HUB)
-                files[blob_rel] = os.path.getsize(resolved)
-            elif os.path.isfile(path):
-                files[rel] = os.path.getsize(path)
-            else:
-                raise RuntimeError(f"unsupported cache entry: {path}")
-    if not files and not links:
-        raise RuntimeError(f"pinned snapshot is empty: {repo}@{revision}")
-    return files, links
-
-
 def ray_get(ref, timeout: int, context: str):
     try:
         return ray.get(ref, timeout=timeout)
@@ -155,17 +84,16 @@ class Receiver:
     """Runs on the worker node and unpacks one bounded tar stream."""
 
     def missing(self, files: dict[str, int], links: dict[str, str]) -> list[str]:
-        need = []
-        for rel, size in files.items():
-            path = os.path.join(HUB, rel)
-            if (os.path.islink(path) or not os.path.isfile(path)
-                    or os.path.getsize(path) != size):
-                need.append(rel)
-        for rel, target in links.items():
-            path = os.path.join(HUB, rel)
+        need: list[str] = []
+        for relative_path, size in files.items():
+            path = os.path.join(HUB, relative_path)
+            if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) != size:
+                need.append(relative_path)
+        for relative_path, target in links.items():
+            path = os.path.join(HUB, relative_path)
             if not os.path.islink(path) or os.readlink(path) != target:
-                need.append(rel)
-        return sorted(set(need))
+                need.append(relative_path)
+        return sorted(need)
 
     def disk_free(self) -> int:
         os.makedirs(HUB, exist_ok=True)
@@ -231,7 +159,7 @@ class Receiver:
 
 def mirror_snapshot(repo: str, revision: str, kind: str, receiver, ip: str) -> tuple[bool, str]:
     try:
-        files, links = snapshot_manifest(repo, revision)
+        files, links = snapshot_manifest(HUB, repo, revision)
     except Exception as exc:
         return False, str(exc)
 
@@ -359,7 +287,7 @@ def main() -> int:
     failures = 0
     for repo, revision, kind in specs:
         try:
-            files, _ = snapshot_manifest(repo, revision)
+            files, _ = snapshot_manifest(HUB, repo, revision)
             plans.append((sum(files.values()), repo, revision, kind))
         except Exception as exc:
             print(f"[mirror] FAILED {repo}@{revision}: {exc}", file=sys.stderr)

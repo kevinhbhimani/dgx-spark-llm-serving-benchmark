@@ -168,11 +168,23 @@ verified with the source revision that produced their rows.
    host can reach the head on the selected fabric.
 2. Install the same benchmark source, prebuilt serving image, and locked client
    wheels on participating hosts using the [offline bundle](../offline/README.md).
-3. Stage the exact model and tokenizer revisions on the head. The master
-   preflight also needs the cached lightweight model selected by `SMOKE_LABEL`.
-4. Set `HF_CACHE` in each node's `.env` to the writable directory above `hub/`
-   before starting Ray. The default is `$HOME/.cache/huggingface-$UID`.
-   Workers need room for all mirrored snapshots in the selected campaign.
+3. Set `HF_CACHE` in each node's `.env` to a writable node-local NVMe directory
+   above `hub/` before starting Ray. The default is `$HOME/.cache/huggingface-$UID`.
+   vLLM reads from this cache on each node.
+4. Set `HF_ARCHIVE` on the head to the absolute path above `hub/` on the
+   external drive. The archive contains the pinned model and tokenizer
+   snapshots, including the model selected by `SMOKE_LABEL`. The archive is
+   mounted read-only during validation and staging. For existing setups with
+   `HF_ARCHIVE` unset, stage the pinned snapshots in the head's `HF_CACHE`.
+
+With `HF_ARCHIVE` set, the campaign validates selected snapshots in the archive
+before staging. Each group copies missing snapshot files into the head's
+`HF_CACHE`, then mirrors them to the workers before server startup. The
+default free-space reserve is 10 GiB per destination. Staged snapshots are
+retained across canary and measurement launches. Select model groups with
+`CAMPAIGN_LABELS` when the serving caches cannot hold the full matrix.
+If the head's existing Ray container mounts the external archive at
+`/hf-cache`, start the head again with `HF_CACHE` on its local NVMe.
 
 The host and pinned image probe cache create/read/delete access before use. A
 failure reports the effective UID:GID and, when available, the cache directory

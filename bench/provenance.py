@@ -181,7 +181,7 @@ def source_fingerprint() -> str:
     paths += [root / "scripts" / name for name in (
         "launch_server.sh", "start_ray.sh", "run_all.sh", "run_models.sh",
         "run_job.sh", "run_preflight_then_benchmark.sh", "preflight.sh", "hardware_smoke.sh",
-        "predownload.sh", "mirror_worker_cache.sh", "mirror_worker_cache.py",
+        "predownload.sh", "cache_snapshot.py", "mirror_worker_cache.sh", "mirror_worker_cache.py",
         "purge_model_cache.sh", "purge_model_cache_container.py",
         "ray_allreduce_bench.sh", "interconnect_extra_bench.sh",
         "connectx_env.sh", "activate.sh", "load_env.sh", "verify_connectx.sh", "cluster_topology.py",

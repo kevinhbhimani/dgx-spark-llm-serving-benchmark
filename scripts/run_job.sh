@@ -261,6 +261,9 @@ else
   )
 fi
 IDENTITY_ARGS+=(--value "hf_cache=$HF_CACHE")
+if [[ -n "${HF_ARCHIVE:-}" ]]; then
+  IDENTITY_ARGS+=(--value "hf_archive=$HF_ARCHIVE")
+fi
 CAMPAIGN_IDENTITY="$("$PYTHON" "$HERE/utils/campaign_output.py" identity \
   "${IDENTITY_ARGS[@]}")" || exit 1
 prepare_args=(--out-dir "$OUT_DIR" --identity-json "$CAMPAIGN_IDENTITY")
@@ -328,6 +331,9 @@ print(f"{float(value):g}")' "$MODELS_YAML")"
     echo "[plan] local snapshots: use the Ray head's /hf-cache bind mount at execution"
   else
     echo "[plan] local snapshots: HF_CACHE=$HF_CACHE (validate, mirror for distributed runs, retain)"
+  fi
+  if [[ -n "${HF_ARCHIVE:-}" ]]; then
+    echo "[plan] model archive: HF_ARCHIVE=$HF_ARCHIVE (stage each group in the head cache before launch)"
   fi
   echo "[plan] compile-cache cleanup: canaries always; measurements when PURGE_WEIGHTS=$PURGE_WEIGHTS is 1"
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
@@ -753,8 +759,13 @@ prep "isolated locked client environment" \
     --manifest "$CAMPAIGN_RESULTS_DIR/client_environment.json"
 prep "valid complete campaign definition" \
   "$PYTHON" scripts/validate_campaign.py plan "${SELECTION_ARGS[@]}"
-prep "selected pinned snapshots complete in local cache" \
-  env MODEL_LABELS="$SELECTED_LABELS" scripts/predownload.sh all
+if [[ -n "${HF_ARCHIVE:-}" ]]; then
+  prep "selected pinned snapshots complete in the archive" \
+    env MODEL_LABELS="$SELECTED_LABELS" scripts/predownload.sh all --archive-only
+else
+  prep "selected pinned snapshots complete in local cache" \
+    env MODEL_LABELS="$SELECTED_LABELS" scripts/predownload.sh all
+fi
 if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
   prep "no local vLLM server" no_stale_server
   log "=== prep: local execution runtime identity ==="

@@ -762,14 +762,15 @@ class ObservabilityValidationTests(unittest.TestCase):
 
 class WorkerCacheManifestTests(unittest.TestCase):
     @staticmethod
-    def _load_helper():
+    def _load_helper() -> ModuleType:
         path = (Path(__file__).resolve().parents[1]
                 / "scripts" / "mirror_worker_cache.py")
         ray = ModuleType("ray")
         ray.remote = lambda **_kwargs: lambda obj: obj
         ray_exceptions = ModuleType("ray.exceptions")
         ray_exceptions.GetTimeoutError = type("GetTimeoutError", (Exception,), {})
-        spec = importlib.util.spec_from_file_location("mirror_helper", path)
+        spec = importlib.util.spec_from_file_location("scripts.mirror_worker_cache", path)
+        assert spec is not None and spec.loader is not None
         helper = importlib.util.module_from_spec(spec)
         with mock.patch.dict(
             sys.modules,
@@ -778,12 +779,12 @@ class WorkerCacheManifestTests(unittest.TestCase):
             spec.loader.exec_module(helper)
         return helper
 
-    def test_manifest_contains_only_exact_snapshot_and_referenced_blobs(self):
+    def test_manifest_contains_only_exact_snapshot_and_referenced_blobs(self) -> None:
         helper = self._load_helper()
         revision = "a" * 40
         with tempfile.TemporaryDirectory() as tmp:
-            helper.HUB = str(Path(tmp) / "hub")
-            root = Path(helper.HUB) / "models--org--model"
+            hub = Path(tmp) / "hub"
+            root = hub / "models--org--model"
             blobs = root / "blobs"
             snapshot = root / "snapshots" / revision
             old_snapshot = root / "snapshots" / ("b" * 40)
@@ -795,7 +796,7 @@ class WorkerCacheManifestTests(unittest.TestCase):
             os.symlink("../../blobs/wanted", snapshot / "model.safetensors")
             os.symlink("../../blobs/unrelated", old_snapshot / "old.bin")
 
-            files, links = helper.snapshot_manifest("org/model", revision)
+            files, links = helper.snapshot_manifest(str(hub), "org/model", revision)
 
         self.assertEqual(
             files,
@@ -807,20 +808,19 @@ class WorkerCacheManifestTests(unittest.TestCase):
              "../../blobs/wanted"},
         )
 
-    def test_manifest_rejects_unpinned_or_unsafe_snapshot_entries(self):
+    def test_manifest_rejects_unpinned_or_unsafe_snapshot_entries(self) -> None:
         helper = self._load_helper()
         with self.assertRaisesRegex(ValueError, "invalid pinned"):
             helper.parse_spec("org/model|main|model")
 
         revision = "a" * 40
         with tempfile.TemporaryDirectory() as tmp:
-            helper.HUB = str(Path(tmp) / "hub")
-            snapshot = (Path(helper.HUB) / "models--org--model"
-                        / "snapshots" / revision)
+            hub = Path(tmp) / "hub"
+            snapshot = hub / "models--org--model" / "snapshots" / revision
             snapshot.mkdir(parents=True)
             os.symlink("/etc/passwd", snapshot / "unsafe")
             with self.assertRaisesRegex(RuntimeError, "unsafe snapshot link"):
-                helper.snapshot_manifest("org/model", revision)
+                helper.snapshot_manifest(str(hub), "org/model", revision)
 
 
 class ProvenanceValidationTests(unittest.TestCase):

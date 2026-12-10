@@ -113,6 +113,7 @@ load_ray_runtime "$runtime_facts" || exit 1
 wait_for_resources_idle required || exit 1
 
 docker cp "$HERE/mirror_worker_cache.py" "$VLLM_CONTAINER":/tmp/mirror_worker_cache.py
+docker cp "$HERE/cache_snapshot.py" "$VLLM_CONTAINER":/tmp/cache_snapshot.py
 docker exec -e MIRROR_MARGIN_GB="${MIRROR_MARGIN_GB:-10}" \
   -e "EXPECTED_RAY_IPS=$HEAD_IP $RAY_WORKER_IPS" \
   "$VLLM_CONTAINER" \

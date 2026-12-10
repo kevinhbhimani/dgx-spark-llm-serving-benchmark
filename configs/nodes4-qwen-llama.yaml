@@ -1,5 +1,5 @@
 # Run from the repository root on the four-node Ray head.
-# HF_CACHE=/media/dmihovch/MODELS/huggingface-cache SINGLE_NODE_ONLY=0 GPU_UTIL=0.75 \
+# HF_ARCHIVE=/media/dmihovch/MODELS/huggingface-cache SINGLE_NODE_ONLY=0 GPU_UTIL=0.75 \
 # NCCL_IB_DISABLE=0 NCCL_SOCKET_IFNAME=enP7s7 GLOO_SOCKET_IFNAME=enP7s7 \
 # MODELS_YAML=configs/nodes4-qwen-llama.yaml \
 # CONFIG_YAML=configs/experiment-nodes4-qwen-llama.yaml \
