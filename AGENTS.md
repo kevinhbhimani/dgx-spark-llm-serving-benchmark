@@ -24,6 +24,12 @@
 - Change benchmark inputs, workload definitions, metric definitions, serving policies, or experiment protocols only when the human explicitly requests that change. Preserve the prior settings and results when the requested work permits it.
 - Make analysis transformations traceable to their source data and code. Do not select, omit, normalize, or aggregate results to favor a desired conclusion unless the human specifies the method and the report describes it.
 
+## Configuration layout
+
+- Keep each campaign's model list, serving settings, and experiment settings together in `configs/<campaign>/`.
+- Name the main model matrix `models.yaml` and the workload configuration `experiment.yaml`. Use descriptive suffixes for variants. Keep a download manifest shared by variants in their campaign directory.
+- Reference the shared workload in `configs/default/experiment.yaml` when a campaign uses it. Pass campaign-specific files with `MODELS_YAML` and `CONFIG_YAML`. Update callers and documentation when moving a configuration.
+
 ## Code standards
 
 Coding standards for this task. Apply them to all code you write or modify.

@@ -845,7 +845,7 @@ class ProvenanceValidationTests(unittest.TestCase):
 
 class RevisionAndServerMetadataTests(unittest.TestCase):
     def test_every_active_model_uses_a_pinned_commit_revision(self):
-        path = Path(__file__).resolve().parents[1] / "configs" / "models.yaml"
+        path = Path(__file__).resolve().parents[1] / "configs" / "default" / "models.yaml"
         models = yaml.safe_load(path.read_text())["models"]
         revisions = {}
         for model in models:

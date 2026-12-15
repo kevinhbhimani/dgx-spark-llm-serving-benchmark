@@ -14,7 +14,7 @@ memory settings cannot vary within a campaign.
 
 Empty fields are printed as empty strings, so the caller can decide defaults.
 
-Usage:  python scripts/models_for_config.py configs/models.yaml single
+Usage:  python scripts/models_for_config.py configs/default/models.yaml single
 """
 from __future__ import annotations
 import math

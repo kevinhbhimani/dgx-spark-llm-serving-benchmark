@@ -5,7 +5,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 REQUESTED_OUT_DIR="${OUT_DIR:-}"
 source "$HERE/scripts/connectx_env.sh" || exit 1
-export MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
+export MODELS_YAML="${MODELS_YAML:-configs/default/models.yaml}"
 if ! docker image inspect --format '{{.Id}}' "$VLLM_IMAGE" >/dev/null 2>&1; then
   echo "[preflight] local serving image required: $VLLM_IMAGE" >&2
   exit 1

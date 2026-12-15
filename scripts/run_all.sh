@@ -18,7 +18,7 @@ campaign_reject_existing_implicit_out_dir || exit 1
 # Unset means the YAML's power_backend applies; set it to override (e.g. "none"
 # to disable sampling for a run without editing the config).
 POWER_BACKEND="${POWER_BACKEND:-}"
-CONFIG_YAML="${CONFIG_YAML:-configs/experiment.yaml}"
+CONFIG_YAML="${CONFIG_YAML:-configs/default/experiment.yaml}"
 CONCURRENCIES="${CONCURRENCIES:-1 4 8 16 32 64}"
 EXPECTED_CONCURRENCIES="${EXPECTED_CONCURRENCIES:-$CONCURRENCIES}"
 # Repeated measurement windows of every point, for run-to-run spread. Each

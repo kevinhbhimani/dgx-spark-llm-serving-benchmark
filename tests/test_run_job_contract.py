@@ -77,7 +77,7 @@ class RunJobContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             topology = write_test_topology(Path(temporary))
             model_yaml = Path(temporary) / "alternate-models.yaml"
-            model_yaml.write_bytes((ROOT / "configs/models.yaml").read_bytes())
+            model_yaml.write_bytes((ROOT / "configs/default/models.yaml").read_bytes())
             environment = os.environ.copy()
             environment.pop("SINGLE_NODE_ONLY", None)
             environment.pop("DGX_SPARK_ENV_LOADED", None)
@@ -107,7 +107,7 @@ class RunJobContractTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"MODELS_YAML={model_yaml}", result.stdout)
-        self.assertIn("CONFIG_YAML=configs/experiment.yaml", result.stdout)
+        self.assertIn("CONFIG_YAML=configs/default/experiment.yaml", result.stdout)
         self.assertIn("POWER_BACKEND=<experiment.yaml>", result.stdout)
         self.assertIn("MODEL_LABELS=<all>", result.stdout)
         self.assertIn("CANARY_ONLY=0", result.stdout)

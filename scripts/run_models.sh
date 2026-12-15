@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Benchmark several models for ONE serving config, launching and tearing down a
-# vLLM server per model. Reads configs/models.yaml (see MODELS_YAML).
+# vLLM server per model. Reads configs/default/models.yaml (see MODELS_YAML).
 #
 #   scripts/run_models.sh single        # every model whose configs include single
 #   scripts/run_models.sh tp2           # dual-node tensor parallel (Ray must be up)
@@ -49,7 +49,7 @@
 #      SINGLE_CONTAINER (standalone|ray, see launch_server.sh; default
 #      standalone). "ray" keeps the Ray cluster alive across single launches.
 #      PYTHON (interpreter for the benchmark and helpers, default python3).
-# Per-model tokenizer defaults to the model name unless configs/models.yaml
+# Per-model tokenizer defaults to the model name unless configs/default/models.yaml
 # supplies an explicit tokenizer.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,14 +70,14 @@ for arg in "${@:2}"; do
   esac
 done
 
-MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
+MODELS_YAML="${MODELS_YAML:-configs/default/models.yaml}"
 BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
 campaign_resolve_out_dir
 campaign_reject_existing_implicit_out_dir || exit 1
 mkdir -p "$CAMPAIGN_RESULTS_DIR" "$CAMPAIGN_LOGS_DIR"
 # Unset defers to the experiment YAML's power_backend; set it to override.
 POWER_BACKEND="${POWER_BACKEND:-}"
-CONFIG_YAML="${CONFIG_YAML:-configs/experiment.yaml}"
+CONFIG_YAML="${CONFIG_YAML:-configs/default/experiment.yaml}"
 CONCURRENCIES="${CONCURRENCIES:-1 4 8 16 32 64}"
 EXPECTED_CONCURRENCIES="${EXPECTED_CONCURRENCIES:-$CONCURRENCIES}"
 REPEATS="${REPEATS:-3}"

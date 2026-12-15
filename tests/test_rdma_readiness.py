@@ -505,7 +505,7 @@ class ConnectXPreflightTests(unittest.TestCase):
             [
                 sys.executable,
                 str(ROOT / "scripts" / "models_for_config.py"),
-                str(ROOT / "configs" / "models.yaml"),
+                str(ROOT / "configs" / "default" / "models.yaml"),
                 "single",
             ],
             cwd=ROOT,
@@ -515,7 +515,7 @@ class ConnectXPreflightTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         fractions = {line.split("|")[4] for line in result.stdout.splitlines()}
-        models_config = yaml.safe_load((ROOT / "configs" / "models.yaml").read_text())
+        models_config = yaml.safe_load((ROOT / "configs" / "default" / "models.yaml").read_text())
         self.assertEqual(fractions, {str(models_config["gpu_util_default"])})
 
     def test_gpu_memory_fraction_and_scheduler_limit_reach_all_serving_modes(
@@ -747,7 +747,7 @@ class ConnectXPreflightTests(unittest.TestCase):
         result = self.run_script(
             "purge_model_cache.sh",
             MODEL_LABELS="llama3.1-8b",
-            MODELS_YAML=str(ROOT / "configs" / "models.yaml"),
+            MODELS_YAML=str(ROOT / "configs" / "default" / "models.yaml"),
             PURGE_CACHE_GARBAGE="0",
             PURGE_WORKER="0",
         )
@@ -763,7 +763,7 @@ class ConnectXPreflightTests(unittest.TestCase):
           *) printf '%s\\n' "$@" > "$CALL_LOG";; esac''')
         result = self.run_script(
             "purge_model_cache.sh",
-            MODELS_YAML=str(ROOT / "configs" / "models.yaml"),
+            MODELS_YAML=str(ROOT / "configs" / "default" / "models.yaml"),
             PURGE_CACHE_GARBAGE="",
             PURGE_WORKER="0",
             DRY_RUN="1",
@@ -782,7 +782,7 @@ class ConnectXPreflightTests(unittest.TestCase):
         result = self.run_script(
             "purge_model_cache.sh",
             MODEL_LABELS="llama3.1-8b",
-            MODELS_YAML=str(ROOT / "configs" / "models.yaml"),
+            MODELS_YAML=str(ROOT / "configs" / "default" / "models.yaml"),
             PURGE_WEIGHTS="0", PURGE_COMPILE_CACHE="1",
             PURGE_CACHE_GARBAGE="1", PURGE_WORKER="0",
         )

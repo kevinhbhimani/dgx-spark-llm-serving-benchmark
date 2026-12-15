@@ -56,7 +56,7 @@ class SourcePolicyTests(unittest.TestCase):
                 "PYTHON": sys.executable, "PYTHONPATH": str(repository),
                 "PYTHONNOUSERSITE": "1",
                 "SINGLE_NODE_ONLY": "0", "PLAN_ONLY": "1",
-                "MODELS_YAML": "configs/nodes4-test.yaml",
+                "MODELS_YAML": "configs/nodes4-test/models.yaml",
                 "CAMPAIGN_CONFIGS": "tp4 pp4", "CAMPAIGN_LABELS": "",
                 "CONCURRENCIES": "1", "REPEATS": "1", "OUT_DIR": str(directory / "campaign"),
             })

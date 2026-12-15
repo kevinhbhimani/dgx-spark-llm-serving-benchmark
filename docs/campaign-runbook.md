@@ -11,7 +11,7 @@ unless a step names a different node or directory.
 - The host running `scripts/start_ray.sh head` runs the campaign client.
 - Workers join by the head's `host:port` address. Ray reports the live GPU
   nodes. Configure local fabric settings on each host.
-- `configs/models.yaml` defines model revisions, serving configurations, and
+- `configs/default/models.yaml` defines model revisions, serving configurations, and
   the run-wide `gpu_util_default`. The shipped value is `0.80` for every
   model and serving configuration. `GPU_UTIL` overrides the shared target for
   planning, validation, and serving. The campaign passes the resolved value to
@@ -20,8 +20,12 @@ unless a step names a different node or directory.
   targets 102.4 GB. vLLM applies this setting per
   instance, so reserve each node and run one serving instance per node at a
   time. Per-model `gpu_util` entries are rejected.
-- `configs/experiment.yaml` defines workload lengths, measurement windows, and
-  required metrics.
+- `configs/default/experiment.yaml` defines workload lengths, measurement
+  windows, and required metrics.
+- Campaign-specific model matrices and workloads live together under
+  `configs/<campaign>/`. Set `MODELS_YAML` and `CONFIG_YAML` to select a pair.
+  When a campaign supplies only a model matrix, leave `CONFIG_YAML` unset to
+  use the default workload.
 - `scripts/ray-runtime-constraints.txt` pins the Ray dependency versions used
   on every node. `scripts/start_ray.sh` checks its Ray pin against
   `RAY_VERSION` before starting a container.
@@ -435,6 +439,8 @@ If the process stops or the connection closes, start Ray again if needed and
 run the same command with the same `OUT_DIR`. The job skips compatible complete
 measurement points and resumes missing work. It rejects result rows whose
 configuration or serving policy differs from the current campaign.
+Use the original source tree and config paths to resume a campaign started
+before the config layout changed.
 
 Measurement points continue independently when their failure leaves the
 serving endpoint available. `run_all.sh` records a failed repeat/concurrency

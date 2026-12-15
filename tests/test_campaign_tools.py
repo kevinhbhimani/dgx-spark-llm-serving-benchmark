@@ -81,7 +81,7 @@ class CampaignScheduleTests(unittest.TestCase):
 
     def test_shipped_matrix_launch_count(self):
         import yaml
-        models = yaml.safe_load((ROOT / "configs/models.yaml").read_text())["models"]
+        models = yaml.safe_load((ROOT / "configs/default/models.yaml").read_text())["models"]
         groups = campaign_schedule.build_groups(models, 3)
         curves = sum(len(entry["configs"]) for entry in models)
         self.assertEqual(curves, 44)

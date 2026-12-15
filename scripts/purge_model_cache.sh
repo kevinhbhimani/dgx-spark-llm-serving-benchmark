@@ -28,7 +28,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/connectx_env.sh"
 
-MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
+MODELS_YAML="${MODELS_YAML:-configs/default/models.yaml}"
 PYTHON="${PYTHON:-python3}"
 MODEL_LABELS="${MODEL_LABELS:-}"
 DRY_RUN="${DRY_RUN:-0}"

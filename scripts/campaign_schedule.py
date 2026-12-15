@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Emit the per-model measurement schedule for scripts/run_job.sh.
 
-Entries of configs/models.yaml that share a model repository form one group:
+Entries of configs/default/models.yaml that share a model repository form one group:
 the group is downloaded once, measured, and purged once. Groups keep the file
 order. Within a group, replicate r runs the configs in a rotated order, so
 over R replicates position counts differ by at most one. They are exactly

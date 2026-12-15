@@ -78,7 +78,7 @@ The December 1, 2026 cluster uses `enP7s7` for Ethernet control traffic and QSFP
 | `gx10-02` | Worker | `10.65.0.131` | `10.65.0.128/26` | `10.65.0.12`, `.22`, `.32`, `.42` |
 | `gx10-03` | Worker | `10.65.0.132` | `10.65.0.128/26` | `10.65.0.13`, `.23`, `.33`, `.43` |
 
-Use `10.65.0.129:6379` as the Ray head endpoint for this cluster. The captured worker routing tables contain no route to the head's additional `10.15.2.2/28` address and no default route. The earlier [failed all-reduce](../results/benchmark-2026-12-01-002/) targeted `10.15.2.2:29517` and timed out with one of four TCPStore participants joined.
+Use `10.65.0.129:6379` as the Ray head endpoint for this cluster. The captured worker routing tables contain no route to the head's additional `10.15.2.2/28` address and no default route. The earlier [failed all-reduce](../results/historical/4-sparks/2026-12-01-all-reduce-timeout-cluster-diagnostics/) targeted `10.15.2.2:29517` and timed out with one of four TCPStore participants joined.
 
 The head's captured return routes to `.130`, `.131`, and `.132` use `vlan11` with source `10.65.0.129`. Workers use `enP7s7` to reach `.129`. Preserve the switch VLAN configuration that permits these paths. The captures also assign `.129` to both the head's parent interface and `vlan11`; they contain no switch configuration.
 
@@ -119,7 +119,7 @@ OUT_DIR=results/network-check-allreduce scripts/ray_allreduce_bench.sh --nodes a
 
 The addresses printed in `measuring` and `nodes in rank order` messages identify Ray nodes for task placement. PyTorch TCPStore uses the first selected node's address, with default port `29517` for all-reduce or `29518` for the pair diagnostic. NCCL selects payload devices separately. Ray membership alone does not verify these rendezvous ports or NCCL transport.
 
-The [successful pair and group results](../results/network-tests-dec1-cluster/) contain `OOB enP7s7:10.65.0.129` through `.132` and collective channels marked `via NET/IB`. All six pairs and all four group ranks report RoCE/RDMA; their logs contain no `via NET/Socket` channels. Require these channel markers when checking the transport. `NCCL_IB_DISABLE=0` alone permits socket fallback.
+The [successful pair and group results](../results/historical/4-sparks/2026-12-01-roce-pairwise-and-four-spark-all-reduce/) contain `OOB enP7s7:10.65.0.129` through `.132` and collective channels marked `via NET/IB`. All six pairs and all four group ranks report RoCE/RDMA; their logs contain no `via NET/Socket` channels. Require these channel markers when checking the transport. `NCCL_IB_DISABLE=0` alone permits socket fallback.
 
 The four-node result records `16.742 GB/s` normalized bus bandwidth at 1 GiB and `39.4 microseconds` minimum latency at 8 bytes. It passes the recorded `16 GB/s` and `100 microsecond` gates. These are one-run measurements; the supplied directory contains no run manifest or immutable source revision. The logs' `GPU Direct RDMA Disabled` messages match NVIDIA's documented [DGX Spark GPUDirect RDMA limitation](https://nvidia.custhelp.com/app/answers/detail/a_id/5780). They do not indicate NCCL socket fallback.
 
@@ -145,7 +145,7 @@ Run benchmarks on A and C with separate `OUT_DIR` paths. The benchmark assumes e
 | `pp3` | 1 | 3 | 3 |
 | `tp2pp2` | 2 | 2 | 4 |
 
-For distributed runs, the number of live Ray GPU nodes must equal TP × PP. Select a configuration supported by the checkpoint and the installed vLLM runtime. Add labels to the desired model entries in `configs/models.yaml` or a copy selected with `MODELS_YAML`. Select the labels for a campaign with `CAMPAIGN_CONFIGS`. Each campaign uses one distributed GPU count plus optional `single` runs.
+For distributed runs, the number of live Ray GPU nodes must equal TP × PP. Select a configuration supported by the checkpoint and the installed vLLM runtime. Add labels to the desired model entries in `configs/default/models.yaml` or a copy selected with `MODELS_YAML`. Select the labels for a campaign with `CAMPAIGN_CONFIGS`. Each campaign uses one distributed GPU count plus optional `single` runs.
 
 ```bash
 # With a model matrix that includes tp2pp2 for the selected models

@@ -42,7 +42,7 @@ else
   export RAY_CLUSTER_NODE_COUNT="$PARALLEL_NODE_COUNT"
 fi
 
-MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
+MODELS_YAML="${MODELS_YAML:-configs/default/models.yaml}"
 PYTHON="${PYTHON:-python3}"
 MODEL_LABELS="${MODEL_LABELS:-}"
 

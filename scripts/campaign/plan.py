@@ -439,8 +439,8 @@ def validate_experiment_yaml(
 
 
 def load_campaign(
-    models_path: str | os.PathLike[str] = ROOT / "configs/models.yaml",
-    experiment_path: str | os.PathLike[str] = ROOT / "configs/experiment.yaml",
+    models_path: str | os.PathLike[str] = ROOT / "configs/default/models.yaml",
+    experiment_path: str | os.PathLike[str] = ROOT / "configs/default/experiment.yaml",
 ) -> Campaign:
     """Load and globally validate both campaign configuration files."""
     models_source = Path(models_path)

@@ -1,0 +1,96 @@
+# Shared Hugging Face archive manifest for models-nodes3.yaml and models-nodes4.yaml.
+# List pinned snapshots with scripts/models_for_config.py configs/nvfp4/downloads.yaml all.
+# With HF_ARCHIVE exported, run scripts/download_models.sh configs/nvfp4/downloads.yaml.
+# Validate the archive with HF_ARCHIVE exported:
+# SINGLE_NODE_ONLY=0 MODELS_YAML=configs/nvfp4/downloads.yaml scripts/predownload.sh all --archive-only
+
+models:
+  - name: nvidia/Llama-3.1-8B-Instruct-NVFP4
+    label: llama3.1-8b-nvfp4
+    revision: bdb54e24298451af785c0ac63c1b485e9b7400a2
+    configs: []
+
+  - name: nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4
+    label: qwen3-next-80b-nvfp4
+    revision: 8fb2682f136cf94d932a498f18cb1e428832a912
+    configs: []
+
+  - name: nvidia/Qwen3-235B-A22B-Instruct-2507-NVFP4
+    label: qwen3-235b-a22b-nvfp4
+    revision: 1c4ec35802abf3a20672be7e5c51a098796f71d6
+    configs: []
+
+  - name: nvidia/Llama-3.1-405B-Instruct-NVFP4
+    label: llama3.1-405b-nvfp4
+    revision: 8ddfc523e75da0cd52d8d486895aa984282f6db9
+    configs: []
+
+  - name: RedHatAI/Llama-4-Maverick-17B-128E-Instruct-NVFP4
+    label: llama4-maverick-nvfp4
+    revision: 4cfc814092ee78023173bb340f10e1ad0c251578
+    configs: []
+
+  - name: nvidia/Qwen3.5-397B-A17B-NVFP4-V2
+    label: qwen3.5-397b-a17b-nvfp4-v2
+    revision: 8f590eae8f10bf55d9a46f79ea0280bde435c9f8
+    configs: []
+
+  - name: nvidia/Qwen3-Coder-480B-A35B-Instruct-NVFP4
+    label: qwen3-coder-480b-a35b-nvfp4
+    revision: 7cd997a9ba42019dd3da402a106744f9b50d26c6
+    configs: []
+
+  - name: nvidia/GLM-5.3-Flash-NVFP4
+    label: glm5.3-flash-nvfp4
+    revision: 1d00738646cbb0c6d0a9eb403dac5f366f1473a7
+    configs: []
+
+  - name: nvidia/MiniMax-M3-NVFP4
+    label: minimax-m3-nvfp4
+    revision: 901464083161bf8612a29ff7ad29914cd4ab4a85
+    configs: []
+
+  - name: nvidia/DeepSeek-V4-Flash-0731-NVFP4
+    label: deepseek-v4-flash-0731-nvfp4
+    revision: f1caa71142bd0be02f728c79f75042ac1e461579
+    configs: []
+
+  - name: mistralai/Mistral-Small-4-119B-2603-NVFP4
+    label: mistral-small-4-119b-nvfp4
+    revision: 45331841b631f4e281df8e959ea3cc9beb84298a
+    configs: []
+
+  - name: stepfun-ai/Step-3.7-Flash-NVFP4
+    label: step-3.7-flash-nvfp4
+    revision: 4275532ffd9a9496ff36b7a2dc4a9db1048da438
+    configs: []
+
+  - name: nvidia/DeepSeek-V4.1-Flash-1017-NVFP4
+    label: deepseek-v4.1-flash-1017-nvfp4
+    revision: 3ae9c0d3fbbea5370bd06e679d22044db15883f1
+    configs: []
+
+  - name: mistralai/Mistral-Large-3-675B-Instruct-2512-NVFP4
+    label: mistral-large-3-675b-nvfp4
+    revision: 2f3376781cf6d0f98f271bac646dce31a10944e2
+    configs: []
+
+  - name: nvidia/DeepSeek-R1-0528-NVFP4-v2
+    label: deepseek-r1-0528-nvfp4-v2
+    revision: 25a138f28f49022958b9f2d205f9b7de0cdb6e18
+    configs: []
+
+  - name: nvidia/GLM-5.2-NVFP4
+    label: glm5.2-nvfp4
+    revision: 53e0691e21895a3863a606dfd12910c69eba94ab
+    configs: []
+
+  - name: thinkingmachines/Inkling-2-Small
+    label: inkling-2-small-nvfp4
+    revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+    configs: []
+
+  - name: nvidia/MiMo-V2.6-Flash-RL-NVFP4
+    label: mimo-v2.6-flash-rl-nvfp4
+    revision: a8e51405a16b441ff0a08ef272ec6256d6ac822a
+    configs: []

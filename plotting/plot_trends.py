@@ -33,7 +33,7 @@ Usage:
     python plot_trends.py --allow-incomplete   # mid-campaign diagnostics
 
 Model metadata (dense/MoE, precision, NVIDIA-optimized, parameter counts) comes
-from the ``meta`` block of each configs/models.yaml entry (``--models``), merged
+from the ``meta`` block of each configs/default/models.yaml entry (``--models``), merged
 over the built-in MODEL_META table that describes the baseline campaigns'
 models. Labels neither source knows fall back to label patterns.
 """
@@ -63,7 +63,7 @@ from bench.parallelism import parallel_node_count
 from utils.campaign_output import resolve_campaign_output_path, resolve_index_path
 
 # ---- model metadata ----------------------------------------------------------
-# Keyed by model_label (configs/models.yaml). params_b/active_b are nominal
+# Keyed by model_label (configs/default/models.yaml). params_b/active_b are nominal
 # published parameter counts in billions, used for ordering and axis text only.
 # ladder_base groups checkpoints that serve the *same weights* at different
 # precisions; the shared base label makes the precision ladder discoverable.
@@ -133,7 +133,7 @@ MODEL_META = {
 # pairs from models.yaml (dense_moe_pairs).
 DENSE_MOE_PAIRS = [("qwen3-32b", "qwen3-30b-a3b")]
 
-DEFAULT_MODELS_YAML = Path(__file__).resolve().parents[1] / "configs" / "models.yaml"
+DEFAULT_MODELS_YAML = Path(__file__).resolve().parents[1] / "configs" / "default" / "models.yaml"
 META_KEYS = {"pretty": str, "arch": str, "quant": str, "nvidia": bool,
              "params_b": (int, float), "active_b": (int, float)}
 
@@ -1161,7 +1161,7 @@ def main() -> None:
     ap.add_argument(
         "--models", default=str(DEFAULT_MODELS_YAML),
         help="models.yaml whose meta blocks and dense_moe_pairs describe the "
-             "index's models (default: configs/models.yaml)")
+             "index's models (default: configs/default/models.yaml)")
     args = ap.parse_args()
 
     index_path = resolve_index_path(args.index)

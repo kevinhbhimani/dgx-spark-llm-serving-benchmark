@@ -25,7 +25,7 @@ validate_execution_environment "model cache validation role" 0 || exit 1
 acquire_resource_lock || exit 1
 wait_for_resources_idle auto || exit 1
 
-MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
+MODELS_YAML="${MODELS_YAML:-configs/default/models.yaml}"
 PYTHON="${PYTHON:-python3}"
 MODEL_LABELS="${MODEL_LABELS:-}"
 

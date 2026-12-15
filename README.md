@@ -108,13 +108,13 @@ in the head cache. Distributed launches mirror them to every Ray GPU worker.
 ```bash
 source .venv/bin/activate
 python -m bench.run_benchmark \
-  --config configs/smoke.yaml \
+  --config configs/smoke/experiment.yaml \
   --config-label smoke \
   --base-url http://127.0.0.1:8000
 ```
 
-`configs/smoke.yaml` is intentionally small and tokenizer-free. It is for
-checking connectivity and output files, not for paper-quality measurements.
+Use `configs/smoke/experiment.yaml` to check connectivity and output files
+without a tokenizer.
 
 5. Run a real single-node sweep for one model (the full campaign does this
    per model automatically and deletes the weights afterwards; see
@@ -163,9 +163,12 @@ bench/
   artifacts.py     index schema, row validation, and artifact publication
   run_benchmark.py command line entry for one measurement point
 configs/
-  smoke.yaml       short connectivity test
-  experiment.yaml  default full benchmark settings
-  models.yaml      model matrix for the multi-model sweep
+  default/                   default model matrix and benchmark workload
+  smoke/                     short connectivity workload
+  nodes4-test/               four-node test matrix for the default workload
+  nodes4-llama-nvfp4/         Llama NVFP4 matrix and four-node workload
+  nodes4-qwen-llama/          Qwen and Llama campaign matrix and four-node workload
+  nvfp4/                     three- and four-node NVFP4 matrices and shared download manifest
 baselines/         earlier campaigns kept for comparison (see baselines/README.md)
 scripts/
   check_environment.py         validate the isolated, fully locked client
@@ -265,13 +268,13 @@ See [administrator prerequisites](docs/cluster-setup.md#administrator-prerequisi
 
 ## Configuration
 
-The main experiment configuration is `configs/experiment.yaml`. Its fields:
+The default workload and measurement settings are in `configs/default/experiment.yaml`.
 
 - `base_url`: vLLM server URL, for example `http://127.0.0.1:8000`.
 - `endpoint`: default `/v1/completions`.
 - `model`: served model name. Leave empty to query `/v1/models`.
 - `model_revision`: exact 40-hex Hugging Face commit used by the server. The
-  multi-model wrapper fills this from `configs/models.yaml`.
+  multi-model wrapper fills this from `configs/default/models.yaml`.
 - `api_key`: bearer token sent in the `Authorization` header. The vLLM default
   is usually `EMPTY`. Its value is redacted from resolved configurations,
   summaries, fingerprints, and publication artifacts.
@@ -334,7 +337,7 @@ The main experiment configuration is `configs/experiment.yaml`. Its fields:
   than write a result when the requested GPU-power coverage or the required
   request-running/waiting, KV-usage, prompt/generation-token, or preemption
   metrics are missing or too sparse. They are enabled in
-  `configs/experiment.yaml` and disabled for the smoke config.
+  `configs/default/experiment.yaml` and disabled for the smoke config.
 - `require_zero_request_failures` and `min_successful_requests`: reject a
   measurement point before publication when any request fails or when fewer
   than the required number of successful requests were collected. The shipped
@@ -342,7 +345,7 @@ The main experiment configuration is `configs/experiment.yaml`. Its fields:
   the smoke config keeps these gates diagnostic-friendly.
 - `require_provenance`: require exact 40-hex model/tokenizer revisions and a
   64-hex serving-policy fingerprint before any measurement begins. It is
-  enabled in `configs/experiment.yaml`, false by default, and intentionally
+  enabled in `configs/default/experiment.yaml`, false by default, and intentionally
   absent from the smoke config. `run_models.sh` supplies and validates all
   three values for full sweeps.
 - `config_label`: label written to outputs, such as `single`, `tp2`, or `pp2`.
@@ -434,13 +437,13 @@ export BASE_URL=http://127.0.0.1:8000
 # export CAMPAIGN_NAME=rdma-v4-paper
 # Optional. Set the complete campaign output path, such as:
 # export OUT_DIR=results/rdma-v4-paper-2026-11-12
-export CONFIG_YAML=configs/experiment.yaml
+export CONFIG_YAML=configs/default/experiment.yaml
 export CONCURRENCIES="${CONCURRENCIES:-1 4 8 16 32 64}"
 export REPEATS="${REPEATS:-3}"
 # unset defers to the YAML's power_backend; an override must still satisfy
 # require_power_data (the full config therefore cannot use "none")
 # export POWER_BACKEND=nvidia_smi
-export MODELS_YAML=configs/models.yaml
+export MODELS_YAML=configs/default/models.yaml
 export READY_TIMEOUT=1800
 # Seconds of startup with nothing new in the server log but engine heartbeats
 # before run_models.sh declares the launch hung (0 disables).
@@ -481,7 +484,7 @@ scripts/launch_server.sh single
 For an exploratory launch `REVISION` may be omitted. For results you intend to
 compare, pin the exact model commit as above (and `TOKENIZER_REVISION` when an
 explicit tokenizer repo differs), but revisions alone are not sufficient
-provenance. `scripts/run_models.sh` supplies them from `configs/models.yaml`
+provenance. `scripts/run_models.sh` supplies them from `configs/default/models.yaml`
 and hashes the complete launch policy automatically; it is the recommended
 paper workflow.
 
@@ -507,7 +510,7 @@ paper provenance:
 
 ```bash
 python -m bench.run_benchmark \
-  --config configs/smoke.yaml \
+  --config configs/smoke/experiment.yaml \
   --config-label single \
   --mode closed \
   --concurrency 1 \
@@ -525,7 +528,7 @@ Run a diagnostic against a remote or separately managed vLLM server:
 
 ```bash
 BASE_URL=http://spark-node.example.com:8000 \
-CONFIG_YAML=configs/smoke.yaml CONCURRENCIES=1 REPEATS=1 \
+CONFIG_YAML=configs/smoke/experiment.yaml CONCURRENCIES=1 REPEATS=1 \
 scripts/run_all.sh single
 ```
 
@@ -544,7 +547,7 @@ Run an open-loop Poisson diagnostic:
 
 ```bash
 python -m bench.run_benchmark \
-  --config configs/smoke.yaml \
+  --config configs/smoke/experiment.yaml \
   --config-label single-open \
   --mode open \
   --qps 4.0 \
@@ -584,12 +587,12 @@ The labels `tpN`, `ppN`, and `tpNppM` set vLLM's tensor and pipeline
 parallel sizes. For example, `tp2pp2` passes `--tensor-parallel-size 2` and
 `--pipeline-parallel-size 2` and requires four live Ray GPU nodes. A campaign
 requires exactly TP × PP Ray GPU nodes for every distributed configuration.
-Add the labels to the relevant model entries in `configs/models.yaml` or
+Add the labels to the relevant model entries in `configs/default/models.yaml` or
 select a custom matrix with `MODELS_YAML`. For example, with a matrix that
 contains `tp4` and `pp4`:
 
 ```bash
-MODELS_YAML=configs/nodes4-test.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
+MODELS_YAML=configs/nodes4-test/models.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
   PLAN_ONLY=1 scripts/run_job.sh
 ```
 
@@ -766,13 +769,13 @@ repository's Student-t lookup and normal approximation beyond its table.
 
 ## Benchmarking Multiple Models
 
-To characterize several models, list them in `configs/models.yaml` and drive them
+To characterize several models, list them in `configs/default/models.yaml` and drive them
 with `scripts/run_models.sh`. Each entry names a Hugging Face model, a short
 `label` used to tag results and plots, the serving configs to run it under
 (`single`, `tpN`, `ppN`, or `tpNppM`), and `revision`, plus optional `max_model_len`,
 `quant`, `tokenizer`, `tokenizer_revision`, and `trust_remote_code`. The
 shipped paper matrix pins every active model to an
-immutable commit. `gpu_util_default` in `configs/models.yaml` sets the run-wide
+immutable commit. `gpu_util_default` in `configs/default/models.yaml` sets the run-wide
 machine memory target, defaulting to `0.80`. Set `GPU_UTIL` to override that
 target for planning, validation, and every serving launch. The resolved value
 is recorded in serving fingerprints and implicit campaign identity. Use the
@@ -959,14 +962,14 @@ after each canary group and after each measurement group when the existing
 `PURGE_WEIGHTS=1` option is set.
 
 For a four-node launch, stage both Qwen snapshots from
-`configs/nodes4-test.yaml` and the default smoke model
-`nvidia/Llama-3.1-8B-Instruct-NVFP4` from `configs/models.yaml`. Set
+`configs/nodes4-test/models.yaml` and the default smoke model
+`nvidia/Llama-3.1-8B-Instruct-NVFP4` from `configs/default/models.yaml`. Set
 `VLLM_IMAGE` and `HF_CACHE` on every node before starting Ray. Preflight and
 campaign runs use the head container's `/hf-cache` bind mount. An explicit
 `HF_CACHE` on a run must match that mount. Run the campaign on the head.
 
 ```bash
-MODELS_YAML=configs/nodes4-test.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
+MODELS_YAML=configs/nodes4-test/models.yaml CAMPAIGN_CONFIGS='tp4 pp4' \
 REPEATS=2 CONCURRENCIES='1 4 8 16 32 64' \
 scripts/run_preflight_then_benchmark.sh
 ```
@@ -1005,8 +1008,8 @@ fail-closed check explicitly:
 
 ```bash
 python scripts/validate_campaign.py verify \
-  --models configs/models.yaml \
-  --experiment configs/experiment.yaml \
+  --models configs/default/models.yaml \
+  --experiment configs/default/experiment.yaml \
   --out-dir "$OUT_DIR" \
   --concurrencies 1 4 8 16 32 64 \
   --repeats 3 \
@@ -1027,19 +1030,19 @@ the head node: raw telemetry and server logs are not in git (see
 [Raw data and the repository](#raw-data-and-the-repository)).
 
 Campaign knobs for `run_job.sh`: `MODELS_YAML` (default
-`configs/models.yaml`), `HF_CACHE`, `OUT_DIR`, `CONCURRENCIES`, `REPEATS`
+`configs/default/models.yaml`), `HF_CACHE`, `OUT_DIR`, `CONCURRENCIES`, `REPEATS`
 (default 3), `CANARY_FIRST` (`auto`, `0`, `1`), `STOP_AFTER_CANARY`,
 `ALLOW_CANARY_FAILURES`, `PURGE_WEIGHTS`, and the subset selectors
 `CAMPAIGN_LABELS` and `CAMPAIGN_CONFIGS`. The old `FULL_REPEATS`,
 `REPEAT_CONCS`, and `REPEAT_TOTAL` knobs are rejected rather than silently
 ignored.
 Set `MODELS_YAML` in the environment or `.env` to use another model matrix,
-such as `MODELS_YAML=configs/models-small.yaml scripts/run_job.sh`. The matrix
+such as `MODELS_YAML=/path/to/models-small.yaml scripts/run_job.sh`. The matrix
 file is part of campaign identity. Use a fresh `OUT_DIR` when its contents
 change.
 
 Key environment variables for the multi-model wrapper: `MODELS_YAML` (default
-`configs/models.yaml`), `OUT_DIR`, `BASE_URL`, `POWER_BACKEND`,
+`configs/default/models.yaml`), `OUT_DIR`, `BASE_URL`, `POWER_BACKEND`,
 `CONCURRENCIES`, `CONFIG_YAML`, `REPEATS` (default `3`), `ONLY_REPEAT`,
 `STATUS_ONLY`, `SINGLE_CONTAINER`, `CANARY_ONLY`, `MODEL_LABELS`, and
 `READY_TIMEOUT` (seconds to wait for a model to load, default `1800`).
@@ -1059,7 +1062,7 @@ model.
 
 An optional model-matrix `max_num_seqs` sets and fingerprints vLLM's server
 scheduler limit across that checkpoint's configs. No checkpoint in the current
-matrix sets this field. Record a future sequence limit in `configs/models.yaml`
+matrix sets this field. Record a future sequence limit in `configs/default/models.yaml`
 and validate it with the canary before measurement.
 
 ### Replicates and statistics
@@ -1175,7 +1178,7 @@ time is 22.5 hours before extensions and launches. Finalization runs with
 
 ## Workloads And Traces
 
-The default `configs/experiment.yaml` workload spans short prompts and
+The default `configs/default/experiment.yaml` workload spans short prompts and
 long-context prompts:
 
 ```yaml
@@ -1498,18 +1501,18 @@ Guidance:
 ## Power Telemetry
 
 The lightweight smoke config sets `power_backend: none`; the full
-`configs/experiment.yaml` enables `nvidia_smi`. The script wrappers defer to
+`configs/default/experiment.yaml` enables `nvidia_smi`. The script wrappers defer to
 whichever YAML they run (they only pass `--power-backend` when the
 `POWER_BACKEND` environment variable is set), so sweeps sample power by default
-with `configs/experiment.yaml`. Override per run with `POWER_BACKEND` for
+with `configs/default/experiment.yaml`. Override per run with `POWER_BACKEND` for
 sweeps or `--power-backend` for a single point:
 
 ```bash
 POWER_BACKEND=nvidia_smi scripts/run_models.sh single
 # Smoke/diagnostic config: power is deliberately optional.
-CONFIG_YAML=configs/smoke.yaml POWER_BACKEND=none CONCURRENCIES=1 REPEATS=1 \
+CONFIG_YAML=configs/smoke/experiment.yaml POWER_BACKEND=none CONCURRENCIES=1 REPEATS=1 \
   scripts/run_all.sh single
-python -m bench.run_benchmark --power-backend sysfs --config configs/smoke.yaml
+python -m bench.run_benchmark --power-backend sysfs --config configs/smoke/experiment.yaml
 ```
 
 Changing the backend does not weaken the full config's coverage requirement.
@@ -1584,11 +1587,11 @@ log and does not gate a result.
   columns changed between versions and a new run tried to append to an old
   `index.csv`. Write to a fresh `OUT_DIR` (or move the old index aside) and plot
   the old and new indexes separately.
-- `required provenance is incomplete` under `configs/experiment.yaml`: use
+- `required provenance is incomplete` under `configs/default/experiment.yaml`: use
   `run_models.sh` so the exact 40-hex revisions and genuine 64-hex launch-policy
   fingerprint are forwarded together. A manual server needs the same evidence;
   do not use an all-zero, random, or otherwise fabricated hash. For plumbing
-  diagnostics that make no paper claim, use `configs/smoke.yaml`.
+  diagnostics that make no paper claim, use `configs/smoke/experiment.yaml`.
 - `required power coverage is incomplete` or required vLLM metrics are missing:
   the full config deliberately did not write a paper row. Check `nvidia-smi`,
   `/metrics`, both Ray nodes, and the worker-power actor, then rerun the point.
@@ -1665,7 +1668,7 @@ log and does not gate a result.
   `Available KV cache memory: ...` logs during model load rather than at Ray
   startup: the model exceeds available unified memory. The campaign defaults to
   `0.80`; set a lower `GPU_UTIL` for the campaign or lower `gpu_util_default`
-  in `configs/models.yaml` for a persistent change.
+  in `configs/default/models.yaml` for a persistent change.
 - Dual-node performance looks like management-network traffic: run
   `scripts/verify_connectx.sh` on each host, check the routes between the Ray node addresses,
   and watch interface byte counters during a distributed run.
@@ -1706,7 +1709,7 @@ python -m compileall bench plotting scripts
 python -m unittest discover -s tests -v
 (for script in scripts/*.sh; do bash -n "$script" || exit 1; done)
 python -m pip check
-python scripts/models_for_config.py configs/models.yaml single
+python scripts/models_for_config.py configs/default/models.yaml single
 python plotting/plot_results.py --index results/index.csv --out /tmp/dgx-spark-figs --format png --table
 ```
 
@@ -1731,7 +1734,7 @@ run its additional lint checks.
 - Precision ladders: state the KV-cache dtype per checkpoint (index column
   `kv_cache_dtype`). ModelOpt FP8/NVFP4 checkpoints serve an FP8 KV cache;
   BF16 and Qwen's FP8 checkpoints keep BF16, so a ladder step changes both.
-- Multiple models: list them in `configs/models.yaml` and drive them with
+- Multiple models: list them in `configs/default/models.yaml` and drive them with
   `scripts/run_models.sh <config>` (see Benchmarking Multiple Models). Report the
   cross-model `model_comparison` figure and `capacity_table` from
   `plot_results.py --table`.

@@ -369,7 +369,7 @@ Run one placement on the head with the selected Ray cluster active.
 OUT_DIR=results/offline-tp2 scripts/run_models.sh tp2
 ```
 
-The four-node matrix is `configs/nodes4-test.yaml` with
+The four-node matrix is `configs/nodes4-test/models.yaml` with
 `CAMPAIGN_CONFIGS='tp4 pp4'`. The Ray GPU node count must equal TP × PP.
 The [cluster setup guide](../docs/cluster-setup.md#choose-tensor-and-pipeline-parallelism)
 describes custom placements.

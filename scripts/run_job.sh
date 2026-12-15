@@ -40,8 +40,8 @@
 # Resume. Each launch runs only missing replicate and concurrency points.
 # Source or experiment changes require a fresh OUT_DIR.
 #
-# Knobs (env): MODELS_YAML (default configs/models.yaml), CONFIG_YAML (default
-#   configs/experiment.yaml), OUT_DIR (bare prefix
+# Knobs (env): MODELS_YAML (default configs/default/models.yaml), CONFIG_YAML (default
+#   configs/default/experiment.yaml), OUT_DIR (bare prefix
 #   or complete path), CAMPAIGN_NAME
 #   (prefix when OUT_DIR is unset), GPU_UTIL (default 0.80, overrides the shared
 #   gpu_util_default for planning, validation, and serving), CONCURRENCIES,
@@ -80,8 +80,8 @@ if [[ "$SINGLE_NODE_ONLY" == "1" && "${PURGE_WORKER:-0}" == "1" ]]; then
   exit 2
 fi
 
-export MODELS_YAML="${MODELS_YAML:-configs/models.yaml}"
-export CONFIG_YAML="${CONFIG_YAML:-configs/experiment.yaml}"
+export MODELS_YAML="${MODELS_YAML:-configs/default/models.yaml}"
+export CONFIG_YAML="${CONFIG_YAML:-configs/default/experiment.yaml}"
 export POWER_BACKEND=""
 export CANARY_ONLY=0
 export MODEL_LABELS=""

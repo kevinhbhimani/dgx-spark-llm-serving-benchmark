@@ -5,7 +5,7 @@
 Supply the site-specific model matrix and its pinned snapshots.
 
 ```bash
-MODELS_YAML=configs/models_short.yaml \
+MODELS_YAML=/path/to/models_short.yaml \
 GPU_UTIL=0.90 \
 CONCURRENCIES="1 4 8 16 32 64 128" \
 REPEATS=2 \

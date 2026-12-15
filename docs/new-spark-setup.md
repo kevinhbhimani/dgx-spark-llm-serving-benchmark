@@ -10,6 +10,6 @@ scripts/start_ray.sh worker 192.0.2.10:6379
 ```
 
 5. Run `docker exec vllm-spark ray status` on the head. Confirm that the new host contributes one GPU.
-6. Update the affected model entries in `configs/models.yaml` or a file selected with `MODELS_YAML`. Choose TP and PP values whose product equals the number of Ray GPU nodes. Run `PLAN_ONLY=1 scripts/run_job.sh` with the selected configurations to check the campaign grid.
+6. Update the affected model entries in `configs/default/models.yaml` or a file selected with `MODELS_YAML`. Choose TP and PP values whose product equals the number of Ray GPU nodes. Run `PLAN_ONLY=1 scripts/run_job.sh` with the selected configurations to check the campaign grid.
 
 The head records Ray membership in campaign provenance. Start a fresh campaign output directory after adding a worker.

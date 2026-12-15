@@ -191,7 +191,7 @@ with:
 
 ```bash
 python scripts/validate_campaign.py verify \
-  --models configs/models.yaml --experiment configs/experiment.yaml \
+  --models configs/default/models.yaml --experiment configs/default/experiment.yaml \
   --out-dir "$OUT_DIR" --concurrencies 1 4 8 16 32 64 --repeats 3 \
   --manifest "$OUT_DIR/results/campaign_manifest.json"
 ```

@@ -1,0 +1,113 @@
+# Four-Spark serving matrix. Use configs/nvfp4/downloads.yaml for the archive.
+# Custom backend and loader settings in the comments require a separate launch
+# when the benchmark launcher does not expose the corresponding options.
+gpu_util_default: 0.80
+
+models:
+  # Returning controls and crossover runs use the same revisions as PP3.
+  - name: nvidia/Llama-3.1-8B-Instruct-NVFP4
+    label: llama3.1-8b-nvfp4
+    revision: bdb54e24298451af785c0ac63c1b485e9b7400a2
+    configs: [tp4, pp4]
+    max_model_len: 8704
+
+  - name: nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4
+    label: qwen3-next-80b-nvfp4
+    revision: 8fb2682f136cf94d932a498f18cb1e428832a912
+    configs: [tp4, pp4]
+    max_model_len: 8704
+    trust_remote_code: true
+
+  # December TP4 runs reached weight loading before Ray killed a worker
+  # under host memory pressure.
+  - name: nvidia/Qwen3-235B-A22B-Instruct-2507-NVFP4
+    label: qwen3-235b-a22b-nvfp4
+    revision: 1c4ec35802abf3a20672be7e5c51a098796f71d6
+    configs: [tp4, pp4]
+    max_model_len: 8704
+
+  - name: nvidia/Llama-3.1-405B-Instruct-NVFP4
+    label: llama3.1-405b-nvfp4
+    revision: 8ddfc523e75da0cd52d8d486895aa984282f6db9
+    configs: [tp4, pp4]
+    max_model_len: 8704
+
+  - name: nvidia/Qwen3.5-397B-A17B-NVFP4-V2
+    label: qwen3.5-397b-a17b-nvfp4-v2
+    revision: 8f590eae8f10bf55d9a46f79ea0280bde435c9f8
+    configs: [tp4, pp4]
+    max_model_len: 8704
+
+  - name: nvidia/Qwen3-Coder-480B-A35B-Instruct-NVFP4
+    label: qwen3-coder-480b-a35b-nvfp4
+    revision: 7cd997a9ba42019dd3da402a106744f9b50d26c6
+    configs: [tp4, pp4]
+    max_model_len: 8704
+
+  # Compressed sparse attention and Engram lookup tables. The reported TP4
+  # deployment uses a vLLM build with MXFP4 Engram support and stores the
+  # Engram tables on NVMe. Record the NVMe and KV cache settings with the run.
+  # https://huggingface.co/nvidia/DeepSeek-V4.1-Flash-1017-NVFP4
+  # https://forums.developer.nvidia.com/t/deepseek-v4-1-flash-1017-nvfp4-on-4x-dgx-spark-guidellm-benchmark-6-scenarios-1-and-5-concurrent-users/389876
+  - name: nvidia/DeepSeek-V4.1-Flash-1017-NVFP4
+    label: deepseek-v4.1-flash-1017-nvfp4
+    revision: 3ae9c0d3fbbea5370bd06e679d22044db15883f1
+    configs: [tp4]
+    max_model_len: 8704
+
+  # Large MLA MoE. The vLLM recipe uses Mistral tokenizer, config, and load
+  # formats. Validate TP4 and PP4 on GB10 with those settings.
+  # https://github.com/vllm-project/recipes/blob/main/models/mistralai/Mistral-Large-3-675B-Instruct-2512.yaml
+  - name: mistralai/Mistral-Large-3-675B-Instruct-2512-NVFP4
+    label: mistral-large-3-675b-nvfp4
+    revision: 2f3376781cf6d0f98f271bac646dce31a10944e2
+    configs: [tp4, pp4]
+    max_model_len: 8704
+
+  # MLA reasoning model for comparison with GLM-5.2 sparse attention.
+  # NVIDIA's recipe uses FP8 KV on B300. Validate the NVFP4 MoE and MLA
+  # backends and per-rank cache capacity on GB10.
+  # https://github.com/NVIDIA/srt-slurm-recipes/blob/main/recipes/single-node/DeepSeek-R1/B300/vllm/README.md
+  - name: nvidia/DeepSeek-R1-0528-NVFP4-v2
+    label: deepseek-r1-0528-nvfp4-v2
+    revision: 25a138f28f49022958b9f2d205f9b7de0cdb6e18
+    configs: [tp4, pp4]
+    max_model_len: 8704
+
+  # IndexShare sparse attention. The 465 GB archive averages about 108 GiB
+  # per rank, above the 97 GiB target at 0.80 utilization. Canary this exact
+  # checkpoint with an SM121 sparse MLA backend and record any GPU_UTIL override.
+  # https://huggingface.co/nvidia/GLM-5.2-NVFP4
+  - name: nvidia/GLM-5.2-NVFP4
+    label: glm5.2-nvfp4
+    revision: 53e0691e21895a3863a606dfd12910c69eba94ab
+    configs: [tp4]
+    max_model_len: 8704
+
+  # Local and global attention share a hybrid cache policy. The checkpoint
+  # uses NVFP4 and MXFP8 expert layers and includes an optional MTP drafter.
+  # Reported TP4 on GB10 uses a patched Thinking Machines vLLM image with
+  # Triton expert kernels. Use FULL_DECODE_ONLY CUDA graphs if testing prefix
+  # caching with that build. Record the KV format and any speculative settings.
+  # https://huggingface.co/thinkingmachines/Inkling-2-Small
+  # https://github.com/zrresearch/inkling-2-sparks
+  - name: thinkingmachines/Inkling-2-Small
+    label: inkling-2-small-nvfp4
+    revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+    configs: [tp4]
+    max_model_len: 8704
+
+  # MiMo interleaves global attention with a 128-token sliding window.
+  # Four ranks provide cache headroom for a separate long-context sweep.
+  # NVIDIA's vLLM nightly example uses ModelOpt and remote model code on
+  # GB300. For GB10 TP4, validate both attention paths and the NVFP4 MoE
+  # backend on this exact checkpoint. The mimo parsers are for tools and reasoning.
+  # https://huggingface.co/nvidia/MiMo-V2.6-Flash-RL-NVFP4
+  # https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL
+  - name: nvidia/MiMo-V2.6-Flash-RL-NVFP4
+    label: mimo-v2.6-flash-rl-nvfp4
+    revision: a8e51405a16b441ff0a08ef272ec6256d6ac822a
+    configs: [tp4]
+    max_model_len: 8704
+    quant: modelopt
+    trust_remote_code: true

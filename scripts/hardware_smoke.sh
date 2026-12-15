@@ -12,7 +12,7 @@
 #
 # Env: OUT_DIR (default results/smoke-<UTC-date>-001; a bare name prefixes this
 #      default and selects the next sequence number), SMOKE_LABEL (default
-#      llama3.1-8b-nvfp4; any label in configs/models.yaml that can run single),
+#      llama3.1-8b-nvfp4; any label in configs/default/models.yaml that can run single),
 #      SMOKE_GPU_UTIL
 #      (default 0.80), SMOKE_CONCURRENCIES (default "1 4"), PORT (default
 #      8100), SMOKE_VLLM_CONTAINER (default vllm-spark-smoke), PYTHON.
@@ -87,23 +87,23 @@ import sys
 import yaml
 
 label, gpu_util, models_out, experiment_out, concurrencies = sys.argv[1:]
-models = yaml.safe_load(open("configs/models.yaml"))["models"]
+models = yaml.safe_load(open("configs/default/models.yaml"))["models"]
 entry = next((m for m in models if m.get("label") == label), None)
 if entry is None or "single" not in entry.get("configs", []):
-    raise SystemExit(f"[smoke] {label} is not a single-node entry of configs/models.yaml")
+    raise SystemExit(f"[smoke] {label} is not a single-node entry of configs/default/models.yaml")
 entry = {k: v for k, v in entry.items() if k != "meta"}
 entry.update(configs=["single"])
 yaml.safe_dump({"gpu_util_default": float(gpu_util), "models": [entry]},
                open(models_out, "w"), sort_keys=False)
 
-text = open("configs/experiment.yaml").read()
+text = open("configs/default/experiment.yaml").read()
 for key, value in (("warmup_s", "15.0"), ("measure_s", "30.0"),
                    ("min_window_requests", "5"), ("window_extension_step_s", "10.0"),
                    ("max_measure_s", "120.0"), ("cooldown_s", "5.0"),
                    ("request_timeout_s", "900.0"), ("min_successful_requests", "5")):
     text, count = re.subn(rf"^{key}: .*$", f"{key}: {value}", text, flags=re.M)
     if count != 1:
-        raise SystemExit(f"[smoke] cannot set {key} in configs/experiment.yaml")
+        raise SystemExit(f"[smoke] cannot set {key} in configs/default/experiment.yaml")
 open(experiment_out, "w").write("# Smoke-test windows; not a paper config.\n" + text)
 print(f"[smoke] {label}: single, gpu_util {gpu_util}, 30 s windows, "
       f"c = {concurrencies}, 2 replicates")

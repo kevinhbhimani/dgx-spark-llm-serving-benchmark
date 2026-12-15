@@ -3,7 +3,7 @@
 # Container settings. A mutable monthly tag alone is not sufficient provenance
 # for a paper rerun, so the image is pinned by digest. This is NGC 26.09-py3
 # (vLLM 0.29.0, CUDA 13.4.1, NCCL 2.31.2, HPC-X 2.51), required by the newer
-# checkpoints in configs/models.yaml. The baselines/ campaigns used 26.04-py3
+# checkpoints in configs/default/models.yaml. The baselines/ campaigns used 26.04-py3
 # (vLLM 0.19.0): nvcr.io/nvidia/vllm@sha256:98494fdaea68ad892c107180b0be41c99caa3c77683175becc4e202b2cb75b27
 # The bundle builder uses this base image and installs the Ray runtime from
 # scripts/ray-runtime-constraints.txt. Ray startup requires the installed

@@ -1647,15 +1647,15 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         "--models",
         "--models-yaml",
         dest="models_path",
-        default=str(ROOT / "configs/models.yaml"),
-        help="model matrix YAML (default: configs/models.yaml)",
+        default=str(ROOT / "configs/default/models.yaml"),
+        help="model matrix YAML (default: configs/default/models.yaml)",
     )
     parser.add_argument(
         "--experiment",
         "--experiment-yaml",
         dest="experiment_path",
-        default=str(ROOT / "configs/experiment.yaml"),
-        help="experiment YAML (default: configs/experiment.yaml)",
+        default=str(ROOT / "configs/default/experiment.yaml"),
+        help="experiment YAML (default: configs/default/experiment.yaml)",
     )
     parser.add_argument(
         "--concurrencies",
