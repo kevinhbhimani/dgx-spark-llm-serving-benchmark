@@ -5,6 +5,8 @@ __pycache__/
 
 offline-bundle/
 /offline/source-patch/
+/offline/src-patch/
+/offline/offline-bundle/
 /offline/source-update/
 /offline/src-update/
 # C extensions
