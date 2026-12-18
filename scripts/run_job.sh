@@ -46,7 +46,7 @@
 #   (prefix when OUT_DIR is unset), GPU_UTIL (default 0.80, overrides the shared
 #   gpu_util_default for planning, validation, and serving), CONCURRENCIES,
 #   REPEATS (default 3), CANARY_FIRST
-#   (auto|0|1), STOP_AFTER_CANARY, ALLOW_CANARY_FAILURES, PURGE_WEIGHTS (compile cache cleanup),
+#   (auto|0|1), STOP_AFTER_CANARY, ALLOW_CANARY_FAILURES, PURGE_WEIGHTS (local model cache cleanup),
 #   CAMPAIGN_LABELS / CAMPAIGN_CONFIGS (space-separated subsets, e.g. for the
 #   TCP transport ablation), PLAN_ONLY, HF_CACHE (solo cache root or Ray mount check).
 set -uo pipefail
@@ -330,12 +330,12 @@ print(f"{float(value):g}")' "$MODELS_YAML")"
   if [[ "$PLAN_ONLY" == "1" && "$SINGLE_NODE_ONLY" != "1" && "${HF_CACHE@a}" != *x* ]]; then
     echo "[plan] local snapshots: use the Ray head's /hf-cache bind mount at execution"
   else
-    echo "[plan] local snapshots: HF_CACHE=$HF_CACHE (validate, mirror for distributed runs, retain)"
+    echo "[plan] local snapshots: HF_CACHE=$HF_CACHE (validate and mirror for distributed runs)"
   fi
   if [[ -n "${HF_ARCHIVE:-}" ]]; then
     echo "[plan] model archive: HF_ARCHIVE=$HF_ARCHIVE (stage each group in the head cache before launch)"
   fi
-  echo "[plan] compile-cache cleanup: canaries always; measurements when PURGE_WEIGHTS=$PURGE_WEIGHTS is 1"
+  echo "[plan] model-cache cleanup: measurements when PURGE_WEIGHTS=$PURGE_WEIGHTS; canaries when PURGE_WEIGHTS=1 and HF_ARCHIVE is set"
   if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
     echo "[plan] SINGLE_NODE_ONLY=1; local-only readiness, standalone serving, and local cache cleanup"
     echo "[plan] finalization skips interconnect figures and NCCL transport audit"
@@ -584,9 +584,25 @@ acquire_group() {
   fi
 }
 
-purge_group() {
+purge_compile_cache_group() {
   env MODEL_LABELS="$1" PURGE_WEIGHTS=0 PURGE_CACHE_GARBAGE=0 \
     PURGE_COMPILE_CACHE=1 scripts/purge_model_cache.sh
+}
+
+purge_model_cache_group() {
+  env MODEL_LABELS="$1" PURGE_WEIGHTS=1 PURGE_COMPILE_CACHE=1 \
+    scripts/purge_model_cache.sh
+}
+
+purge_local_model_group() {
+  local labels="$1" status=0
+  log "=== cleanup: purge local model cache for $labels ==="
+  run_child purge_model_cache_group "$labels" || status=$?
+  if (( status )); then
+    log "local model cache purge FAILED (rc=$status) for $labels; aborting because cache state is shared"
+    exit 1
+  fi
+  log "local model cache purge OK for $labels"
 }
 
 # 0: every (label, config) of the group is complete; 3: work remains; else an
@@ -654,11 +670,13 @@ canary_pass() {
         fi
       done
     fi
-    if run_child purge_group "$labels"; then
+    if [[ "$PURGE_WEIGHTS" == "1" && -n "${HF_ARCHIVE:-}" ]]; then
+      purge_local_model_group "$labels"
+    elif run_child purge_compile_cache_group "$labels"; then
       :
     else
       status=$?
-      log "cache purge failed (rc=$status) for $labels; aborting because cache state is shared"
+      log "compile-cache purge failed (rc=$status) for $labels; aborting because cache state is shared"
       exit 1
     fi
   done
@@ -695,6 +713,9 @@ measure_group() {
   group_status "$steps" || status=$?
   if [[ "$status" == "0" ]]; then
     log "$labels: no remaining replicates to launch"
+    if [[ "$PURGE_WEIGHTS" == "1" ]]; then
+      purge_local_model_group "$labels"
+    fi
     return 0
   elif [[ "$status" != "3" ]]; then
     log "$labels: resume status validation failed; aborting because campaign state is not trustworthy"
@@ -704,13 +725,7 @@ measure_group() {
     FAILED+=("$labels: acquire/mirror")
     log "acquire/mirror FAILED for $labels"
     if [[ "$PURGE_WEIGHTS" == "1" ]]; then
-      if run_child purge_group "$labels"; then
-        :
-      else
-        status=$?
-        log "cache purge failed (rc=$status) for $labels; aborting because cache state is shared"
-        exit 1
-      fi
+      purge_local_model_group "$labels"
     fi
     return 0
   fi
@@ -733,16 +748,9 @@ measure_group() {
     fi
   done
   if [[ "$PURGE_WEIGHTS" == "1" ]]; then
-    log "=== cleanup: purge $labels ==="
-    if run_child purge_group "$labels"; then
-      log "cleanup OK: purge $labels"
-    else
-      status=$?
-      log "cleanup FAILED (rc=$status): purge $labels; aborting because cache state is shared"
-      exit 1
-    fi
+    purge_local_model_group "$labels"
   else
-    log "PURGE_WEIGHTS=0: retaining the compile cache after measurement"
+    log "PURGE_WEIGHTS=0: retaining model snapshots and compile cache after measurement"
   fi
 }
 

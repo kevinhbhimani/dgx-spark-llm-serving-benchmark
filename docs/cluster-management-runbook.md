@@ -81,7 +81,7 @@ mkdir -p "$artifacts"
 ./cluster.py build controller --output "$artifacts/controller-001"
 ```
 
-`build controller` copies the management source, playbooks, sample inventory, and installer into the release directory. It includes a hash-locked wheelhouse for `ansible-core` and its dependencies built with ARM64 Python 3.12. The build verifies that the wheelhouse installs with networking disabled. Use the same command with a fresh output directory for each controller release.
+`build controller` copies the management source, playbooks, sample inventory, and installer into the release directory. The wheelhouse build runs Python 3.12 on the builder's native architecture and downloads hash-locked ARM64 wheels for `ansible-core` and its dependencies. It validates ARM64 dependency resolution with networking disabled. The ARM64 management head verifies installation, dependency consistency, and the Ansible version before activating the controller. Use the same command with a fresh output directory for each controller release.
 
 ## Transfer and install the controller
 

@@ -8,7 +8,8 @@
 # For each selected label this removes its model repo (and an explicit
 # tokenizer repo), except repos that some label NOT selected still references,
 # so a later model retains a shared snapshot. Campaigns use this script to
-# clear the compile cache with weight deletion disabled. A node that is still
+# remove completed models from the local cache and clear the compile cache.
+# The archive is never mounted into the purge container. A node that is still
 # serving refuses the purge.
 #
 # The deletion runs as root inside the Ray head container (the cache is written
@@ -35,6 +36,22 @@ DRY_RUN="${DRY_RUN:-0}"
 PURGE_COMPILE_CACHE="${PURGE_COMPILE_CACHE:-0}"
 PURGE_WEIGHTS="${PURGE_WEIGHTS:-1}"
 PURGE_CACHE_GARBAGE="${PURGE_CACHE_GARBAGE:-1}"
+
+if [[ -n "${HF_ARCHIVE:-}" ]]; then
+  if [[ "$HF_ARCHIVE" != /* || ! -d "$HF_ARCHIVE" ]]; then
+    echo "[purge] HF_ARCHIVE must be an absolute existing archive directory" >&2
+    exit 2
+  fi
+  hf_archive_path="$(realpath -e -- "$HF_ARCHIVE")" || exit 2
+  hf_cache_path="$(realpath -m -- "$HF_CACHE")" || exit 2
+  if [[ "$hf_archive_path" == "/" || "$hf_cache_path" == "/" \
+      || "$hf_archive_path" == "$hf_cache_path" \
+      || "$hf_archive_path" == "$hf_cache_path/"* \
+      || "$hf_cache_path" == "$hf_archive_path/"* ]]; then
+    echo "[purge] HF_CACHE overlaps HF_ARCHIVE; refusing to remove archive files" >&2
+    exit 2
+  fi
+fi
 
 for flag_name in DRY_RUN PURGE_COMPILE_CACHE PURGE_WEIGHTS PURGE_CACHE_GARBAGE; do
   [[ "${!flag_name}" == "0" || "${!flag_name}" == "1" ]] || {

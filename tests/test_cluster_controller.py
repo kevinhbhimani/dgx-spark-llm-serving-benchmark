@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,7 @@ import yaml
 import cluster
 
 from cluster_management.ansible_runner import AnsibleRunner, Event, PlayResult
+from cluster_management.controller_wheel_lock import wheel_lock
 from cluster_management.inventory import InventoryError, load_inventory
 from cluster_management.operation import Operation
 from cluster_management.transfer import VerifiedArtifact
@@ -74,6 +76,57 @@ class InventoryTests(unittest.TestCase):
             with self.subTest(command=command):
                 completed = subprocess.run([sys.executable, str(ROOT / "cluster.py"), *command], capture_output=True)
                 self.assertEqual(completed.returncode, code)
+
+
+class ControllerWheelhouseTests(unittest.TestCase):
+    def test_native_builder_downloads_and_verifies_arm64_wheels(self) -> None:
+        dockerfile = (ROOT / "cluster_management/Controller.Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM --platform=$BUILDPLATFORM python:3.12-slim AS wheelhouse", dockerfile)
+        instructions = dockerfile.replace("\\\n", " ").splitlines()
+        download = shlex.split(next(line for line in instructions if line.startswith("RUN python -m pip"))
+                               .removeprefix("RUN ").split(" && ", 1)[0])
+        verify = shlex.split(next(line for line in instructions if line.startswith("RUN --network=none "))
+                             .removeprefix("RUN --network=none "))
+        self.assertIn("--dry-run", verify)
+        self.assertIn("--ignore-installed", verify)
+        self.assertIn("--no-index", verify)
+        with tempfile.TemporaryDirectory(prefix="controller-wheel-test-") as temporary:
+            directory = Path(temporary)
+            available = directory / "available"
+            available.mkdir()
+            wheels = directory / "wheels"
+            versions = directory / "versions.txt"
+            versions.write_text("fixture-controller==1.0\n", encoding="utf-8")
+            for architecture in ("aarch64", "x86_64"):
+                tag = f"cp312-cp312-manylinux_2_28_{architecture}"
+                with zipfile.ZipFile(available / f"fixture_controller-1.0-{tag}.whl", "w") as wheel:
+                    wheel.writestr("fixture_controller-1.0.dist-info/METADATA",
+                                   "Metadata-Version: 2.1\nName: fixture-controller\nVersion: 1.0\n")
+                    wheel.writestr("fixture_controller-1.0.dist-info/WHEEL",
+                                   f"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: {tag}\n")
+                    wheel.writestr("fixture_controller-1.0.dist-info/RECORD", "")
+            download[0] = sys.executable
+            download[download.index("--dest") + 1] = str(wheels)
+            download[download.index("--requirement") + 1] = str(versions)
+            downloaded = subprocess.run(
+                [*download, "--no-index", "--find-links", str(available)],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            self.assertEqual(downloaded.returncode, 0, downloaded.stdout + downloaded.stderr)
+            self.assertEqual([path.name for path in wheels.iterdir()],
+                             ["fixture_controller-1.0-cp312-cp312-manylinux_2_28_aarch64.whl"])
+            lock = directory / "controller-requirements.lock"
+            lock.write_text(wheel_lock(versions, wheels), encoding="utf-8")
+            verify[0] = sys.executable
+            verify[verify.index("--find-links") + 1] = str(wheels)
+            verify[verify.index("--requirement") + 1] = str(lock)
+            verified = subprocess.run(verify, capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+            with next(wheels.iterdir()).open("ab") as wheel:
+                wheel.write(b"corrupted fixture")
+            rejected = subprocess.run(verify, capture_output=True, text=True, check=False, timeout=30)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("hash", rejected.stderr.lower())
 
 
 class AnsibleRunnerTests(unittest.TestCase):

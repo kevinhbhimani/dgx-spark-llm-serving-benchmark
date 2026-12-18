@@ -210,8 +210,10 @@ verified with the source revision that produced their rows.
 With `HF_ARCHIVE` set, the campaign validates selected snapshots in the archive
 before staging. Each group copies missing snapshot files into the head's
 `HF_CACHE`, then mirrors them to the workers before server startup. The
-default free-space reserve is 10 GiB per destination. Staged snapshots are
-retained across canary and measurement launches. Select model groups with
+default free-space reserve is 10 GiB per destination. With `PURGE_WEIGHTS=1`,
+the canary pass purges each staged model after its canary when `HF_ARCHIVE` is
+set. The measurement pass stages each model again and purges it after all
+selected placements and replicates finish. Select model groups with
 `CAMPAIGN_LABELS` when the serving caches cannot hold the full matrix.
 If the head's existing Ray container mounts the external archive at
 `/hf-cache`, start the head again with `HF_CACHE` on its local NVMe.
@@ -250,9 +252,13 @@ while deleting the snapshots selected by `MODEL_LABELS`. The Python command
 accepts `--no-prune-cache-garbage` for the same opt-out.
 
 Run `scripts/predownload.sh all` to validate the selected head cache.
-`scripts/run_job.sh` mirrors distributed model groups before launch and
-retains snapshot files. Canary groups clear the compile cache. Measurement
-groups clear it when `PURGE_WEIGHTS=1`.
+`scripts/run_job.sh` mirrors distributed model groups before launch. With
+`HF_ARCHIVE` and `PURGE_WEIGHTS=1`, the canary pass removes each model's staged
+snapshots from the local head and worker caches after its canary. Measurement
+groups stage the snapshots again and remove them after all selected placements
+and replicates finish. The purge operates on `HF_CACHE`.
+The archive remains separate and read-only. The purge exits if the resolved
+`HF_CACHE` and `HF_ARCHIVE` paths overlap.
 
 ## Set up the benchmark client on the selected head
 
@@ -446,8 +452,9 @@ The default matrix contains 16 checkpoints, 44 model/configuration pairs,
 hours before extensions, mirroring, and model startup.
 
 `run_job.sh` validates and measures one model group at a time. Distributed
-groups mirror to every worker and validate each cache before serving. The
-runner retains snapshot files. Single-node launches run
+groups mirror to every worker and validate each cache before serving. With
+`PURGE_WEIGHTS=1`, the runner purges each finished model from local caches.
+Single-node launches run
 inside the Ray head container so the Ray
 cluster remains active. The campaign writes per-launch policies, `index.csv`,
 plots, statistics, transport audit, and `campaign_manifest.json` under

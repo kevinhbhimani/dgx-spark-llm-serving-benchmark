@@ -962,9 +962,10 @@ The job checks the source fingerprint, the locked client environment, the
 local image, and all selected snapshots on the head. Distributed campaigns run
 the live all-reduce gate and interconnect diagnostic before the serving canary.
 Each model group is validated locally and mirrored to Ray GPU workers when
-needed. Snapshot and tokenizer files are retained. Compile-cache cleanup runs
-after each canary group and after each measurement group when the existing
-`PURGE_WEIGHTS=1` option is set.
+needed. With `HF_ARCHIVE` and `PURGE_WEIGHTS=1`, canary groups purge staged
+snapshots from local caches after testing. Measurement groups stage each model
+again and purge its local snapshots after its placements and replicates finish.
+The archive remains separate and read-only.
 
 For a four-node launch, stage both Qwen snapshots from
 `configs/nodes4-test/models.yaml` and the default smoke model

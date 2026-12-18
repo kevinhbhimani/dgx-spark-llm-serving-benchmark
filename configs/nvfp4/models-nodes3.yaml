@@ -1,8 +1,10 @@
 # Three-Spark NVFP4 campaign. The selected models are listed in note.
 # Run from the repository root on the Ray head. Set HF_ARCHIVE if staging from the archive.
+# PURGE_WEIGHTS=1 removes model snapshots from node-local HF_CACHE after each model; HF_ARCHIVE stays separate.
 # SINGLE_NODE_ONLY=0 GPU_UTIL=0.80 MODELS_YAML=configs/nvfp4/models-nodes3.yaml \
 # CONFIG_YAML=configs/default/experiment.yaml CAMPAIGN_LABELS='' CAMPAIGN_CONFIGS='pp3 tp3' \
-# CONCURRENCIES='1 2 4 8 16 32 64 128' REPEATS=3 ALLOW_CANARY_FAILURES=1 \
+# CONCURRENCIES='1 2 4 8 16 32 64 128' REPEATS=3 PURGE_WEIGHTS=1 \
+# ALLOW_CANARY_FAILURES=1 \
 # CANARY_FIRST=0 OUT_DIR=nodes3-nvfp4 scripts/run_preflight_then_benchmark.sh
 # The preflight runs its forced canaries. CANARY_FIRST=0 skips a second pass.
 # Failed measurement legs are logged and the runner continues when resources are idle.

@@ -177,10 +177,13 @@ env() { echo "$*"; return 1; }
         self.assertIn("scripts/predownload.sh all", result.stdout)
         self.assertNotIn("mirror_worker_cache", result.stdout)
 
-    def test_offline_campaign_mirrors_before_each_group_and_retains_snapshots(self) -> None:
+    def test_offline_campaign_mirrors_and_purges_each_finished_model(self) -> None:
         source = (ROOT / "scripts/run_job.sh").read_text()
         functions: list[str] = []
-        for name in ("acquire_group", "purge_group", "canary_pass", "measure_group"):
+        for name in (
+            "acquire_group", "purge_model_cache_group", "purge_local_model_group",
+            "canary_pass", "measure_group",
+        ):
             start = source.index(f"\n{name}() {{\n") + 1
             end = source.index("\n}\n", start) + 3
             functions.append(source[start:end])
@@ -196,6 +199,7 @@ canary_identity() { echo identity; }
 env() { printf '%s\n' "$*"; }
 SINGLE_NODE_ONLY=0
 PURGE_WEIGHTS=1
+HF_ARCHIVE=/archive
 REPEATS=2
 CONCURRENCIES='1 4'
 ALLOW_CANARY_FAILURES=0
@@ -219,8 +223,7 @@ MODEL_GROUPS=('model-a|1|1:single:model-a;1:tp2:model-a;2:tp2:model-a;2:single:m
             self.assertEqual(len(cleanups), 2)
             for cleanup in cleanups:
                 self.assertIn("PURGE_COMPILE_CACHE=1", cleanup)
-                self.assertIn("PURGE_WEIGHTS=0", cleanup)
-                self.assertIn("PURGE_CACHE_GARBAGE=0", cleanup)
+                self.assertIn("PURGE_WEIGHTS=1", cleanup)
 
     def test_campaign_continues_after_canary_and_measurement_memory_failures(self) -> None:
         source = (ROOT / "scripts/run_job.sh").read_text()
@@ -235,7 +238,8 @@ log() { echo "$*" >&2; }
 ray_ok() { return 0; }
 run_child() { "$@"; }
 acquire_group() { return 0; }
-purge_group() { return 0; }
+purge_compile_cache_group() { return 0; }
+purge_local_model_group() { return 0; }
 wait_for_resources_idle() { return 0; }
 group_status() { return 3; }
 env() {
@@ -345,7 +349,9 @@ function scripts/run_models.sh() {
             "ray_ok() { return 0; }\n"
             'run_child() { "$@"; }\n'
             "acquire_group() { return 1; }\n"
-            "purge_group() { return 1; }\n"
+            "purge_compile_cache_group() { return 1; }\n"
+            'purge_local_model_group() { echo "local model cache purge FAILED"; exit 1; }\n'
+            "HF_ARCHIVE=/archive\n"
             "group_status() { return 3; }\n"
             "PURGE_WEIGHTS=1\n"
             "SINGLE_NODE_ONLY=0\n"
@@ -368,8 +374,9 @@ function scripts/run_models.sh() {
                 result = self._run_with_dead_worker(function_name, call)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("acquire/mirror FAILED for model-a", result.stdout)
+                self.assertIn("local model cache purge FAILED", result.stdout)
                 self.assertLess(result.stdout.index("acquire/mirror FAILED"),
-                                result.stdout.index("cache purge failed"))
+                                result.stdout.index("local model cache purge FAILED"))
 
 
 if __name__ == "__main__":
