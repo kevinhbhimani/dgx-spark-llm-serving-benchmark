@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import ctypes
+import errno
 import hashlib
 import io
 import json
@@ -114,10 +116,62 @@ class TestClusterTransfers(unittest.TestCase):
         assert transfer.verify_artifact(destination) == transfer.verify_artifact(source)
         assert "already published" in transfer.push_artifact(source, "spark-fixture", remote_dir, None, False).summary
 
+    def test_config_artifact_replaces_only_its_slot(self) -> None:
+        from offline.cluster_release import build_config_patch
+
+        checkout = self.root / "checkout"
+        (checkout / "configs").mkdir(parents=True)
+        matrix = checkout / "configs/models.yaml"
+        inventory = self.root / "cluster.toml"
+        inventory.write_text("schema_version = 1\n")
+        matrix.write_text("models: []\n")
+        first = self.root / "first"
+        build_config_patch(checkout, inventory, first)
+        matrix.write_text("models: [fixture]\n")
+        second = self.root / "second"
+        build_config_patch(checkout, inventory, second)
+        shared = self.root / "shared"
+        transfer.stage_artifact(first, shared, False)
+        destination = shared / "config-patch"
+        self.assertEqual(transfer.verify_artifact(destination), transfer.verify_artifact(first))
+        self.assertIn("would publish", transfer.stage_artifact(second, shared, True).summary)
+        self.assertEqual(transfer.verify_artifact(destination), transfer.verify_artifact(first))
+        transfer.push_artifact(second, "spark-fixture", str(shared), None, False)
+        self.assertEqual(transfer.verify_artifact(destination), transfer.verify_artifact(second))
+
+        def unavailable_exchange(*arguments: object) -> int:
+            ctypes.set_errno(errno.EOPNOTSUPP)
+            return -1
+
+        with patch.object(transfer, "_rename_function", return_value=unavailable_exchange):
+            transfer.stage_artifact(first, shared, False)
+        self.assertEqual(transfer.verify_artifact(destination), transfer.verify_artifact(first))
+        self.assertTrue(first.is_dir())
+        self.assertTrue(second.is_dir())
+
+    def test_head_receipt_records_observed_drift_and_inventory_hash(self) -> None:
+        node = self.root / "node"
+        node.mkdir()
+        config = self.root / "cluster.toml"
+        config.write_text("schema_version = 1\n")
+        tracked = node / "source.py"
+        tracked.write_text("modified fixture\n")
+        receipt = {
+            "cluster_runtime": {"fixture": True},
+            "files": [{"path": "source.py", "kind": "file", "mode": 0o644, "content": checksum(b"original\n")}],
+        }
+        (node / ".offline-release.json").write_text(json.dumps(receipt))
+        observed = transfer.deployed_receipt("spark-fixture", str(node), str(config))
+        self.assertEqual(observed["observed_source_drift"], ["source.py"])
+        self.assertEqual(observed["observed_config_sha256"], checksum(config.read_bytes()))
+        relayed = transfer.deployed_receipt("spark-fixture", str(node), str(config), ray_head_target="spark-fixture")
+        self.assertEqual(relayed, observed)
+
 
     def test_artifact_rejects_invalid_ledger_and_unchecked_content(self) -> None:
         tmp_path = self.root
         source = artifact(tmp_path / "release")
+        self.assertEqual(transfer.inspect_artifact(source).kind, "controller")
         (source / "extra").write_text("unchecked", encoding="utf-8")
         with self.assertRaisesRegex(transfer.TransferError, "unchecked artifact files"):
             transfer.verify_artifact(source)
@@ -147,7 +201,9 @@ class TestClusterTransfers(unittest.TestCase):
             "model_cache_archive=none\n"
         ).encode()
         bundle = write_artifact_files(self.root / "bundle", files)
-        self.assertEqual(transfer.verify_artifact(bundle), checksum((bundle / "SHA256SUMS").read_bytes()))
+        self.assertEqual(transfer.inspect_artifact(bundle), transfer.VerifiedArtifact(
+            checksum((bundle / "SHA256SUMS").read_bytes()), "bundle",
+        ))
 
     def test_snapshot_wheels_match_declared_runtime(self) -> None:
         source_content = b"synthetic archive bytes"
@@ -177,7 +233,9 @@ class TestClusterTransfers(unittest.TestCase):
             "wheels/client2.whl": wheel,
         }
         snapshot = write_artifact_files(self.root / "snapshot", files)
-        self.assertEqual(transfer.verify_artifact(snapshot), checksum((snapshot / "SHA256SUMS").read_bytes()))
+        self.assertEqual(transfer.inspect_artifact(snapshot), transfer.VerifiedArtifact(
+            checksum((snapshot / "SHA256SUMS").read_bytes()), "patch",
+        ))
         files["wheels/client2.whl"] = b"mismatched fixture wheel"
         invalid = write_artifact_files(self.root / "mismatched", files)
         with self.assertRaisesRegex(transfer.TransferError, "snapshot client lock or wheelhouse differs"):

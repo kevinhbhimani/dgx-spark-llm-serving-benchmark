@@ -1182,7 +1182,7 @@ run_one() {
     return 1
   fi
   LAST_SERVER_LOG="$log"
-  echo "[memory] MemAvailable gates launch. Clean HF file-page reclamation is advisory." >>"$log"
+  echo "[memory] MemAvailable gates launch, including Ray monitor headroom for distributed runs. Clean HF file-page reclamation is advisory." >>"$log"
   thermal_log="$CAMPAIGN_LOGS_DIR/thermal_${label}_${CONFIG}_${fingerprint_prefix}_${launch_timestamp}_pid$$.log"
   start_thermal_capture "$thermal_log"
 

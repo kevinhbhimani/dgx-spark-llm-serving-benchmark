@@ -15,7 +15,7 @@ MODEL_MEMORY_FAILURE_STATUS=4
 has_model_memory_error() {
   grep -iE \
     -e 'MEMORY PREFLIGHT FAILED:|out of memory|OutOfMemoryError|CUDA error: memory allocation' \
-    -e 'No available memory for the cache blocks|Free memory on device .*less than desired GPU memory utilization' \
+    -e 'No available memory for the cache blocks|Free memory on device .*less than desired GPU memory utilization|killed due to the node running low on memory' \
     >/dev/null
 }
 

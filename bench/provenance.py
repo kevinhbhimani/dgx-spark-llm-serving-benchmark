@@ -179,7 +179,7 @@ def source_fingerprint() -> str:
     root = Path(__file__).resolve().parents[1]
     paths = list((root / "bench").glob("*.py"))
     paths += [root / "scripts" / name for name in (
-        "launch_server.sh", "start_ray.sh", "run_all.sh", "run_models.sh",
+        "launch_server.sh", "memory_preflight.py", "start_ray.sh", "run_all.sh", "run_models.sh",
         "run_job.sh", "run_preflight_then_benchmark.sh", "preflight.sh", "hardware_smoke.sh",
         "predownload.sh", "cache_snapshot.py", "mirror_worker_cache.sh", "mirror_worker_cache.py",
         "purge_model_cache.sh", "purge_model_cache_container.py",

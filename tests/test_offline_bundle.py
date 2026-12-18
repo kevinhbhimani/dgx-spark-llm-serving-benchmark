@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 import unittest
 
+from cluster_management.transfer import inspect_artifact
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -163,6 +165,38 @@ destination = Path(arguments[arguments.index("--dest") + 1])
             timeout=30,
         )
 
+    def test_cluster_bundle_defaults_to_checkout_slot_and_replaces_after_success(self) -> None:
+        import cluster
+        from unittest.mock import patch
+
+        environment = {
+            "PATH": str(self.commands_directory) + os.pathsep + os.defpath,
+            "HOME": str(self.root),
+            "ENV_FILE": str(self.root / "missing.env"),
+            "COMMAND_LOG": str(self.command_log),
+            "REAL_PYTHON": sys.executable,
+            "PIP_FIXTURE": str(self.pip_fixture),
+        }
+        output = self.repository / "offline/cluster-deploys/bundle"
+        output.mkdir(parents=True)
+        (output / "stale.txt").write_text("fixture interrupted bundle")
+        with patch.object(cluster, "ROOT", self.repository), patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(cluster.main(["build", "bundle"]), 0)
+            self.assertFalse((output / "stale.txt").exists())
+            previous = inspect_artifact(output)
+            (self.repository / "fixture.py").write_text("updated = True\n")
+            self.assertEqual(cluster.main(["build", "bundle"]), 0)
+            updated = inspect_artifact(output)
+            self.assertNotEqual(previous.identity, updated.identity)
+            with patch.dict(os.environ, {"DOCKER_UNAVAILABLE": "1"}):
+                self.assertEqual(cluster.main(["build", "bundle"]), 1)
+            self.assertEqual(inspect_artifact(output), updated)
+            custom = self.root / "custom bundle"
+            self.assertEqual(cluster.main(["build", "bundle", "--output", str(custom)]), 0)
+            self.assertEqual(inspect_artifact(custom).kind, "bundle")
+        manifest = json.loads((output / "SOURCE_RELEASE.json").read_text())
+        self.assertFalse(any(entry["path"].startswith("offline/cluster-deploys/") for entry in manifest["files"]))
+
     def _commands(self: OfflineBundleTests) -> list[list[str]]:
         if not self.command_log.exists():
             return []
@@ -204,6 +238,17 @@ destination = Path(arguments[arguments.index("--dest") + 1])
         source_metadata = (self.output_directory / "commit.md").read_text(encoding="utf-8")
         self.assertIn("- Commit: unknown\n", source_metadata)
         self.assertIn("- Git working tree: unknown\n", source_metadata)
+
+    def test_bundle_retains_selected_inventory_in_checksum_ledger(self) -> None:
+        inventory = self.root / "cluster.toml"
+        inventory.write_text("schema_version = 1\n")
+        result = self._run_builder(("--inventory", str(inventory)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self._assert_bundle_complete()
+        staged = self.output_directory / "cluster.toml"
+        self.assertEqual(staged.read_bytes(), inventory.read_bytes())
+        ledger = (self.output_directory / "SHA256SUMS").read_text()
+        self.assertIn(f"{hashlib.sha256(staged.read_bytes()).hexdigest()}  ./cluster.toml", ledger)
 
     def test_bundle_records_git_checkout_provenance(self: OfflineBundleTests) -> None:
         git = ["git", "-C", str(self.repository), "-c", "core.hooksPath=/dev/null"]

@@ -73,10 +73,11 @@ def sha256_file(path: Path) -> str:
 
 
 def excluded_path(name: str) -> bool:
-    return any(
-        part in EXCLUDED_NAMES or part.startswith((".env", "results", "offline-bundle", ".offline-"))
+    parts = PurePosixPath(name).parts
+    return parts[:2] == ("offline", "cluster-deploys") or any(
+        part in EXCLUDED_NAMES or part.startswith((".env", "results", "offline-bundle", ".offline-", ".dgx-transfer-"))
         or part.endswith(".pyc")
-        for part in PurePosixPath(name).parts
+        for part in parts
     )
 
 
@@ -91,6 +92,7 @@ def is_packaged_path(root: Path, name: str) -> bool:
             break
         if not candidate.is_symlink() and candidate.is_dir() and (
             (candidate / "BUNDLE_INFO").is_file() or (candidate / "PATCH_INFO.json").is_file()
+            or (candidate / "CONFIG_PATCH.json").is_file()
             or (candidate / "controller-release.json").is_file()
         ):
             return False

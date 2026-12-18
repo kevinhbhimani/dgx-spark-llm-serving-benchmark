@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -16,9 +17,10 @@ import yaml
 
 import cluster
 
-from cluster_management.ansible_runner import AnsibleRunner, PlayResult
+from cluster_management.ansible_runner import AnsibleRunner, Event, PlayResult
 from cluster_management.inventory import InventoryError, load_inventory
 from cluster_management.operation import Operation
+from cluster_management.transfer import VerifiedArtifact
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "cluster_management/cluster.example.toml"
@@ -86,12 +88,12 @@ class AnsibleRunnerTests(unittest.TestCase):
             cache = "~/cache with $ and {{ braces }}"
             source = "~/source with {{ braces }}"
             contents = SAMPLE.read_text(encoding="utf-8")
-            contents = contents.replace('"/opt/shared/dgx-cluster"', json.dumps(temporary))
+            contents = contents.replace('"/opt/shared/llm-benchmarking"', json.dumps(temporary))
             contents = contents.replace('"~/dgx-spark-llm-serving-benchmark"', json.dumps(source))
             contents = contents.replace("[defaults.env]", f"[defaults.env]\nHF_CACHE = {json.dumps(cache)}")
             config.write_text(contents, encoding="utf-8")
             inventory = load_inventory(config)
-            _, _, selected = inventory.select("all", ["gx10-00"])
+            selection = inventory.select("all", ["gx10-00"])
             backend = root / "cluster-release.pyz"
             backend.write_text(
                 'import json, os, sys\nprint(json.dumps([sys.argv[1:], os.environ["HF_CACHE"]]))\n',
@@ -103,10 +105,11 @@ class AnsibleRunnerTests(unittest.TestCase):
             operation = Operation(["install", str(artifact)], ROOT)
             with (
                 patch.object(cluster, "ROOT", root),
-                patch("cluster_management.transfer.verify_artifact", return_value="1" * 64),
+                patch.object(cluster, "AnsibleRunner", return_value=runner),
+                patch("cluster_management.release.inspect_artifact", return_value=VerifiedArtifact("1" * 64, "bundle")),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                self.assertFalse(cluster.run_release(options, inventory, selected, operation, runner))
+                self.assertFalse(cluster.run_nodes(options, inventory, *selection, operation))
             runner.run.assert_called_once()
             variables = runner.run.call_args.args[1]
             self.assertTrue(variables["cluster_release_check"])
@@ -164,6 +167,197 @@ else:
             self.assertIn("stopped", (operation.directory / "node-gx10-00.log").read_text())
             saved = json.loads((operation.directory / "operation.json").read_text())
             self.assertEqual(saved["ansible_version"], "ansible-playbook [core test]")
+
+
+class DeploymentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        self.config = self.root / "fixture inventory.toml"
+        self.shared = self.root / "shared"
+        self.artifact = self.shared / "fixture artifact"
+        self.artifact.mkdir(parents=True)
+        self.config.write_text(
+            SAMPLE.read_text(encoding="utf-8").replace('"/opt/shared/llm-benchmarking"', json.dumps(str(self.shared))),
+            encoding="utf-8",
+        )
+        (self.root / "cluster-release.pyz").touch()
+        self.enterContext(patch.object(cluster, "ROOT", self.root))
+        self.enterContext(patch("cluster_management.inventory.socket.gethostname", return_value="gx10-00"))
+        self.runner = Mock(spec=AnsibleRunner)
+        self.runner.run.side_effect = self.run_playbook
+        self.enterContext(patch("cluster_management.deploy.AnsibleRunner", return_value=self.runner))
+        self.inspect = self.enterContext(patch("cluster_management.release.inspect_artifact"))
+        self.calls: list[str] = []
+        self.release_commands: list[str] = []
+        self.is_running = True
+        self.failing_phase = ""
+
+    def run_playbook(
+        self, playbook: str, variables: dict[str, object], *, expected_hosts: tuple[str, ...],
+    ) -> PlayResult:
+        self.assertEqual(expected_hosts, ("gx10-01",))
+        host = expected_hosts[0]
+        if playbook == "release.yml":
+            phase = "release-check" if variables["cluster_release_check"] else "release-apply"
+            self.calls.append(phase)
+            requests = variables["cluster_release_requests"]
+            assert isinstance(requests, dict)
+            payload = json.loads(base64.b64decode(requests[host]))
+            self.release_commands.append(payload["arguments"][0])
+            self.assertEqual(payload["arguments"][4], str(self.artifact))
+            self.assertFalse(self.is_running)
+            return PlayResult(phase != self.failing_phase, [], "", "")
+
+        self.assertEqual(playbook, "lifecycle.yml")
+        action = str(variables["cluster_lifecycle_action"])
+        self.calls.append(action)
+        if action == self.failing_phase:
+            return PlayResult(False, [], "", "fixture failure")
+        response: dict[str, object] = {}
+        if action == "inspect":
+            response = {
+                "id": "fixture-container" if self.is_running else "", "settings": "current",
+                "state": "running" if self.is_running else "stopped",
+                "members": ["10.65.0.130"] if self.is_running else [],
+            }
+        elif action == "stop":
+            self.is_running = False
+        elif action == "configure-preflight":
+            response = {"settings": "drift"}
+        elif action == "start-check":
+            response = {"runtime": {"ray_version": "fixture"}, "conforms": False}
+        elif action == "start":
+            self.is_running = True
+        events: list[Event] = [{
+            "host": host, "task": "Run node lifecycle action", "status": "ok", "stdout": json.dumps(response),
+            "stderr": "", "rc": 0, "phase": action,
+        }]
+        return PlayResult(True, events, "", "")
+
+    def deploy(self, *flags: str) -> tuple[int, str, dict[str, object]]:
+        self.calls.clear()
+        self.release_commands.clear()
+        self.is_running = True
+        state_directory = self.root / ".local/state/dgx-cluster"
+        previous_records = set(state_directory.glob("*/operation.json"))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            exit_code = cluster.main([
+                "--config", str(self.config), "--profile", "pair", "deploy", self.artifact.name,
+                "--nodes", "gx10-01", *flags,
+            ])
+        record, = set(state_directory.glob("*/operation.json")) - previous_records
+        return exit_code, output.getvalue(), json.loads(record.read_text(encoding="utf-8"))
+
+    def test_bundle_and_patch_pass_all_gates(self) -> None:
+        for artifact, command in (
+            (VerifiedArtifact("1" * 64, "bundle"), "install"), (VerifiedArtifact("1" * 64, "patch"), "patch"),
+        ):
+            with self.subTest(kind=artifact.kind):
+                self.inspect.return_value = artifact
+                exit_code, output, record = self.deploy()
+                self.assertEqual(exit_code, 0, output)
+                self.assertEqual(self.release_commands, [command, command])
+                self.assertEqual(self.calls, [
+                    "inspect", "stop-check", "stop", "release-check", "release-apply", "configure-preflight",
+                    "configure", "inspect", "start-check", "start", "membership",
+                ])
+                self.assertEqual(record["release_command"], command)
+                self.assertEqual(record["artifact_identity"], "1" * 64)
+                self.assertEqual(record["nodes"], ["gx10-01"])
+
+    def test_preview_checks_artifact_and_stop_without_mutation(self) -> None:
+        self.inspect.return_value = VerifiedArtifact("1" * 64, "bundle")
+        exit_code, output, record = self.deploy("--check")
+        self.assertEqual(exit_code, 0, output)
+        self.assertEqual(self.calls, ["inspect", "stop-check"])
+        self.assertIn("Would stop gx10-01", output)
+        self.assertIn("preflight runs after stop", output)
+        self.assertEqual(record["deployment_mode"], "check")
+
+    def test_failed_gate_stops_the_pipeline_and_records_a_retry_command(self) -> None:
+        self.inspect.return_value = VerifiedArtifact("1" * 64, "bundle")
+        for phase, gate_name, retry_arguments in (
+            ("stop-check", "stop", ["stop"]),
+            ("release-check", "install preflight", ["install", str(self.artifact), "--check"]),
+            ("release-apply", "install", ["install", str(self.artifact)]),
+            ("configure", "configure", ["configure"]),
+            ("membership", "start", ["start"]),
+        ):
+            with self.subTest(phase=phase):
+                self.failing_phase = phase
+                exit_code, output, record = self.deploy()
+                self.assertEqual(exit_code, 1, output)
+                self.assertEqual(self.calls[-1], phase)
+                gates = record["deployment_gates"]
+                assert isinstance(gates, list)
+                self.assertEqual(gates[-1]["name"], gate_name)
+                self.assertEqual(gates[-1]["status"], "failed")
+                self.assertEqual(shlex.split(gates[-1]["retry"]), [
+                    str(self.root / "cluster.py"), "--config", str(self.config), "--profile", "pair",
+                    *retry_arguments, "--nodes", "gx10-01",
+                ])
+                self.assertIn(f"[deploy] {gate_name} failed", output)
+
+    def test_controller_artifact_is_rejected_before_stop(self) -> None:
+        self.inspect.return_value = VerifiedArtifact("1" * 64, "controller")
+        exit_code, output, _ = self.deploy()
+        self.assertEqual(exit_code, 1, output)
+        self.assertIn("install-controller.sh", output)
+        self.assertEqual(self.calls, [])
+
+    def test_artifact_symlink_outside_shared_root_is_rejected_before_stop(self) -> None:
+        self.artifact = self.shared / "outside link"
+        self.artifact.symlink_to(self.root, target_is_directory=True)
+        exit_code, output, _ = self.deploy()
+        self.assertEqual(exit_code, 1, output)
+        self.assertIn("Use an artifact under shared_root", output)
+        self.inspect.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_config_deploy_stops_previous_topology_then_applies_new_inventory(self) -> None:
+        self.inspect.return_value = VerifiedArtifact("1" * 64, "config")
+        proposed = self.config.read_text().replace(
+            'nodes = ["gx10-00", "gx10-01", "gx10-02", "gx10-03"]',
+            'nodes = ["gx10-00", "gx10-01", "gx10-02"]',
+        )
+        (self.artifact / "cluster.toml").write_text(proposed)
+        self.runner.run.side_effect = None
+        self.runner.run.return_value = PlayResult(True, [], "", "")
+        with patch("cluster_management.deploy.operate", return_value=True) as operate:
+            result = cluster.main(["--config", str(self.config), "deploy", self.artifact.name])
+        self.assertEqual(result, 0)
+        actions = [(call.args[4], call.args[3]) for call in operate.call_args_list]
+        old_nodes = ("gx10-00", "gx10-01", "gx10-02", "gx10-03")
+        new_nodes = old_nodes[:-1]
+        self.assertEqual(actions, [
+            ("configure", new_nodes), ("stop", old_nodes), ("configure", new_nodes), ("start", new_nodes),
+        ])
+        self.assertEqual(self.config.read_text(), proposed)
+        self.assertEqual(self.runner.run.call_count, 3)
+        for call in self.runner.run.call_args_list:
+            self.assertEqual(call.kwargs["expected_hosts"], new_nodes)
+
+    def test_full_deploy_can_install_against_embedded_replacement_inventory(self) -> None:
+        self.inspect.return_value = VerifiedArtifact("1" * 64, "bundle")
+        proposed = self.config.read_text().replace(
+            'nodes = ["gx10-00", "gx10-01", "gx10-02", "gx10-03"]',
+            'nodes = ["gx10-00", "gx10-01", "gx10-02"]',
+        )
+        (self.artifact / "cluster.toml").write_text(proposed)
+        self.runner.run.side_effect = None
+        self.runner.run.return_value = PlayResult(True, [], "", "")
+        with patch("cluster_management.deploy.operate", return_value=True) as operate:
+            result = cluster.main(["--config", str(self.config), "deploy", self.artifact.name])
+        self.assertEqual(result, 0)
+        old_nodes = ("gx10-00", "gx10-01", "gx10-02", "gx10-03")
+        new_nodes = old_nodes[:-1]
+        self.assertEqual([(call.args[4], call.args[3]) for call in operate.call_args_list], [
+            ("stop", old_nodes), ("configure", new_nodes), ("start", new_nodes),
+        ])
+        self.assertEqual(self.config.read_text(), proposed)
+        self.assertEqual(self.runner.run.call_count, 2)
 
 
 if __name__ == "__main__":

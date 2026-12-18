@@ -133,7 +133,8 @@ def run_lifecycle(
 
 def operate(
     runner: AnsibleRunner, inventory: Inventory, profile: Profile,
-    selected: tuple[str, ...], command: str, check: bool,
+    selected: tuple[str, ...], command: str, check: bool, *, requires_running_head: bool = False,
+    removable_nodes: frozenset[str] = frozenset(),
 ) -> bool:
     selection = set(selected)
     if command == "configure":
@@ -148,15 +149,27 @@ def operate(
 
     head = profile.head
     head_address = inventory.nodes[head].ray_ip
-    inspect_targets = selection | ({head} if command in {"start", "restart", "status"} else set())
+    needs_head = requires_running_head or command in {"start", "restart"}
+    inspect_targets = selection | ({head} if needs_head or command == "status" else set())
     snapshots = phase(runner, inventory, profile, "inspect", ordered_targets(profile, inspect_targets),
-                      allow_partial=command == "status")
+                      allow_partial=command == "status" or (command == "stop" and bool(removable_nodes)))
     if command == "status":
         return show_status(snapshots, inventory, profile) and set(snapshots) == inspect_targets
 
     if head in snapshots and snapshots[head].get("membership_error"):
         raise ValueError(f"{head}: {snapshots[head]['membership_error']}")
     live_before = observed_members(snapshots[head]) if head in snapshots else set()
+    missing = inspect_targets - snapshots.keys()
+    if missing:
+        if command != "stop" or head not in snapshots or missing - removable_nodes:
+            raise ValueError(f"required hosts could not be inspected: {', '.join(sorted(missing))}")
+        if snapshots[head]["state"] == "running" and not live_before:
+            raise ValueError("previous head membership is unresolved")
+        if live_before & {inventory.nodes[node_id].ray_ip for node_id in missing}:
+            raise ValueError("an unreachable removed node is still attached to the previous Ray head")
+        print(f"[cluster] Removed nodes absent from previous Ray membership: {', '.join(sorted(missing))}")
+        selection -= missing
+        selected = ordered_targets(profile, selection)
     selected_addresses = {inventory.nodes[node_id].ray_ip for node_id in selected}
     profile_addresses = {inventory.nodes[node_id].ray_ip: node_id for node_id in profile.nodes}
     unexpected = live_before - profile_addresses.keys()
@@ -166,7 +179,7 @@ def operate(
         unselected = live_before - selected_addresses
         if unselected:
             raise ValueError(f"head has attached workers outside the selection: {', '.join(sorted(unselected))}")
-    if command in {"start", "restart"} and head not in selection and head_address not in live_before:
+    if needs_head and head not in selection and head_address not in live_before:
         raise ValueError(f"{head}: worker operations require a compatible running Ray head")
 
     container_ids = {node_id: snapshots[node_id]["id"] for node_id in selected}
@@ -194,6 +207,9 @@ def operate(
         if command == "start":
             pending = tuple(node_id for node_id in selected if start_plan[node_id]["conforms"] is not True)
             print(f"Would start {', '.join(pending) if pending else 'no nodes'}")
+        elif command == "stop":
+            running = tuple(node_id for node_id in selected if snapshots[node_id]["state"] == "running")
+            print(f"Would stop {', '.join(running) if running else 'no nodes'}")
         else:
             print(f"Would {command} {', '.join(selected)}")
         return True

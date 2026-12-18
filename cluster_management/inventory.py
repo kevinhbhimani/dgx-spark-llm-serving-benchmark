@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import TypeGuard
 
 DEFAULT_CONFIG = Path("~/.config/dgx-cluster/cluster.toml")
+DEFAULT_SHARED_ROOT = "/opt/shared/llm-benchmarking"
 NODE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
 HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 HOSTNAME = re.compile(rf"{HOST_LABEL}(?:\.{HOST_LABEL})*\.?")
@@ -252,10 +253,13 @@ def load_inventory(path: Path) -> Inventory:
     endpoint = table(
         fields.get("controller"), "controller", frozenset({"node", "ssh_target", "shared_root", "results_root"}),
     )
+    shared_root = host_path(endpoint.get("shared_root", DEFAULT_SHARED_ROOT), "controller.shared_root")
+    if shared_root.rstrip("/") in {"/opt/shared", "/opt/shared/dgx-cluster"}:
+        shared_root = DEFAULT_SHARED_ROOT
     controller = Controller(
         node_id(endpoint.get("node"), "controller.node"),
         matching(endpoint.get("ssh_target"), SSH_TARGET, "controller.ssh_target"),
-        host_path(endpoint.get("shared_root"), "controller.shared_root"),
+        shared_root,
         host_path(endpoint.get("results_root"), "controller.results_root"),
     )
     defaults = table(

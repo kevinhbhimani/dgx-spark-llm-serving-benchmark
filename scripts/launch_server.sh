@@ -295,129 +295,20 @@ for ip in sorted(expected_ips):
 PY
 }
 
-# Grace exposes one unified CPU/GPU memory pool. Reclaim clean Hugging Face
-# file pages without host-wide cache eviction or anonymous-memory pressure.
+# Grace exposes one unified CPU/GPU memory pool. Use the same admission policy
+# on the host and every Ray node, with additional headroom for Ray's monitor.
 _check_local_memory() {
   echo "[launch] preflight: local MemAvailable vs GPU_UTIL=$GPU_UTIL"
-  GPU_UTIL="$GPU_UTIL" HF_CACHE="$HF_CACHE" python3 - <<'PY'
-import os
-
-GIBIBYTE = 1 << 30
-CACHE_RECLAIM_RESERVE = 2 * GIBIBYTE
-
-def meminfo() -> tuple[int, int, int]:
-    fields = {}
-    with open("/proc/meminfo") as handle:
-        for line in handle:
-            key, value = line.split(":", 1)
-            fields[key] = int(value.split()[0]) * 1024
-    return fields["MemFree"], fields["MemAvailable"], fields["MemTotal"]
-
-util = float(os.environ["GPU_UTIL"])
-free, available, total = meminfo()
-need = util * total
-if free < need <= available - CACHE_RECLAIM_RESERVE:
-    print(f"[launch]   attempting clean HF file-page reclamation "
-          f"(free {free / GIBIBYTE:.1f} GiB, available {available / GIBIBYTE:.1f} GiB)")
-    cache = os.environ.get("HF_CACHE", "")
-    for root, _dirs, files in os.walk(cache):
-        for name in files:
-            path = os.path.join(root, name)
-            if os.path.islink(path):
-                continue
-            try:
-                fd = os.open(path, os.O_RDONLY)
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
-    free, available, total = meminfo()
-has_enough_memory = available >= need
-print(f"[launch]   available {available / GIBIBYTE:.1f} of {total / GIBIBYTE:.1f} GiB "
-      f"(free {free / GIBIBYTE:.1f} GiB), need {need / GIBIBYTE:.1f} GiB: "
-      f"{'ok' if has_enough_memory else 'LOW'}")
-if not has_enough_memory:
-    raise SystemExit(
-        "[launch] MEMORY PREFLIGHT FAILED: local MemAvailable is below the target")
-PY
+  GPU_UTIL="$GPU_UTIL" HF_HUB_CACHE="$HF_HUB_CACHE" python3 - local <"$HERE/memory_preflight.py"
 }
 
-# vLLM also checks CUDA free memory during startup. Clean checkpoint pages
-# can be reclaimed on each Ray node before that check.
 _check_cluster_memory() {
   echo "[launch] preflight: MemAvailable on all Ray nodes vs GPU_UTIL=$GPU_UTIL"
   if ! docker exec -i "${hf_cache_env[@]}" -e GPU_UTIL="$GPU_UTIL" \
-    -e "EXPECTED_RAY_IPS=$HEAD_IP $RAY_WORKER_IPS" "$VLLM_CONTAINER" python3 -u - <<'PY'
-import os, sys
-import ray
-
-GIBIBYTE = 1 << 30
-CACHE_RECLAIM_RESERVE = 2 * GIBIBYTE
-
-util = float(os.environ["GPU_UTIL"])
-ray.init(address="auto", log_to_driver=False)
-
-def meminfo() -> tuple[int, int, int]:
-    fields = {}
-    with open("/proc/meminfo") as f:
-        for line in f:
-            key, value = line.split(":", 1)
-            fields[key] = int(value.split()[0]) * 1024
-    return fields["MemFree"], fields["MemAvailable"], fields["MemTotal"]
-
-def reclaim_cache() -> None:
-    # Drop only clean checkpoint pages. Never allocate against the node just to
-    # force general cache eviction: doing so can swap unrelated user processes.
-    cache_root = os.environ.get("HF_HUB_CACHE", "/hf-cache/hub")
-    for root, _dirs, files in os.walk(cache_root):
-        for name in files:
-            path = os.path.join(root, name)
-            if os.path.islink(path):
-                continue
-            try:
-                fd = os.open(path, os.O_RDONLY)
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
-
-expected_ips = set(os.environ["EXPECTED_RAY_IPS"].split())
-active_gpu_ips = {
-    node["NodeManagerAddress"] for node in ray.nodes()
-    if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0
-}
-if expected_ips != active_gpu_ips:
-    raise SystemExit("[launch] Ray GPU membership changed during memory preflight")
-low = []
-for ip in sorted(expected_ips):
-    pin = {"resources": {f"node:{ip}": 0.001}, "num_cpus": 0}
-    probe = ray.remote(**pin)(meminfo)
-    free, available, total = ray.get(probe.remote(), timeout=60)
-    need = util * total
-    if free < need <= available - CACHE_RECLAIM_RESERVE:
-        print(f"[launch]   node {ip}: attempting clean HF file-page reclamation "
-              f"(free {free / GIBIBYTE:.1f} GiB, available {available / GIBIBYTE:.1f} GiB)")
-        ray.get(ray.remote(**pin)(reclaim_cache).remote(), timeout=600)
-        free, available, total = ray.get(probe.remote(), timeout=60)
-    has_enough_memory = available >= need
-    print(f"[launch]   node {ip}: available {available / GIBIBYTE:.1f} of "
-          f"{total / GIBIBYTE:.1f} GiB (free {free / GIBIBYTE:.1f} GiB), "
-          f"need {need / GIBIBYTE:.1f} GiB: {'ok' if has_enough_memory else 'LOW'}")
-    if not has_enough_memory:
-        low.append(ip)
-if low:
-    print(f"[launch] MEMORY PREFLIGHT FAILED: MemAvailable is below the target on "
-          f"{', '.join(low)}", file=sys.stderr)
-    sys.exit(1)
-PY
-  then
+    -e "EXPECTED_RAY_IPS=$HEAD_IP $RAY_WORKER_IPS" "$VLLM_CONTAINER" python3 -u - cluster \
+    <"$HERE/memory_preflight.py"; then
     cat >&2 <<'MSG'
-[launch] Memory preflight failed. Clean HF file-page reclamation is attempted
-[launch] when MemAvailable covers the target plus the preflight reserve.
+[launch] Memory preflight failed or could not complete. Inspect the per-node readings.
 [launch] Inspect memory use: free -g; ps aux --sort=-rss | head
 [launch] Release memory from your own processes before retrying. If memory
 [launch] remains unavailable without a visible owner, ask the administrator

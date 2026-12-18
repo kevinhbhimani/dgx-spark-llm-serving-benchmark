@@ -180,7 +180,7 @@ run_step "Run campaign gates, including all-reduce, and forced canary" \
   "campaign-canary" \
   env OUT_DIR="$CAMPAIGN_PREFLIGHT_OUT_DIR" PLAN_ONLY=0 CANARY_FIRST=1 \
   STOP_AFTER_CANARY=1 \
-  ALLOW_CANARY_FAILURES=0 PURGE_WEIGHTS=1 \
+  ALLOW_CANARY_FAILURES="${ALLOW_CANARY_FAILURES-0}" PURGE_WEIGHTS=1 \
   "$HERE/scripts/run_job.sh"
 
 exit 0

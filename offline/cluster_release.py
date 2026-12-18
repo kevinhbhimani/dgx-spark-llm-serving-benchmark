@@ -32,6 +32,8 @@ except ImportError:
 
 
 PATCH_INFO = "PATCH_INFO.json"
+CONFIG_PATCH_INFO = "CONFIG_PATCH.json"
+CLUSTER_INVENTORY = "cluster.toml"
 BUNDLE_INFO = "BUNDLE_INFO"
 IMAGE_FINGERPRINT = "IMAGE_FINGERPRINT"
 RUNTIME_ENV = ".offline-runtime.env"
@@ -250,7 +252,7 @@ class Artifact:
     directory: Path
     identity: str
     source: source.Release
-    kind: Literal["bundle", "snapshot", "delta"]
+    kind: Literal["bundle", "snapshot", "delta", "config"]
     required: Runtime | None
     runtime: Runtime | None
     has_client_update: bool = False
@@ -315,6 +317,17 @@ def read_artifact(directory: Path, stage: Path, expected_identity: str | None = 
     identity, checksums = checked_ledger(directory, expected_identity)
     if BUNDLE_INFO in checksums:
         return read_bundle(directory, stage, identity, checksums)
+    if CONFIG_PATCH_INFO in checksums:
+        if set(checksums) != {CONFIG_PATCH_INFO, CLUSTER_INVENTORY, source.RELEASE_FILENAME, source.SOURCE_ARCHIVE}:
+            raise ValueError("invalid config patch payload")
+        release = source.Release.read(directory / source.RELEASE_FILENAME)
+        metadata = source.read_mapping(directory / CONFIG_PATCH_INFO)
+        if metadata != {"schema_version": 1, "source_sha256": release.source_sha256} or release.is_delta \
+                or any(not is_config_file(entry) for entry in release.files) \
+                or checksums[source.SOURCE_ARCHIVE] != release.archive_sha256 \
+                or source.extract_source(directory / source.SOURCE_ARCHIVE, stage) != release.files:
+            raise ValueError("invalid config patch manifest or archive")
+        return Artifact(directory, identity, release, "config", None, None)
     if not {PATCH_INFO, source.RELEASE_FILENAME, source.SOURCE_ARCHIVE} <= checksums.keys():
         raise ValueError(f"artifact is missing its source release manifest or archive: {directory}")
     release = source.Release.read(directory / source.RELEASE_FILENAME)
@@ -366,14 +379,21 @@ def collect_wheels(lock: Path, directory: Path, runtime: Runtime) -> None:
     )
 
 
-def build_patch(checkout: Path, reference: Path, output: Path, include_client_dependencies: bool) -> None:
+def build_patch(checkout: Path, reference: Path, output: Path, include_client_dependencies: bool,
+                inventory: Path | None = None) -> None:
     if path_exists(output):
         raise ValueError(f"output path already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     with (tempfile.TemporaryDirectory(prefix="cluster-reference-") as reference_stage,
           tempfile.TemporaryDirectory(prefix=".offline-patch-", dir=output.parent) as output_stage,
           tempfile.TemporaryDirectory(prefix="cluster-snapshot-") as source_stage):
-        base = read_artifact(reference, Path(reference_stage))
+        if reference.is_file():
+            receipt = source.read_mapping(reference)
+            base = Artifact(reference, digest(receipt.get("cluster_artifact_sha256"), "reference artifact"),
+                            source.Release.read(reference), "snapshot", None,
+                            Runtime.parse(receipt.get("cluster_runtime")))
+        else:
+            base = read_artifact(reference, Path(reference_stage))
         if base.runtime is None:
             raise ValueError("use a full bundle or a source snapshot update as the reference")
         folder = Path(output_stage)
@@ -406,11 +426,45 @@ def build_patch(checkout: Path, reference: Path, output: Path, include_client_de
             "resulting_runtime": asdict(resulting), "target_source_sha256": release.source_sha256,
             "reference_artifact_sha256": base.identity, "created_utc": datetime.now(timezone.utc).isoformat(),
         })
+        if inventory is not None:
+            shutil.copyfile(inventory, folder / CLUSTER_INVENTORY)
         write_ledger(folder)
         if path_exists(output):
             raise ValueError(f"output path already exists: {output}")
         os.rename(folder, output)
     print(f"source snapshot {release.source_sha256} written to {output}")
+
+
+def is_config_file(entry: source.SourceFile) -> bool:
+    return entry.path.startswith("configs/") and entry.kind == "file"
+
+
+def build_config_patch(checkout: Path, inventory: Path, output: Path) -> None:
+    if path_exists(output):
+        raise ValueError(f"output path already exists: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(prefix=".offline-config-", dir=output.parent) as temporary,
+          tempfile.TemporaryDirectory(prefix="cluster-config-") as verification):
+        folder = Path(temporary)
+        config_root = checkout / "configs"
+        if not config_root.is_dir() or config_root.is_symlink():
+            raise ValueError("config patch requires a regular configs/ directory")
+        entries = tuple(replace(entry, path=f"configs/{entry.path}") for entry in source.inventory(config_root))
+        if not entries or any(not is_config_file(entry) for entry in entries):
+            raise ValueError("config patch requires a nonempty configs/ tree of regular files")
+        archive = folder / source.SOURCE_ARCHIVE
+        source.write_archive(checkout, entries, archive)
+        if source.extract_source(archive, Path(verification)) != entries:
+            raise ValueError("configuration changed while building the patch")
+        release = source.Release(entries, {}, source.sha256_file(archive))
+        shutil.copyfile(inventory, folder / CLUSTER_INVENTORY)
+        source.write_json(folder / source.RELEASE_FILENAME, release.serialize())
+        source.write_json(folder / CONFIG_PATCH_INFO, {"schema_version": 1, "source_sha256": release.source_sha256})
+        write_ledger(folder)
+        if path_exists(output):
+            raise ValueError(f"output path already exists: {output}")
+        os.rename(folder, output)
+    print(f"config patch {release.source_sha256} written to {output}")
 
 
 def pack_backend(checkout: Path, output: Path) -> None:
@@ -993,6 +1047,25 @@ def prior_release(root: Path, artifact: Artifact, command: TransactionCommand) -
     receipt = root / source.RECEIPT_FILENAME
     if path_exists(receipt):
         previous = source.Release.read(receipt)
+        if artifact.kind == "config":
+            # A config deployment reconciles edited or deleted managed configs.
+            # Back up the observed files so a failed activation restores them.
+            retained = tuple(entry for entry in previous.files if not entry.path.startswith("configs/"))
+            check_source(root, replace(previous, files=retained))
+            config_paths = {entry.path for entry in previous.files if entry.path.startswith("configs/")}
+            config_paths.update(entry.path for entry in artifact.source.files)
+            observed: list[source.SourceFile] = []
+            for name in sorted(config_paths):
+                path = source.destination(root, name)
+                if path_exists(path):
+                    if path.is_dir() and not path.is_symlink():
+                        continue
+                    entry = source.SourceFile.inspect(root, name)
+                    if not is_config_file(entry):
+                        raise ValueError(f"config deployment requires a regular file: {name}")
+                    observed.append(entry)
+            return replace(previous, files=tuple(sorted((*retained, *observed), key=lambda entry: entry.path))), \
+                source.read_mapping(receipt)
         check_source(root, previous)
         return previous, source.read_mapping(receipt)
     if command == "patch":
@@ -1000,11 +1073,11 @@ def prior_release(root: Path, artifact: Artifact, command: TransactionCommand) -
     if command == "register":
         check_source(root, artifact.source)
         return artifact.source, {}
-    existing = []
+    existing: list[source.SourceFile] = []
     for entry in artifact.source.files:
         path = root / entry.path
-        if path_exists(path) and source.SourceFile.inspect(root, entry.path) == entry:
-            existing.append(entry)
+        if path_exists(path) and (path.is_file() or path.is_symlink()):
+            existing.append(source.SourceFile.inspect(root, entry.path))
     return source.Release(tuple(existing), {}, ""), {}
 
 
@@ -1057,6 +1130,19 @@ def apply_node_release(command: TransactionCommand, root: Path, stage: Path, wor
                        artifact: Artifact, check_only: bool, container: str) -> None:
     before, receipt = prior_release(root, artifact, command)
     current_runtime = Runtime.parse(receipt["cluster_runtime"]) if "cluster_runtime" in receipt else None
+    if artifact.kind == "config":
+        if current_runtime is None:
+            raise ValueError("config patch requires an installed and registered harness")
+        retained = tuple(entry for entry in before.files if not entry.path.startswith("configs/"))
+        for entry in retained:
+            source.copy_source_file(root, stage, entry)
+        entries = tuple(sorted((*retained, *artifact.source.files), key=lambda entry: entry.path))
+        archive = work / source.SOURCE_ARCHIVE
+        source.write_archive(stage, entries, archive)
+        target = source.Release(entries, before.dependencies, source.sha256_file(archive),
+                                source_commit=before.source_commit)
+        artifact = replace(artifact, source=target, required=current_runtime, runtime=current_runtime)
+        validate_runtime_source(stage, current_runtime)
     if artifact.kind == "delta":
         if current_runtime is None:
             raise ValueError("register the current bundle runtime before applying a legacy delta from the head")
@@ -1091,6 +1177,7 @@ def apply_node_release(command: TransactionCommand, root: Path, stage: Path, wor
     if current_runtime is not None and not current_runtime.differences(runtime) \
             and current_runtime.wheelhouse == runtime.wheelhouse and cache_matches \
             and before.source_sha256 == artifact.source.source_sha256 \
+            and receipt.get("source_sha256") == before.source_sha256 \
             and (command == "patch" or receipt.get("cluster_artifact_sha256") == artifact.identity):
         try:
             verify_live_runtime(root, stage, runtime, client_manifest, receipt)
@@ -1101,7 +1188,8 @@ def apply_node_release(command: TransactionCommand, root: Path, stage: Path, wor
             print(f"verified already installed source {before.source_sha256}")
             return
 
-    check_idle(container)
+    if not (artifact.kind == "config" and check_only):
+        check_idle(container)
     check_source_collisions(root, before, artifact.source)
     if command == "patch":
         required = artifact.required
@@ -1158,12 +1246,13 @@ def node_operation(command: TransactionCommand, root: Path, directory: Path, ide
                 if recovery := inspect_recovery(root, recovery_stage):
                     if command == "register":
                         raise ValueError("retry the interrupted install or patch before registration")
-                    if artifact.runtime is None:
+                    if artifact.runtime is None and artifact.kind != "config":
                         raise ValueError("retry the original interrupted operation before applying a legacy delta")
-                    verify_python(artifact.runtime)
                     check_idle(container)
-                    cache = cache_location() if artifact.model_archive else None
-                    preflight_disk(root, stage, artifact, artifact.runtime, None, cache)
+                    if artifact.runtime is not None:
+                        verify_python(artifact.runtime)
+                        cache = cache_location() if artifact.model_archive else None
+                        preflight_disk(root, stage, artifact, artifact.runtime, None, cache)
                     print(f"would recover interrupted source {recovery.before.source_sha256} "
                           f"before reconciling to {artifact.source.source_sha256}")
                 else:
@@ -1193,6 +1282,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     build.add_argument("--base", type=Path, required=True)
     build.add_argument("--output", type=Path, required=True)
     build.add_argument("--include-client-deps", action="store_true")
+    build.add_argument("--inventory", type=Path)
+    configs = commands.add_parser("build-config")
+    configs.add_argument("--source", type=Path, required=True)
+    configs.add_argument("--inventory", type=Path, required=True)
+    configs.add_argument("--output", type=Path, required=True)
     package = commands.add_parser("pack-backend")
     package.add_argument("--source", type=Path, required=True)
     package.add_argument("--output", type=Path, required=True)
@@ -1208,7 +1302,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         root = arguments.source.expanduser().resolve()
         if arguments.command == "build-patch":
             build_patch(root, arguments.base.resolve(strict=True), arguments.output.absolute(),
-                        arguments.include_client_deps)
+                        arguments.include_client_deps, arguments.inventory)
+        elif arguments.command == "build-config":
+            build_config_patch(root, arguments.inventory.expanduser().resolve(strict=True), arguments.output.absolute())
         elif arguments.command == "pack-backend":
             pack_backend(root, arguments.output.absolute())
         else:

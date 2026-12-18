@@ -4,21 +4,22 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
 import subprocess
 import sys
+import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 
 from cluster_management.ansible_runner import AnsibleRunner
 from cluster_management.inventory import DEFAULT_CONFIG, Inventory, InventoryError, Profile, load_inventory
 from cluster_management.operation import Operation, controller_lock
+from cluster_management.transfer import ARTIFACT_SLOTS
 
 ROOT = Path(__file__).resolve().parent
+LOCAL_DEPLOY_ROOT = Path("offline/cluster-deploys")
 RELEASE_COMMANDS = frozenset({"install", "register", "patch"})
-HEAD_COMMANDS = RELEASE_COMMANDS | {"stage", "configure", "start", "restart", "stop", "status"}
+HEAD_COMMANDS = RELEASE_COMMANDS | {"stage", "deploy", "configure", "start", "restart", "stop", "status"}
 CHECK_HELP = "Preview paths and run read-only checks"
 
 
@@ -32,13 +33,15 @@ class Options(argparse.Namespace):
     nodes: list[str] | None
     source: str
     output: Path | None
-    base: Path
+    bundle_output: Path | None
+    base: Path | None
     emulated: bool
     include_models: bool
     include_client_deps: bool
     to: str | None
     disk: Path | None
     destination: Path | None
+    head_config: str
 
 
 def parser() -> argparse.ArgumentParser:
@@ -62,21 +65,31 @@ def parser() -> argparse.ArgumentParser:
     )
     bundle.add_argument("--emulated", action="store_true", help="Use Buildx ARM64 emulation on x86")
     bundle.add_argument("--include-models", action="store_true", help="Include the configured model cache")
-    bundle.add_argument("output", metavar="OUTPUT_DIR", type=Path, nargs="?", help="Default offline/offline-bundle")
+    bundle_destinations = bundle.add_mutually_exclusive_group()
+    bundle_destinations.add_argument("bundle_output", metavar="OUTPUT_DIR", type=Path, nargs="?",
+                                     help="Default offline/cluster-deploys/bundle")
+    bundle_destinations.add_argument("--output", type=Path, help="Replace the selected local bundle directory")
     patch = builds.add_parser(
-        "patch", description="On the workstation, build a source snapshot compatible with a retained artifact.",
+        "patch", description="On the workstation, build a source snapshot compatible with the deployed runtime.",
         epilog="Example: cluster.py build patch --base ~/artifacts/bundle-001 --output ~/artifacts/harness-002",
     )
-    patch.add_argument("--base", type=Path, required=True, help="Verified reference bundle or snapshot")
-    patch.add_argument("--output", type=Path, required=True, help="Fresh snapshot directory")
+    patch.add_argument("--base", type=Path, help="Reference bundle, snapshot, or exported deployment receipt (default query head)")
+    patch.add_argument("--output", type=Path, help="Default offline/cluster-deploys/source-patch")
     patch.add_argument("--include-client-deps", action="store_true", help="Bundle a replacement client wheelhouse")
+    config_patch = builds.add_parser("config", help="Build a config-only patch from configs/ and the selected TOML inventory")
+    config_patch.add_argument("--output", type=Path, help="Default offline/cluster-deploys/config-patch")
+
+    compare = commands.add_parser("compare", help="Compare the local checkout to the selected Ray head's registered release")
+    compare.add_argument("--output", type=Path, help="Export the receipt for an offline patch build")
+    compare.add_argument("--head-config", default=str(DEFAULT_CONFIG), help="Inventory path on the management head")
 
     push = commands.add_parser("push", help="Publish artifacts from the workstation")
     push_artifact = push.add_subparsers(dest="action", required=True).add_parser(
         "artifact", description="On the workstation, publish an artifact to the head or mounted disk.",
         epilog="Example: cluster.py push artifact ~/artifacts/bundle-001 --disk /media/transfer",
     )
-    push_artifact.add_argument("source", metavar="SOURCE", help="Local artifact directory")
+    push_artifact.add_argument("source", metavar="SOURCE",
+                               help="Local artifact directory or bundle, source-patch, or config-patch")
     push_destinations = push_artifact.add_mutually_exclusive_group()
     push_destinations.add_argument("--to", metavar="HEAD_DIR", help="Destination on the head (default shared_root)")
     push_destinations.add_argument("--disk", type=Path, metavar="LOCAL_DIR", help="Mounted disk directory")
@@ -107,6 +120,7 @@ def parser() -> argparse.ArgumentParser:
     sync.add_argument("--check", action="store_true", help=CHECK_HELP)
 
     actions = {
+        "deploy": ("Deploy bundle, source-patch, or config-patch and verify Ray membership", "ARTIFACT"),
         "install": ("Install a full offline harness bundle", "BUNDLE_DIR"),
         "configure": ("Validate and apply inventory host settings", None),
         "register": ("Verify and register an installed legacy harness", "BASE_BUNDLE"),
@@ -118,56 +132,137 @@ def parser() -> argparse.ArgumentParser:
     }
     for name, (summary, artifact) in actions.items():
         example = f"cluster.py {name}"
-        if artifact:
-            example += " /opt/shared/dgx-cluster/release-001"
+        if name == "deploy":
+            example += " bundle"
+        elif artifact:
+            example += " /opt/shared/llm-benchmarking/bundle"
         action = commands.add_parser(
             name, help=summary, description=f"On the management head, {summary[0].lower()}{summary[1:]}.",
             epilog=f"Example: {example} --nodes gx10-00 gx10-01",
         )
         if artifact:
-            action.add_argument("artifact", metavar=artifact, type=Path, help="Verified artifact in shared storage")
+            artifact_help = "Name under shared_root or path to a shared artifact" if name == "deploy" else (
+                "Verified artifact in shared storage"
+            )
+            action.add_argument("artifact", metavar=artifact, type=Path, help=artifact_help)
         action.add_argument("--nodes", metavar="NODE", nargs="+", help="Unique node IDs (default all nodes in profile)")
         if name != "status":
-            action.add_argument("--check", action="store_true", help=CHECK_HELP)
+            check_help = "Verify the shared artifact and preview the Ray stop without applying the release" if (
+                name == "deploy"
+            ) else CHECK_HELP
+            action.add_argument("--check", action="store_true", help=check_help)
         else:
             action.set_defaults(check=True)
     return cli
 
 
-def artifact_digest(path: Path) -> str:
-    return hashlib.sha256((path / "SHA256SUMS").read_bytes()).hexdigest()
+def fetch_receipt(inventory: Inventory, profile_name: str | None, head_config: str = str(DEFAULT_CONFIG)) -> dict[str, object]:
+    from cluster_management.transfer import deployed_receipt
+
+    _, profile, _ = inventory.select(profile_name, None)
+    head = inventory.nodes[profile.head]
+    relay = head.ssh_target if profile.head != inventory.controller.node else None
+    print(f"Querying registered release on Ray head {profile.head}")
+    return deployed_receipt(inventory.controller.ssh_target, head.source_dir, head_config, ray_head_target=relay)
 
 
-def build_command(options: Options, operation: Operation) -> None:
+def compare_command(options: Options, inventory: Inventory, operation: Operation) -> None:
+    from offline import cluster_release, source_release
+
+    receipt = fetch_receipt(inventory, options.profile, options.head_config)
+    with tempfile.TemporaryDirectory(prefix="cluster-compare-") as temporary:
+        path = Path(temporary) / "receipt.json"
+        source_release.write_json(path, receipt)
+        deployed = source_release.Release.read(path)
+    runtime = cluster_release.Runtime.parse(receipt.get("cluster_runtime"))
+    local = source_release.inventory(ROOT)
+    recorded = tuple(entry for entry in deployed.files if entry.path != source_release.SOURCE_METADATA)
+    source_release.report_changes(recorded, local)
+    remote_drift = receipt.get("observed_source_drift")
+    if isinstance(remote_drift, list) and remote_drift:
+        print("Managed files with deployed drift: " + ", ".join(str(name) for name in remote_drift))
+    remote_config = receipt.get("observed_config_sha256")
+    print(f"Head inventory {remote_config or 'unknown'}; local inventory {inventory.digest}")
+    if remote_config != inventory.digest:
+        print("Cluster inventory differs or is unavailable on the management head")
+    print(f"Deployed source {deployed.source_sha256}; Ray {runtime.ray_version}; "
+          f"image {runtime.image_fingerprint or runtime.image_config_digest}; "
+          f"client lock {runtime.client_lock_sha256}")
+    runtime_changes = [name for name, checksum in runtime.image_inputs.items()
+                       if not (ROOT / name).is_file() or source_release.sha256_file(ROOT / name) != checksum]
+    if runtime_changes:
+        print("Full bundle required for changed image inputs: " + ", ".join(runtime_changes))
+    elif not (ROOT / cluster_release.LOCK_NAME).is_file() or source_release.sha256_file(
+        ROOT / cluster_release.LOCK_NAME
+    ) != runtime.client_lock_sha256:
+        print("Client dependency update required")
+    else:
+        print("Source and config patches are compatible with the recorded runtime")
+    operation.record["deployed_source_sha256"] = deployed.source_sha256
+    if options.output is not None:
+        output = options.output.expanduser().absolute()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("x", encoding="utf-8") as handle:
+            json.dump(receipt, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        print(f"Exported deployment receipt to {output}")
+
+
+def build_command(options: Options, operation: Operation, inventory: Inventory | None = None) -> None:
     from cluster_management.controller_build import build_controller, run_build
+    from cluster_management.transfer import check_build_destination, publish_local_build
 
-    output = options.output.expanduser().absolute() if options.output is not None else None
-    if options.action == "controller" and output is not None:
+    if options.action == "controller":
+        if options.output is None:
+            raise ValueError("A controller output directory is required")
+        output = options.output.expanduser().absolute()
         operation.record["artifact_identity"] = build_controller(ROOT, output)
         print(f"Controller release published at {output}")
         return
-    if options.action == "bundle":
-        arguments = ["bash", str(ROOT / "offline/build_bundle.sh")]
-        if options.emulated:
-            arguments.append("--emulated")
-        if options.include_models:
-            arguments.append("--include-models")
-        if output is not None:
-            arguments.append(str(output))
+    requested_output = options.output
+    if options.action == "bundle" and options.bundle_output is not None:
+        requested_output = options.bundle_output
+    default_root = (ROOT / LOCAL_DEPLOY_ROOT).resolve()
+    output = (requested_output or default_root / ARTIFACT_SLOTS[options.action]).expanduser().absolute()
+    output = output.parent.resolve() / output.name
+    reserved = output.parent == default_root and output.name in ARTIFACT_SLOTS.values()
+    check_build_destination(output, reserved=reserved)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".offline-cluster-build-", dir=output.parent) as temporary:
+        staged = Path(temporary) / "artifact"
+        if options.action == "bundle":
+            arguments = ["bash", str(ROOT / "offline/build_bundle.sh")]
+            if options.emulated:
+                arguments.append("--emulated")
+            if options.include_models:
+                arguments.append("--include-models")
+            if inventory is not None:
+                arguments.extend(("--inventory", str(options.config.expanduser().absolute())))
+            arguments.append(str(staged))
+        elif options.action == "config":
+            arguments = [sys.executable, str(ROOT / "offline/cluster_release.py"), "build-config",
+                         "--source", str(ROOT), "--inventory", str(options.config.expanduser().absolute()),
+                         "--output", str(staged)]
         else:
-            output = ROOT / "offline/offline-bundle"
-    elif options.action == "patch" and output is not None:
-        reference = options.base.expanduser().absolute()
-        arguments = [
-            sys.executable, str(ROOT / "offline/cluster_release.py"), "build-patch", "--source", str(ROOT),
-            "--base", str(reference), "--output", str(output),
-        ]
-        if options.include_client_deps:
-            arguments.append("--include-client-deps")
-    else:
-        raise ValueError("A fresh output directory is required")
-    run_build(arguments, ROOT)
-    operation.record["artifact_identity"] = artifact_digest(output)
+            if options.base is not None:
+                reference = options.base.expanduser().absolute()
+            elif inventory is not None:
+                reference = Path(temporary) / "receipt.json"
+                reference.write_text(json.dumps(fetch_receipt(inventory, options.profile)), encoding="utf-8")
+            else:
+                raise ValueError("A reference or management head inventory is required")
+            arguments = [
+                sys.executable, str(ROOT / "offline/cluster_release.py"), "build-patch", "--source", str(ROOT),
+                "--base", str(reference), "--output", str(staged),
+            ]
+            if options.include_client_deps:
+                arguments.append("--include-client-deps")
+            if inventory is not None:
+                arguments.extend(("--inventory", str(options.config.expanduser().absolute())))
+        run_build(arguments, ROOT)
+        operation.record["artifact_identity"] = publish_local_build(staged, output, options.action, reserved=reserved)
+    operation.record["artifact_path"] = str(output)
+    print(f"Artifact published at {output}")
 
 
 def transfer_command(options: Options, inventory: Inventory, operation: Operation) -> bool:
@@ -175,7 +270,8 @@ def transfer_command(options: Options, inventory: Inventory, operation: Operatio
 
     endpoint = inventory.controller
     if options.command in {"push", "stage"}:
-        source = Path(options.source).expanduser().absolute()
+        source = (ROOT / LOCAL_DEPLOY_ROOT / options.source if options.command == "push"
+                  and options.source in ARTIFACT_SLOTS.values() else Path(options.source).expanduser().absolute())
         if options.command == "push":
             report = push_artifact(
                 source, endpoint.ssh_target, options.to if options.to is not None else endpoint.shared_root,
@@ -194,59 +290,29 @@ def transfer_command(options: Options, inventory: Inventory, operation: Operatio
                      endpoint.results_root, options.check)
 
 
-def run_release(
-    options: Options, inventory: Inventory, selected: tuple[str, ...],
-    operation: Operation, runner: AnsibleRunner,
-) -> bool:
-    from cluster_management.transfer import verify_artifact
-
-    shared = Path(inventory.controller.shared_root).expanduser().resolve(strict=True)
-    artifact = options.artifact.expanduser().resolve(strict=True)
-    if artifact == shared or not artifact.is_relative_to(shared):
-        raise ValueError(f"Use an artifact under shared_root ({shared})")
-    backend = ROOT / "cluster-release.pyz"
-    if not backend.is_file():
-        raise OSError("The controller release backend is missing. Install a complete controller release.")
-    identity = verify_artifact(artifact)
-    operation.record.update(artifact_path=str(artifact), artifact_identity=identity)
-    requests: dict[str, str] = {}
-    for node_id in selected:
-        node = inventory.nodes[node_id]
-        payload = {
-            "arguments": [
-                options.command, "--source", node.source_dir, "--artifact", str(artifact), "--identity", identity,
-                "--container", node.container,
-            ],
-            "environment": {key: node.env[key] for key in ("HF_CACHE",) if key in node.env},
-        }
-        requests[node_id] = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
-    variables: dict[str, object] = {
-        "cluster_operation_targets": list(selected),
-        "cluster_release_requests": requests,
-        "cluster_release_backend": base64.b64encode(str(backend).encode()).decode("ascii"),
-        "cluster_release_batch": len(selected),
-        "cluster_release_readers": inventory.install_batch,
-        "cluster_release_check": True,
-    }
-    print(f"Artifact {artifact} (SHA256SUMS {identity})")
-    if not runner.run("release.yml", variables, expected_hosts=selected).ok:
-        return False
-    if options.check:
-        return True
-    batch = inventory.install_batch if options.command == "install" else 1
-    return runner.run(
-        "release.yml", variables | {"cluster_release_check": False, "cluster_release_batch": batch},
-        expected_hosts=selected,
-    ).ok
-
-
 def run_nodes(
-    options: Options, inventory: Inventory, profile: Profile, selected: tuple[str, ...], operation: Operation,
+    options: Options, inventory: Inventory, profile_name: str, profile: Profile, selected: tuple[str, ...],
+    operation: Operation,
 ) -> bool:
+    if options.command == "deploy":
+        from cluster_management.deploy import run_deploy
+
+        return run_deploy(
+            ROOT, inventory, profile, selected, operation, config=options.config, profile_name=profile_name,
+            artifact=options.artifact, is_check=options.check,
+            requested_profile=options.profile,
+        )
     runner = AnsibleRunner(ROOT, inventory, profile, operation)
     try:
         if options.command in RELEASE_COMMANDS:
-            return run_release(options, inventory, selected, operation, runner)
+            from cluster_management.release import prepare_release
+
+            release = prepare_release(
+                ROOT, inventory, selected, options.artifact, operation, requested_command=options.command,
+            )
+            return release.run_phase(runner, is_check=True) and (
+                options.check or release.run_phase(runner, is_check=False)
+            )
         from cluster_management.lifecycle import run_lifecycle
 
         return run_lifecycle(runner, inventory, profile, selected, options.command, options.check)
@@ -261,7 +327,11 @@ def main(arguments: list[str] | None = None) -> int:
     inventory = None
     selection = None
     try:
-        if options.command != "build":
+        if options.command != "build" or options.action == "config" or (
+            options.action == "patch" and options.base is None
+        ) or (options.action in {"bundle", "patch"} and (
+            options.config != DEFAULT_CONFIG or options.config.expanduser().is_file()
+        )):
             inventory = load_inventory(options.config)
             if options.command in HEAD_COMMANDS:
                 inventory.require_management_head()
@@ -274,8 +344,8 @@ def main(arguments: list[str] | None = None) -> int:
         if inventory is not None:
             operation.record["config_digest"] = inventory.digest
         if selection is not None:
-            name, profile, selected = selection
-            operation.record.update(profile=name, nodes=selected)
+            profile_name, _, selected = selection
+            operation.record.update(profile=profile_name, nodes=selected)
         operation.save()
     except (OSError, ValueError) as error:
         print(f"Cannot create operation log: {error}", file=sys.stderr)
@@ -286,10 +356,17 @@ def main(arguments: list[str] | None = None) -> int:
             mutates_head = options.command in HEAD_COMMANDS and not options.check
             with controller_lock() if mutates_head else nullcontext():
                 if options.command == "build":
-                    build_command(options, operation)
+                    build_command(options, operation, inventory)
+                    exit_code = 0
+                elif options.command == "compare" and inventory is not None:
+                    compare_command(options, inventory, operation)
                     exit_code = 0
                 elif inventory is not None and selection is not None:
-                    exit_code = 0 if run_nodes(options, inventory, profile, selected, operation) else 1
+                    from cluster_management.transfer import _destination_lock
+
+                    release_apply = options.command in RELEASE_COMMANDS | {"deploy"} and not options.check
+                    with _destination_lock(Path(inventory.controller.shared_root).expanduser().resolve()) if release_apply else nullcontext():
+                        exit_code = 0 if run_nodes(options, inventory, *selection, operation) else 1
                 elif inventory is not None:
                     exit_code = 0 if transfer_command(options, inventory, operation) else 1
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

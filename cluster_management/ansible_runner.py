@@ -36,7 +36,8 @@ class PlayResult:
 
 
 class AnsibleRunner:
-    def __init__(self, root: Path, inventory: Inventory, profile: Profile, operation: Operation) -> None:
+    def __init__(self, root: Path, inventory: Inventory, profile: Profile, operation: Operation,
+                 *, phase_namespace: str = "") -> None:
         self.root = root
         self.profile = profile
         self.operation = operation
@@ -65,7 +66,8 @@ class AnsibleRunner:
                 raise OSError(f"Bundled Ansible must match the release pin {pinned!r}")
         self.operation.record["ansible_version"] = version[0] if version else "unknown"
         self.directory = operation.directory
-        self.inventory_path = self.directory / "inventory.json"
+        self.phase_prefix = f"{phase_namespace}-" if phase_namespace else ""
+        self.inventory_path = self.directory / f"{self.phase_prefix}inventory.json"
         self.inventory_path.write_text(json.dumps(inventory.ansible_inventory(profile)), encoding="utf-8")
         self.events: list[Event] = []
         self.outcomes: dict[str, dict[str, str]] = {}
@@ -79,7 +81,7 @@ class AnsibleRunner:
         if not expected_hosts or set(expected_hosts).difference(self.profile.nodes):
             raise ValueError("The playbook must select nodes in the active profile")
         self.phase_count += 1
-        phase = f"{self.phase_count:02d}-{Path(playbook).stem}"
+        phase = f"{self.phase_prefix}{self.phase_count:02d}-{Path(playbook).stem}"
         arguments = self.directory / f"{phase}.json"
         event_file = self.directory / f"{phase}.jsonl"
         stdout_file = self.directory / f"{phase}.stdout"
@@ -113,7 +115,10 @@ class AnsibleRunner:
                 if event["status"] in {"ok", "skipped"}:
                     outcomes[host] = event["status"]
         self.outcomes[phase] = outcomes
-        self.operation.record["node_phases"] = self.outcomes
+        recorded = self.operation.record.get("node_phases", {})
+        if not isinstance(recorded, dict):
+            raise ValueError("Invalid node phase record")
+        self.operation.record["node_phases"] = recorded | self.outcomes
         self.operation.save()
         success = process.returncode == 0 and all(value in {"ok", "skipped"} for value in outcomes.values())
         if not success:
@@ -122,13 +127,13 @@ class AnsibleRunner:
             success, events, stdout_file.read_text(encoding="utf-8"), stderr_file.read_text(encoding="utf-8"),
         )
 
-    def summarize(self) -> None:
+    def summarize(self, *, include_success_output: bool = True) -> None:
         for host in self.profile.nodes:
             events = [event for event in self.events if event["host"] == host]
             phases = {phase: outcomes[host] for phase, outcomes in self.outcomes.items() if host in outcomes}
             if not events and not phases:
                 continue
-            log = self.directory / f"node-{host}.log"
+            log = self.directory / f"node-{self.phase_prefix}{host}.log"
             with log.open("w", encoding="utf-8") as stream:
                 for event in events:
                     print(f'{event["phase"]} {event["task"]} [{event["status"]}, rc={event["rc"]}]', file=stream)
@@ -138,6 +143,8 @@ class AnsibleRunner:
             results = ", ".join(f"{phase} {outcome}" for phase, outcome in phases.items())
             print(f"[{host}] {results}. {log}")
             for event in events:
+                if not include_success_output and event["status"] not in TERMINAL_FAILURES:
+                    continue
                 if event["stdout"] or (event["stderr"] and event["status"] != "retry"):
                     print(event["stdout"] or event["stderr"])
                     if event["stdout"] and event["stderr"]:

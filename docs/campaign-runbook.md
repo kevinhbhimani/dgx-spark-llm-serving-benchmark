@@ -16,7 +16,8 @@ unless a step names a different node or directory.
   model and serving configuration. `GPU_UTIL` overrides the shared target for
   planning, validation, and serving. The campaign passes the resolved value to
   each `vllm serve` launch as `--gpu-memory-utilization` and applies the same
-  value to its free-memory preflight. On a nominal 128 GB node, the default
+  value to its unified-memory preflight. Distributed launches also account
+  for Ray monitor headroom and visible cgroup v2 limits. On a nominal 128 GB node, the default
   targets 102.4 GB. vLLM applies this setting per
   instance, so reserve each node and run one serving instance per node at a
   time. Per-model `gpu_util` entries are rejected.
@@ -85,6 +86,31 @@ with the same GPU count across the distributed legs of a campaign. Add the
 labels to the relevant model entries and use `MODELS_YAML` for a custom
 matrix. The serial entrypoint applies the same selection to its plan,
 canary, and benchmark stages.
+
+For three and four Spark campaigns, use the inventory and deployment
+commands in the [cluster management runbook](cluster-management-runbook.md).
+The NVFP4 model matrices use the shared workload unless `CONFIG_YAML`
+selects another file. Entries with `configs: []` are excluded from the
+serving plan and remain available for model archive downloads.
+
+```bash
+# On the selected Ray head, validate the three-node campaign inputs.
+MODELS_YAML=configs/nvfp4/models-nodes3.yaml PLAN_ONLY=1 scripts/run_job.sh
+
+# Validate the four-node campaign inputs.
+MODELS_YAML=configs/nvfp4/models-nodes4.yaml PLAN_ONLY=1 scripts/run_job.sh
+
+# Three-node PP canary for the pinned Llama control.
+MODELS_YAML=configs/nvfp4/models-nodes3.yaml CAMPAIGN_CONFIGS=pp3 \
+  CAMPAIGN_LABELS=llama3.1-8b-nvfp4 CANARY_FIRST=1 STOP_AFTER_CANARY=1 scripts/run_job.sh
+```
+
+The plan verifies the selected grid and workload. The canary checks the
+installed runtime, model cache, loading, and live server. The NVFP4 matrices
+identify checkpoints whose TP3/TP4 recipes require patched vLLM builds,
+additional backend settings, or a larger per-rank memory budget. Select
+placements supported by the installed runtime and validate them with
+canaries before collecting measurement rows.
 
 ## Campaign output path
 

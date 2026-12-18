@@ -2,7 +2,7 @@
 # Assemble an offline bundle for the DGX Spark benchmark.
 #
 # Usage:
-#   offline/build_bundle.sh [--emulated] [--include-models] [OUTPUT_DIR]
+#   offline/build_bundle.sh [--emulated] [--include-models] [--inventory FILE] [OUTPUT_DIR]
 #
 # Environment overrides:
 #   VLLM_IMAGE       base image from scripts/connectx_env.sh by default
@@ -20,6 +20,7 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 INCLUDE_MODELS=0
 EMULATED=0
 OUTPUT_DIR=""
+INVENTORY_FILE=""
 while (($#)); do
   case "$1" in
     --emulated)
@@ -28,9 +29,17 @@ while (($#)); do
     --include-models)
       INCLUDE_MODELS=1
       ;;
+    --inventory)
+      if (( $# < 2 )) || [[ ! -f "$2" || -n "$INVENTORY_FILE" ]]; then
+        echo "[offline] --inventory requires one existing file" >&2
+        exit 2
+      fi
+      INVENTORY_FILE="$2"
+      shift
+      ;;
     --help|-h)
       cat <<EOF
-Usage: $(basename "$0") [--emulated] [--include-models] [OUTPUT_DIR]
+Usage: $(basename "$0") [--emulated] [--include-models] [--inventory FILE] [OUTPUT_DIR]
 
 Native builds require no architecture flag. Pass --emulated to build an ARM64
 bundle on an x86_64 Docker host using BuildKit's bundled QEMU emulator.
@@ -194,6 +203,9 @@ fi
 mkdir -p "$OUTPUT_PARENT"
 STAGING_DIR="$(mktemp -d "$OUTPUT_PARENT/.offline-bundle.XXXXXX")"
 trap 'if [[ -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]]; then rm -rf -- "$STAGING_DIR"; fi' EXIT
+if [[ -n "$INVENTORY_FILE" ]]; then
+  cp -- "$INVENTORY_FILE" "$STAGING_DIR/cluster.toml"
+fi
 
 echo "[offline] archiving source"
 SOURCE_ARCHIVE=dgx-spark-benchmark-src.tar.gz

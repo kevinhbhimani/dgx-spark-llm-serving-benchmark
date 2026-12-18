@@ -15,7 +15,7 @@ from unittest.mock import patch
 from cluster_management.ansible.lifecycle_node import Request, execute
 from cluster_management.ansible_runner import AnsibleRunner, Event, PlayResult
 from cluster_management.inventory import Controller, Inventory, Node, Profile
-from cluster_management.lifecycle import run_lifecycle
+from cluster_management.lifecycle import operate, run_lifecycle
 
 ROOT = Path(__file__).resolve().parents[1]
 HEAD = "spark-01"
@@ -25,10 +25,13 @@ WORKER_IP = "192.0.2.2"
 
 
 class FixtureRunner:
-    def __init__(self, *, unreachable_worker: bool = False) -> None:
+    def __init__(self, *, unreachable_worker: bool = False, is_head_running: bool = True,
+                 is_worker_attached: bool = True) -> None:
         self.calls: list[tuple[str, tuple[str, ...]]] = []
         self.memberships: list[list[str]] = []
         self.unreachable_worker = unreachable_worker
+        self.is_head_running = is_head_running
+        self.is_worker_attached = is_worker_attached
 
     def run(
         self, playbook: str, variables: dict[str, object], *, expected_hosts: tuple[str, ...],
@@ -43,9 +46,12 @@ class FixtureRunner:
             if action == "inspect":
                 if host == WORKER and self.unreachable_worker:
                     status = "unreachable"
+                is_stopped = host == HEAD and not self.is_head_running
                 response = {
-                    "id": f"{host}-container", "state": "running", "settings": "current",
-                    "topology_matches": True, "members": [HEAD_IP, WORKER_IP] if host == HEAD else [],
+                    "id": "" if is_stopped else f"{host}-container", "state": "stopped" if is_stopped else "running",
+                    "settings": "current", "topology_matches": True,
+                    "members": ([HEAD_IP, *([WORKER_IP] if self.is_worker_attached else [])]
+                                if host == HEAD and self.is_head_running else []),
                 }
             elif action.endswith("-check"):
                 response = {"runtime": {"ray_version": "pinned"}, "conforms": True}
@@ -98,6 +104,13 @@ class LifecyclePlanningTests(unittest.TestCase):
         ])
         self.assertEqual(runner.memberships, [[HEAD_IP], [HEAD_IP, WORKER_IP]])
 
+    def test_worker_deploy_checks_for_running_head_before_stopping(self) -> None:
+        runner = FixtureRunner(is_head_running=False)
+        with self.assertRaisesRegex(ValueError, "require a compatible running Ray head"):
+            operate(cast(AnsibleRunner, runner), self.inventory, self.profile, (WORKER,), "stop", False,
+                    requires_running_head=True)
+        self.assertEqual(runner.calls, [("inspect", (HEAD, WORKER))])
+
     def test_head_only_restart_refuses_attached_unselected_worker(self) -> None:
         runner = FixtureRunner()
         self.assertFalse(self.run_command(runner, "restart", (HEAD,)))
@@ -119,6 +132,19 @@ class LifecyclePlanningTests(unittest.TestCase):
         runner = FixtureRunner(unreachable_worker=True)
         self.assertFalse(self.run_command(runner, "status", (WORKER,)))
         self.assertEqual(runner.calls, [("inspect", (HEAD, WORKER))])
+
+    def test_removed_unreachable_worker_must_be_absent_from_live_membership(self) -> None:
+        for attached in (True, False):
+            runner = FixtureRunner(unreachable_worker=True, is_worker_attached=attached)
+            arguments = (cast(AnsibleRunner, runner), self.inventory, self.profile, self.profile.nodes, "stop", False)
+            if attached:
+                with self.assertRaisesRegex(ValueError, "still attached"):
+                    operate(*arguments, removable_nodes=frozenset({WORKER}))
+            else:
+                self.assertTrue(operate(*arguments, removable_nodes=frozenset({WORKER})))
+                self.assertEqual(runner.calls, [
+                    ("inspect", (HEAD, WORKER)), ("stop-check", (HEAD,)), ("stop", (HEAD,)),
+                ])
 
 
 class ManagedSettingsTests(unittest.TestCase):

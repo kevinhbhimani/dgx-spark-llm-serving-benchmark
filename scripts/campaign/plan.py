@@ -82,6 +82,9 @@ def select_models(
     for model in models:
         if requested_labels and model.label not in requested_labels:
             continue
+        if not model.configs:
+            excluded.append(model.label)
+            continue
         if single_node_only:
             if "single" not in model.configs:
                 excluded.append(model.label)
@@ -263,9 +266,9 @@ def validate_models_yaml(
             )
 
         raw_configs = entry.get("configs")
-        if not isinstance(raw_configs, list) or not raw_configs:
+        if not isinstance(raw_configs, list):
             raise CampaignValidationError(
-                f"{context} configs must be a non-empty list"
+                f"{context} configs must be a list"
             )
         configs: list[str] = []
         for raw_config in raw_configs:
@@ -428,7 +431,7 @@ def validate_experiment_yaml(
     too_small = [
         f"{model.label} ({model.max_model_len})"
         for model in models
-        if model.max_model_len < largest
+        if model.configs and model.max_model_len < largest
     ]
     if too_small:
         raise CampaignValidationError(

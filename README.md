@@ -18,6 +18,8 @@ For the setup, preflight, and full-suite command sequence, follow the
 [campaign runbook](docs/campaign-runbook.md). It links to the detailed
 [cluster setup](docs/cluster-setup.md) and
 [RDMA readiness checks](docs/rdma-readiness.md).
+For deployment, topology changes, and release comparison, see the
+[cluster management runbook](docs/cluster-management-runbook.md).
 For per-model launch requirements, see the
 [model run special cases](docs/model-run-special-cases.md).
 For disconnected installation and model runs, see the
@@ -494,11 +496,14 @@ largest request is `8192` input tokens and `512` output tokens. The launcher
 defaults to `8704`; if you lower it, also lower the largest workload bucket.
 
 On Grace unified memory, the launch preflight requires `MemAvailable` from
-`/proc/meminfo` to meet `GPU_UTIL x MemTotal`. When `MemFree` is below the target
-and `MemAvailable` exceeds it by at least 2 GiB, the launcher requests clean
-Hugging Face file-page reclamation with `posix_fadvise`. The launch proceeds
-if `MemAvailable` meets the target after that request. vLLM applies its own
-CUDA memory check during startup.
+`/proc/meminfo` to meet `GPU_UTIL x MemTotal`. Distributed launches also reserve
+headroom for Ray's memory monitor, using its configured
+`RAY_memory_usage_threshold` (default 0.95), and cap usable memory by visible
+cgroup v2 limits. When free memory is below the required amount and usable
+memory is within 2 GiB of that amount or higher, the launcher requests clean
+Hugging Face file-page reclamation with `posix_fadvise`. It rechecks all
+participating nodes after reclamation. Low `MemFree` alone does not reject
+a launch. vLLM applies its CUDA memory check during startup.
 
 This procedure differs from revisions that flushed host-wide page cache
 before each model launch. Use a fresh campaign output directory after this
@@ -978,7 +983,8 @@ The wrapper starts measurement after the smoke test and forced campaign canary
 pass. The campaign canary permits memory skips when at least one model and
 configuration passes. `STOP_AFTER_CANARY=1 scripts/run_job.sh` runs the
 campaign canary alone. `ALLOW_CANARY_FAILURES=1` permits measurement after
-other canary failures when running `scripts/run_job.sh` directly.
+other model canary failures in `scripts/run_preflight_then_benchmark.sh` and
+`scripts/run_job.sh`.
 
 A paper point is published only with zero failed requests, at least 20
 successful requests, complete required power coverage, and complete unambiguous
@@ -1656,8 +1662,8 @@ log and does not gate a result.
 - A campaign run over the TCP fallback (`NCCL_IB_DISABLE=1`) fails the
   allreduce gate: the default floor of 16 GB/s at 1 GiB is calibrated for
   RDMA. Set `ALLREDUCE_MIN_1G_BUSBW_GBPS=1.8` for the fallback campaign.
-- `MEMORY PREFLIGHT FAILED` during launch means `MemAvailable` is below
-  `GPU_UTIL x MemTotal` on the logged node. Inspect node memory with `free -g`
+- `MEMORY PREFLIGHT FAILED` during launch means usable memory is below
+  `GPU_UTIL x MemTotal` plus the Ray monitor reserve on the logged node. Inspect node memory with `free -g`
   and `ps aux --sort=-rss`.
 - `tp2`/`pp2` launch fails with `ray.exceptions.OutOfMemoryError: Task was
   killed due to the node running low on memory` naming one node's IP: Ray's

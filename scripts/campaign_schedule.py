@@ -95,7 +95,7 @@ def main(argv: list[str]) -> int:
         return 2
     if selection.excluded_labels:
         print(
-            "campaign_schedule.py: excluded dual-only labels: "
+            "campaign_schedule.py: excluded labels without eligible serving configs: "
             + " ".join(selection.excluded_labels),
             file=sys.stderr,
         )

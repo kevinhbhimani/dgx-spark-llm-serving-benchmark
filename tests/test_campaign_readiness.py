@@ -15,6 +15,7 @@ from unittest import mock
 
 import yaml
 
+from scripts import memory_preflight
 from scripts import validate_campaign as validator
 from scripts import validate_microbench as microbench
 
@@ -137,6 +138,16 @@ class PlanningReadinessTests(unittest.TestCase):
                 with self.assertRaisesRegex(validator.CampaignValidationError, "max_num_seqs"):
                     self.plan()
 
+    def test_archive_only_models_are_excluded_from_campaign_grid(self) -> None:
+        archived = {**self.model, "label": "archive-only", "configs": [], "max_model_len": 1}
+        self.models.write_text(yaml.safe_dump({"models": [self.model, archived]}))
+        self.experiment.write_text(yaml.safe_dump(self.configuration))
+        plan = validator.plan_campaign(self.models, self.experiment, [1, 2], 3)
+        self.assertEqual(plan["selection"]["excluded_labels"], ["archive-only"])
+        self.assertEqual(plan["model_count"], 1)
+        with self.assertRaisesRegex(validator.CampaignValidationError, "selection is empty"):
+            validator.plan_campaign(self.models, self.experiment, [1], 1, labels=["archive-only"])
+
 
 class MicrobenchArtifactTests(unittest.TestCase):
     @staticmethod
@@ -235,10 +246,8 @@ class MicrobenchArtifactTests(unittest.TestCase):
 
 
 class LaunchMemoryTests(unittest.TestCase):
-    def _check_memory(self, scope: str, readings: list[tuple[int, int]]) -> tuple[bool, str]:
-        source = (ROOT / "scripts/launch_server.sh").read_text()
-        function = source.split(f"\n_check_{scope}_memory() {{\n", 1)[1]
-        program = function.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    def _check_memory(self, scope: str, readings: list[tuple[int, int]],
+                      nodes: tuple[str, ...] = ("head", "worker")) -> tuple[bool, str]:
         gibibyte_in_kibibytes = 1 << 20
         meminfo = mock.Mock(side_effect=[
             StringIO(f"MemTotal: {100 * gibibyte_in_kibibytes} kB\n"
@@ -249,45 +258,74 @@ class LaunchMemoryTests(unittest.TestCase):
         ray = mock.Mock()
         ray.nodes.return_value = [
             {"NodeManagerAddress": ip, "Alive": True, "Resources": {"GPU": 1}}
-            for ip in ("head", "worker")
+            for ip in nodes
         ]
         ray.remote.side_effect = lambda **_: lambda function: mock.Mock(remote=function)
         ray.get.side_effect = lambda result, **_: result
         output = StringIO()
         with (
             mock.patch.dict(sys.modules, {"ray": ray}),
-            mock.patch.dict(os.environ, {"GPU_UTIL": "0.8", "EXPECTED_RAY_IPS": "head worker"}),
+            mock.patch.dict(os.environ, {"GPU_UTIL": "0.8", "EXPECTED_RAY_IPS": " ".join(nodes),
+                                         "HF_HUB_CACHE": "/fixture/cache", "RAY_memory_usage_threshold": "0.95"}),
+            mock.patch.object(sys, "argv", ["memory_preflight.py", scope]),
+            mock.patch.object(memory_preflight, "container_memory", return_value=None),
+            mock.patch("builtins.open", meminfo),
             mock.patch("os.walk", return_value=[]),
             redirect_stdout(output),
             redirect_stderr(output),
         ):
-            try:
-                exec(compile(program, "launch_server.sh", "exec"), {"open": meminfo})
-            except SystemExit as error:
-                print(error, file=sys.stderr)
-                return False, output.getvalue()
-        return True, output.getvalue()
+            result = memory_preflight.main()
+        return result == 0, output.getvalue()
 
     def test_available_memory_allows_low_free_memory_after_reclaim_attempt(self) -> None:
         for scope, readings in (
-            ("local", [(63, 90), (63, 90)]),
-            ("cluster", [(63, 90), (63, 90), (70, 80)]),
+            ("local", [(63, 79), (63, 80)]),
+            ("cluster", [(63, 85), (90, 90), (63, 85), (90, 90)]),
         ):
             with self.subTest(scope=scope):
                 passed, output = self._check_memory(scope, readings)
                 self.assertTrue(passed, output)
                 self.assertIn("attempting clean HF file-page reclamation", output)
-                self.assertIn("(free 63.0 GiB), need 80.0 GiB: ok", output)
+                self.assertIn("(free 63.0 GiB), need 80.0 GiB", output)
 
     def test_available_memory_below_target_rejects_local_or_worker_launch(self) -> None:
         for scope, readings, node in (
-            ("local", [(81, 79)], "local"),
-            ("cluster", [(83, 90), (81, 79)], "worker"),
+            ("local", [(77, 77)], "local"),
+            ("cluster", [(90, 90), (81, 81)], "worker"),
         ):
             with self.subTest(scope=scope):
                 passed, output = self._check_memory(scope, readings)
                 self.assertFalse(passed, output)
                 self.assertRegex(output, f"MEMORY PREFLIGHT FAILED:.*{node}")
+
+    def test_ray_reserve_and_final_recheck_cover_three_and_four_nodes(self) -> None:
+        for count in (3, 4):
+            with self.subTest(count=count):
+                nodes = tuple(f"node-{index}" for index in range(count))
+                readings = [(90, 90)] * (count - 1) + [(70, 84)]
+                readings += [(80, 84)] + [(90, 90)] * (count - 1)
+                passed, output = self._check_memory("cluster", readings, nodes)
+                self.assertFalse(passed, output)
+                self.assertIn("+ 5.0 GiB Ray reserve", output)
+                self.assertRegex(output, "MEMORY PREFLIGHT FAILED:.*node-0")
+                self.assertTrue(all(f"node {node}: available" in output for node in nodes))
+
+    def test_wrong_gpu_membership_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "membership changed"):
+            memory_preflight.verify_membership([
+                {"NodeManagerAddress": "head", "Alive": True, "Resources": {"GPU": 2}},
+            ], {"head"})
+
+    def test_cgroup_limit_caps_ray_admission(self) -> None:
+        gibibyte = memory_preflight.GIBIBYTE
+        with (
+            mock.patch.object(memory_preflight, "meminfo", return_value=(90 * gibibyte, 95 * gibibyte, 100 * gibibyte)),
+            mock.patch.object(memory_preflight, "container_memory", return_value=(85 * gibibyte, 80 * gibibyte)),
+            mock.patch.dict(os.environ, {"RAY_memory_usage_threshold": "0.95"}),
+        ):
+            reading = memory_preflight.memory_budget(0.8, True)
+        self.assertEqual(reading.usable, 80 * gibibyte)
+        self.assertFalse(memory_preflight.report("fixture", reading))
 
 
 class ReplicateLaunchTests(unittest.TestCase):

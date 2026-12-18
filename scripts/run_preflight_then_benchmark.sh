@@ -11,6 +11,11 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 source "$HERE/scripts/load_env.sh" || exit 1
 resolve_single_node_mode || exit 2
+export ALLOW_CANARY_FAILURES="${ALLOW_CANARY_FAILURES-0}"
+if [[ "$ALLOW_CANARY_FAILURES" != "0" && "$ALLOW_CANARY_FAILURES" != "1" ]]; then
+  echo "[serial] ALLOW_CANARY_FAILURES must be exactly 0 or 1" >&2
+  exit 2
+fi
 if [[ "$SINGLE_NODE_ONLY" == "1" ]]; then
   if [[ "${PURGE_WORKER:-0}" == "1" ]]; then
     echo "[serial] PURGE_WORKER=1 is invalid with SINGLE_NODE_ONLY=1" >&2
@@ -51,5 +56,5 @@ fi
 
 echo "[serial] starting full benchmark: $CAMPAIGN_OUT_DIR"
 exec env OUT_DIR="$CAMPAIGN_OUT_DIR" PLAN_ONLY=0 STOP_AFTER_CANARY=0 \
-  ALLOW_CANARY_FAILURES=0 SINGLE_NODE_ONLY="$SINGLE_NODE_ONLY" \
+  SINGLE_NODE_ONLY="$SINGLE_NODE_ONLY" \
   "$HERE/scripts/run_job.sh"

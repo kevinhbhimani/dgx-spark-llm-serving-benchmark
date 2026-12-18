@@ -10,6 +10,7 @@ import zipfile
 
 from offline import cluster_release as release
 from offline import source_release as source
+from cluster_management.transfer import ArtifactTransfer, inspect_artifact
 
 
 IMAGE_ID = "sha256:" + "1" * 64
@@ -162,6 +163,124 @@ class ClusterReleaseTests(unittest.TestCase):
         self.assertEqual(self.client_creations.call_count, 2)
         self.command("install", node, self.bundle)
         self.assertEqual((node / "requirements.lock").read_text(), "fixture==1.0\n")
+
+    def test_patch_build_uses_exported_installed_receipt(self) -> None:
+        node = self.root / "node"
+        self.command("install", node, self.bundle)
+        snapshot = self.root / "receipt-patch"
+        inventory = self.root / "cluster.toml"
+        inventory.write_text("schema_version = 1\n")
+        release.build_patch(self.checkout, node / source.RECEIPT_FILENAME, snapshot, False, inventory)
+        self.assertEqual((snapshot / release.CLUSTER_INVENTORY).read_bytes(), inventory.read_bytes())
+        self.command("patch", node, snapshot)
+        self.assertTrue((node / "target.py").is_file())
+        self.assertFalse((snapshot / "wheels").exists())
+        self.assertEqual(self.client_creations.call_count, 1)
+
+    def test_cluster_patch_builds_use_default_slots_and_replace_previous_artifacts(self) -> None:
+        import cluster
+
+        repository = Path(__file__).resolve().parents[1]
+        for name in ("offline/cluster_release.py", "offline/source_release.py",
+                     "scripts/ray_image_fingerprint.py", "scripts/resource_manager.py"):
+            shutil.copy2(repository / name, self.checkout / name)
+        shutil.copytree(repository / "scripts/contracts", self.checkout / "scripts/contracts")
+        inventory = self.root / "cluster.toml"
+        shutil.copy2(repository / "cluster_management/cluster.example.toml", inventory)
+        self.write("configs/models.yaml", "models: []\n")
+        local_root = self.checkout / "offline/cluster-deploys"
+        config_patch = local_root / "config-patch"
+        source_patch = local_root / "source-patch"
+        with mock.patch.object(cluster, "ROOT", self.checkout), mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            self.assertEqual(cluster.main(["--config", str(inventory), "build", "config"]), 0)
+            first_config = inspect_artifact(config_patch)
+            self.write("configs/models.yaml", "models: [fixture]\n")
+            self.assertEqual(cluster.main(["--config", str(inventory), "build", "config"]), 0)
+            second_config = inspect_artifact(config_patch)
+            self.assertNotEqual(first_config.identity, second_config.identity)
+            self.assertEqual(cluster.main(["build", "patch", "--base", str(self.bundle)]), 0)
+            first_source = inspect_artifact(source_patch)
+            self.write("target.py", "updated_fixture = True\n")
+            self.assertEqual(cluster.main(["build", "patch", "--base", str(source_patch)]), 0)
+            self.assertNotEqual(inspect_artifact(source_patch).identity, first_source.identity)
+            self.assertEqual(inspect_artifact(config_patch), second_config)
+            custom = self.root / "custom config"
+            arguments = ["--config", str(inventory), "build", "config", "--output", str(custom)]
+            self.assertEqual(cluster.main(arguments), 0)
+            self.write("configs/models.yaml", "models: [different]\n")
+            previous_custom = inspect_artifact(custom)
+            self.assertEqual(cluster.main(arguments), 0)
+            self.assertNotEqual(inspect_artifact(custom).identity, previous_custom.identity)
+            with mock.patch("cluster_management.transfer.push_artifact",
+                            return_value=ArtifactTransfer("fixture", second_config.identity)) as push:
+                self.assertEqual(cluster.main(["--config", str(inventory), "push", "artifact", "config-patch"]), 0)
+                self.assertEqual(push.call_args.args[0], config_patch)
+                self.assertEqual(cluster.main(["--config", str(inventory), "push", "artifact", str(custom)]), 0)
+                self.assertEqual(push.call_args.args[0], custom)
+            unrelated = self.root / "unrelated"
+            unrelated.mkdir()
+            (unrelated / "keep.txt").write_text("local file\n")
+            with mock.patch("cluster_management.controller_build.run_build") as build:
+                self.assertEqual(cluster.main(["--config", str(inventory), "build", "config",
+                                               "--output", str(unrelated)]), 1)
+                build.assert_not_called()
+            self.assertEqual((unrelated / "keep.txt").read_text(), "local file\n")
+            with mock.patch("cluster_management.controller_build.run_build", side_effect=OSError("fixture failure")):
+                self.assertEqual(cluster.main(["--config", str(inventory), "build", "config"]), 1)
+                self.assertEqual(inspect_artifact(config_patch), second_config)
+        installed = source.Release.read(source_patch / source.RELEASE_FILENAME)
+        self.assertFalse(any(entry.path.startswith("offline/cluster-deploys/") for entry in installed.files))
+
+    def test_config_patch_changes_only_configuration_and_preserves_runtime(self) -> None:
+        self.write("configs/old/models.yaml", "models: []\n")
+        baseline = self.build_bundle("config-baseline")
+        node = self.root / "node"
+        self.command("install", node, baseline)
+        previous = source.read_mapping(node / source.RECEIPT_FILENAME)
+        environment = (node / ".venv").resolve()
+        (self.checkout / "configs/old/models.yaml").unlink()
+        self.write("configs/new/models.yaml", "models: []\n")
+        self.write("target.py", "changed source must not be included\n")
+        inventory = self.root / "cluster.toml"
+        inventory.write_text("schema_version = 1\n")
+        patch = self.root / "config-patch"
+        release.build_config_patch(self.checkout, inventory, patch)
+        self.command("patch", node, patch, check=True)
+        self.assertTrue((node / "configs/old/models.yaml").is_file())
+        self.command("patch", node, patch)
+        self.command("patch", node, patch)
+        self.assertFalse((node / "configs/old/models.yaml").exists())
+        self.assertTrue((node / "configs/new/models.yaml").is_file())
+        self.assertEqual((node / "target.py").read_text(), "target_fixture = True\n")
+        self.assertEqual((node / ".venv").resolve(), environment)
+        current = source.read_mapping(node / source.RECEIPT_FILENAME)
+        self.assertEqual(current["cluster_runtime"], previous["cluster_runtime"])
+        self.assertEqual(self.client_creations.call_count, 1)
+
+    def test_config_patch_reconciles_locally_edited_managed_configuration(self) -> None:
+        self.write("configs/models.yaml", "models: []\n")
+        baseline = self.build_bundle("config-baseline")
+        node = self.root / "node"
+        self.command("install", node, baseline)
+        (node / "configs/models.yaml").write_text("models: [head-edit]\n")
+        self.write("configs/models.yaml", "models: [head-edit]\n")
+        inventory = self.root / "cluster.toml"
+        inventory.write_text("schema_version = 1\n")
+        patch = self.root / "config-patch"
+        release.build_config_patch(self.checkout, inventory, patch)
+        self.command("patch", node, patch)
+        receipt = source.Release.read(node / source.RECEIPT_FILENAME)
+        release.check_source(node, receipt)
+        self.assertEqual((node / "configs/models.yaml").read_text(), "models: [head-edit]\n")
+
+    def test_full_install_replaces_known_legacy_source_in_fixed_directory(self) -> None:
+        node = self.root / "node"
+        node.mkdir()
+        (node / "old.py").write_text("old unmanaged checkout version\n")
+        (node / "unrelated.txt").write_text("preserved local file\n")
+        self.command("install", node, self.bundle)
+        self.assertEqual((node / "old.py").read_text(), "old_fixture = True\n")
+        self.assertEqual((node / "unrelated.txt").read_text(), "preserved local file\n")
 
     def test_interrupted_activation_recovers_source_and_physical_environment(self) -> None:
         node = self.root / "node"

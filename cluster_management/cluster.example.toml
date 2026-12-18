@@ -4,7 +4,7 @@ default_profile = "all"
 [controller]
 node = "gx10-00"
 ssh_target = "spark-head"
-shared_root = "/opt/shared/dgx-cluster"
+shared_root = "/opt/shared/llm-benchmarking"
 results_root = "~/dgx-spark-llm-serving-benchmark/results"
 
 [defaults]

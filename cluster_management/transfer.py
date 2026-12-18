@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -20,12 +21,13 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 CHECKSUMS = "SHA256SUMS"
 CONTROLLER_METADATA = "controller-release.json"
 BUNDLE_METADATA = "BUNDLE_INFO"
 PATCH_METADATA = "PATCH_INFO.json"
+CONFIG_METADATA = "CONFIG_PATCH.json"
 SOURCE_MANIFEST = "SOURCE_RELEASE.json"
 SOURCE_ARCHIVE = "dgx-spark-benchmark-src.tar.gz"
 CLIENT_LOCK = "requirements.lock"
@@ -36,6 +38,7 @@ LEDGER_PATTERN = re.compile(r"([0-9a-f]{64}) [ *](.+)")
 SSH_TARGET_PATTERN = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*")
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
 SYMLINK_LIMIT = 40
 IDENTITY_FIELDS = 6
 
@@ -47,6 +50,14 @@ class TransferError(ValueError):
 class ArtifactTransfer(NamedTuple):
     summary: str
     identity: str
+
+
+class VerifiedArtifact(NamedTuple):
+    identity: str
+    kind: Literal["controller", "bundle", "patch", "config"]
+
+
+ARTIFACT_SLOTS = {"bundle": "bundle", "patch": "source-patch", "config": "config-patch"}
 
 
 class Entry(NamedTuple):
@@ -211,8 +222,8 @@ def _json_metadata(root: Path, files: dict[str, str], name: str) -> dict[str, ob
     return metadata
 
 
-def _verify_artifact_metadata(root: Path, files: dict[str, str]) -> None:
-    kinds = {CONTROLLER_METADATA, BUNDLE_METADATA, PATCH_METADATA}.intersection(files)
+def _verify_artifact_metadata(root: Path, files: dict[str, str]) -> Literal["controller", "bundle", "patch", "config"]:
+    kinds = {CONTROLLER_METADATA, BUNDLE_METADATA, PATCH_METADATA, CONFIG_METADATA}.intersection(files)
     if len(kinds) != 1:
         raise TransferError("artifact must contain exactly one format marker")
     kind = kinds.pop()
@@ -233,7 +244,7 @@ def _verify_artifact_metadata(root: Path, files: dict[str, str]) -> None:
             or not required <= files.keys() or not wheels
         ):
             raise TransferError("invalid controller release marker or incomplete controller wheelhouse")
-        return
+        return "controller"
     if SOURCE_ARCHIVE not in files:
         raise TransferError(f"artifact is missing {SOURCE_ARCHIVE}")
     source_manifest: dict[str, object] = {}
@@ -249,6 +260,13 @@ def _verify_artifact_metadata(root: Path, files: dict[str, str]) -> None:
             raise TransferError("source release does not match the artifact archive")
         if _digest(_json_bytes(source_manifest["files"])) != source_digest:
             raise TransferError("source release inventory checksum mismatch")
+    if kind == CONFIG_METADATA:
+        metadata = _json_metadata(root, files, kind)
+        if set(files) != {CONFIG_METADATA, "cluster.toml", SOURCE_MANIFEST, SOURCE_ARCHIVE} \
+                or not source_manifest or source_manifest.get("is_delta") is not False \
+                or metadata != {"schema_version": 1, "source_sha256": source_manifest["source_sha256"]}:
+            raise TransferError("invalid config patch metadata")
+        return "config"
     if kind == PATCH_METADATA:
         if not source_manifest:
             raise TransferError(f"patch is missing {SOURCE_MANIFEST}")
@@ -278,7 +296,7 @@ def _verify_artifact_metadata(root: Path, files: dict[str, str]) -> None:
                 raise TransferError("source-only snapshot changes the client runtime")
         elif "schema_version" in patch or source_manifest.get("is_delta") is not True:
             raise TransferError("unsupported patch format")
-        return
+        return "patch"
     bundle: dict[str, str] = {}
     for line in _metadata(root, files, kind).splitlines():
         key, separator, value = line.partition("=")
@@ -300,10 +318,10 @@ def _verify_artifact_metadata(root: Path, files: dict[str, str]) -> None:
         or not wheels
     ):
         raise TransferError("invalid offline bundle metadata or incomplete image, wheelhouse, or model cache")
+    return "bundle"
 
 
-def verify_artifact(source: Path) -> str:
-    """Return the verified SHA-256 of the artifact's checksum ledger."""
+def inspect_artifact(source: Path) -> VerifiedArtifact:
     entries = _inventory(source)
     files = {name: entry.content for name, entry in entries.items() if entry.kind == "file"}
     if any(entry.kind == "link" for entry in entries.values()):
@@ -326,8 +344,12 @@ def verify_artifact(source: Path) -> str:
     unexpected = files.keys() - records.keys() - ignored
     if unexpected:
         raise TransferError(f"unchecked artifact files: {sorted(unexpected)!r}")
-    _verify_artifact_metadata(source, records)
-    return files[CHECKSUMS]
+    return VerifiedArtifact(files[CHECKSUMS], _verify_artifact_metadata(source, records))
+
+
+def verify_artifact(source: Path) -> str:
+    """Return the verified SHA-256 of the artifact's checksum ledger."""
+    return inspect_artifact(source).identity
 
 
 def _rename_function() -> ctypes._CFuncPtr:
@@ -348,6 +370,65 @@ def publish_no_replace(source: Path, destination: Path) -> None:
         if error in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EXDEV):
             raise TransferError(f"atomic no-replace publication is unavailable at {str(destination.parent)!r}")
         raise OSError(error, os.strerror(error), destination)
+
+
+def publish_replacement(source: Path, destination: Path) -> None:
+    """Replace a directory, keeping the previous artifact until publication succeeds."""
+    rename = _rename_function()
+    if rename(AT_FDCWD, os.fsencode(source), AT_FDCWD, os.fsencode(destination), RENAME_EXCHANGE) == 0:
+        return
+    error = ctypes.get_errno()
+    if error not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        raise OSError(error, os.strerror(error), destination)
+    # The caller holds the destination lock. Keep the fallback backup outside
+    # the staging tree so a failed restoration cannot delete the old artifact.
+    backup_directory = Path(tempfile.mkdtemp(prefix=".offline-previous-", dir=destination.parent))
+    backup = backup_directory / "artifact"
+    try:
+        destination.rename(backup)
+    except BaseException:
+        backup_directory.rmdir()
+        raise
+    try:
+        source.rename(destination)
+    except BaseException:
+        try:
+            backup.rename(destination)
+        except OSError as restore_error:
+            raise TransferError(f"could not restore previous artifact; retained at {backup}") from restore_error
+        backup_directory.rmdir()
+        raise
+    with suppress(OSError):
+        shutil.rmtree(backup_directory)
+
+
+def check_build_destination(destination: Path, *, reserved: bool = False) -> None:
+    markers = (BUNDLE_METADATA, PATCH_METADATA, CONFIG_METADATA)
+    for parent in destination.parents:
+        if any((parent / marker).is_file() for marker in (*markers, CONTROLLER_METADATA)):
+            raise TransferError(f"build destination is inside another artifact: {parent}")
+    if not _present(destination):
+        return
+    if destination.is_symlink() or not destination.is_dir():
+        raise TransferError(f"build destination must be an artifact directory: {destination}")
+    if not reserved and any(destination.iterdir()) and not any(
+        (destination / marker).is_file() and not (destination / marker).is_symlink()
+        for marker in markers
+    ):
+        raise TransferError(f"build destination contains unrelated files: {destination}")
+
+
+def publish_local_build(source: Path, destination: Path, kind: str, *, reserved: bool = False) -> str:
+    verified = inspect_artifact(source)
+    if verified.kind != kind:
+        raise TransferError(f"expected {kind} artifact, built {verified.kind}")
+    with _destination_lock(destination.parent):
+        check_build_destination(destination, reserved=reserved)
+        if _present(destination):
+            publish_replacement(source, destination)
+        else:
+            source.rename(destination)
+    return verified.identity
 
 
 def _probe_publication(parent: Path) -> None:
@@ -421,37 +502,56 @@ def _stage_payload(destination: Path, transfer_id: str) -> Path:
     return payload
 
 
-def _artifact_exists(destination: Path, expected: str) -> bool:
+def _artifact_exists(destination: Path, expected: str, *, replace_slot: bool = False) -> bool:
     if not _present(destination):
         return False
     try:
-        actual = verify_artifact(destination)
+        actual = inspect_artifact(destination)
     except (ValueError, OSError) as error:
+        if replace_slot and destination.is_dir() and not destination.is_symlink():
+            return False
         raise TransferError(f"destination conflict at {str(destination)!r}: {error}") from error
-    if actual != expected:
-        raise TransferError(f"destination conflict at {str(destination)!r}: existing artifact {actual} differs")
+    if actual.identity != expected:
+        if replace_slot and ARTIFACT_SLOTS.get(actual.kind) == destination.name:
+            return False
+        raise TransferError(f"destination conflict at {str(destination)!r}: existing artifact {actual.identity} differs")
     return True
 
 
-def _publish_artifact(destination: Path, expected: str, transfer_id: str) -> str:
+def _publish_artifact(destination: Path, expected: str, transfer_id: str, *, replace_slot: bool = False) -> str:
     staging = _staging(destination, transfer_id)
-    if _artifact_exists(destination, expected):
+    if _artifact_exists(destination, expected, replace_slot=replace_slot):
         with suppress(OSError):
             shutil.rmtree(staging)
         return "already published"
     payload = _stage_payload(destination, transfer_id)
-    if verify_artifact(payload) != expected:
+    verified = inspect_artifact(payload)
+    if verified.identity != expected:
         raise TransferError(f"staged artifact identity changed: {str(payload)!r}")
+    if replace_slot and ARTIFACT_SLOTS.get(verified.kind) != destination.name:
+        raise TransferError(f"artifact kind does not match slot {destination.name!r}")
+    if _present(destination):
+        if not replace_slot:
+            raise TransferError(f"destination conflict at {str(destination)!r}")
+        publish_replacement(payload, destination)
+        with suppress(OSError):
+            shutil.rmtree(staging)
+        return "published"
     try:
-        publish_no_replace(payload, destination)
+        if replace_slot:
+            # A slot has a single writer under the destination lock. NFS and
+            # other shared filesystems can support rename without renameat2.
+            payload.rename(destination)
+        else:
+            publish_no_replace(payload, destination)
     except FileExistsError:
-        if _artifact_exists(destination, expected):
+        if _artifact_exists(destination, expected, replace_slot=replace_slot):
             with suppress(OSError):
                 shutil.rmtree(staging)
             return "already published"
         raise
     with suppress(OSError):
-        staging.rmdir()
+        shutil.rmtree(staging)
     return "published"
 
 
@@ -471,23 +571,30 @@ def _run_copy(source: str, destination: str, *, remote_lock: Path | None = None)
         raise TransferError(f"rsync exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}")
 
 
-def _request(ssh_target: str, action: str, *arguments: str) -> object:
+def _remote_program(action: str, *arguments: str) -> bytes:
+    return Path(__file__).read_bytes() + f"\nraise SystemExit(remote_main({ascii([action, *arguments])}))\n".encode("ascii")
+
+
+def _ssh_json(ssh_target: str, action: str, script: bytes) -> object:
     if not SSH_TARGET_PATTERN.fullmatch(ssh_target):
-        raise TransferError(f"invalid management head SSH destination: {ssh_target!r}")
-    # The same fixed helper works before the first controller release is installed.
-    script = Path(__file__).read_bytes() + f"\nraise SystemExit(remote_main({ascii([action, *arguments])}))\n".encode("ascii")
+        raise TransferError(f"invalid SSH destination: {ssh_target!r}")
     result = subprocess.run(
         ["ssh", "-T", "-o", "BatchMode=yes", "--", ssh_target, "python3 -"],
         input=script, capture_output=True, check=False,
     )
     if result.returncode:
         raise TransferError(
-            f"management head {ssh_target!r} {action} failed: {result.stderr.decode(errors='replace').strip()}"
+            f"SSH host {ssh_target!r} {action} failed: {result.stderr.decode(errors='replace').strip()}"
         )
     try:
         return json.loads(result.stdout)
     except ValueError as error:
-        raise TransferError(f"invalid {action} response from management head {ssh_target!r}") from error
+        raise TransferError(f"invalid {action} response from SSH host {ssh_target!r}") from error
+
+
+def _request(ssh_target: str, action: str, *arguments: str) -> object:
+    # The same fixed helper works before the first controller release is installed.
+    return _ssh_json(ssh_target, action, _remote_program(action, *arguments))
 
 
 def _head_path(value: object) -> Path:
@@ -518,6 +625,53 @@ def _locate_result(root: str, source: str) -> Path:
 
 
 def _remote_action(arguments: argparse.Namespace) -> object:
+    if arguments.action == "deployment-relay":
+        document = _ssh_json(arguments.target, "deployment", base64.b64decode(arguments.program, validate=True))
+        if not isinstance(document, dict):
+            raise TransferError("invalid Ray head receipt")
+        inventory = _home_path(arguments.inventory)
+        document["observed_config_sha256"] = _digest(inventory.read_bytes()) if inventory.is_file() else None
+        return document
+    if arguments.action == "deployment":
+        root = _home_path(arguments.root)
+        transaction = root / ".offline-transaction.json"
+        if transaction.exists():
+            raise TransferError("an installed release transaction is interrupted")
+        receipt = root / ".offline-release.json"
+        if not receipt.is_file() or receipt.is_symlink():
+            raise TransferError(f"registered installation receipt missing at {receipt}")
+        contents = receipt.read_bytes()
+        document = json.loads(contents)
+        if not isinstance(document, dict) or not isinstance(document.get("files"), list):
+            raise TransferError("invalid installed release receipt")
+        drift: list[str] = []
+        for entry in document["files"]:
+            if not isinstance(entry, dict) or not isinstance(name := entry.get("path"), str) or not _safe_relative(name):
+                raise TransferError("invalid installed release path")
+            path = root / name
+            if any(parent.is_symlink() for parent in path.parents if parent != root and parent.is_relative_to(root)):
+                drift.append(name)
+                continue
+            try:
+                mode = path.lstat().st_mode
+                if stat.S_ISREG(mode) and entry.get("kind") == "file":
+                    with path.open("rb") as handle:
+                        observed = hashlib.file_digest(handle, "sha256").hexdigest()
+                elif stat.S_ISLNK(mode) and entry.get("kind") == "symlink":
+                    observed = os.readlink(path)
+                else:
+                    drift.append(name)
+                    continue
+                if observed != entry.get("content") or stat.S_IMODE(mode) & 0o777 != entry.get("mode"):
+                    drift.append(name)
+            except OSError:
+                drift.append(name)
+        inventory = _home_path(arguments.inventory)
+        document["observed_config_sha256"] = _digest(inventory.read_bytes()) if inventory.is_file() else None
+        document["observed_source_drift"] = drift
+        if transaction.exists() or receipt.read_bytes() != contents:
+            raise TransferError("deployment changed during inspection, retry")
+        return document
     if arguments.action == "list":
         root = _home_path(arguments.root).resolve(strict=True)
         with os.scandir(root) as children:
@@ -531,36 +685,46 @@ def _remote_action(arguments: argparse.Namespace) -> object:
     if not HASH_PATTERN.fullmatch(arguments.expected) or not HASH_PATTERN.fullmatch(arguments.transfer_id):
         raise TransferError("invalid remote transfer identity")
     destination = _home_path(arguments.parent).resolve() / _basename(arguments.name)
+    replace_slot = ARTIFACT_SLOTS.get(arguments.kind) == destination.name
     if arguments.action == "check":
-        is_published = _artifact_exists(destination, arguments.expected)
+        is_published = _artifact_exists(destination, arguments.expected, replace_slot=replace_slot)
         if not is_published:
             _check_destination(destination)
         return ["already published" if is_published else "would publish", str(destination)]
     if arguments.action == "prepare":
-        if _artifact_exists(destination, arguments.expected):
+        if _artifact_exists(destination, arguments.expected, replace_slot=replace_slot):
             return ["already published", str(destination)]
         _check_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         with _destination_lock(destination.parent):
-            if _artifact_exists(destination, arguments.expected):
+            if _artifact_exists(destination, arguments.expected, replace_slot=replace_slot):
                 return ["already published", str(destination)]
-            _probe_publication(destination.parent)
+            if not replace_slot:
+                _probe_publication(destination.parent)
             _stage_payload(destination, arguments.transfer_id)
         return ["ready", str(destination)]
     with _destination_lock(destination.parent):
-        return [_publish_artifact(destination, arguments.expected, arguments.transfer_id), str(destination)]
+        return [_publish_artifact(destination, arguments.expected, arguments.transfer_id,
+                                  replace_slot=replace_slot), str(destination)]
 
 
 def remote_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="cluster transfer helper")
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("list").add_argument("root")
+    deployment = actions.add_parser("deployment")
+    deployment.add_argument("root")
+    deployment.add_argument("inventory")
+    relay = actions.add_parser("deployment-relay")
+    relay.add_argument("target")
+    relay.add_argument("inventory")
+    relay.add_argument("program")
     inspect = actions.add_parser("inspect")
     inspect.add_argument("root")
     inspect.add_argument("source")
     for action in ("check", "prepare", "publish"):
         publication = actions.add_parser(action)
-        for option in ("parent", "name", "expected", "transfer_id"):
+        for option in ("parent", "name", "expected", "transfer_id", "kind"):
             publication.add_argument(option)
     try:
         # Individual arguments can begin with a dash.
@@ -572,32 +736,36 @@ def remote_main(argv: list[str]) -> int:
     return 0
 
 
-def _local_artifact(source: Path, parent: Path, check: bool) -> ArtifactTransfer:
+def _local_artifact(source: Path, parent: Path, check: bool, *, canonical: bool = False) -> ArtifactTransfer:
     source = _directory(source)
-    identity = verify_artifact(source)
-    destination = parent.expanduser().resolve() / source.name
-    if source == destination or _artifact_exists(destination, identity):
+    verified = inspect_artifact(source)
+    identity = verified.identity
+    name = ARTIFACT_SLOTS.get(verified.kind, source.name) if canonical else source.name
+    replace_slot = canonical and verified.kind in ARTIFACT_SLOTS
+    destination = parent.expanduser().resolve() / name
+    if source == destination or _artifact_exists(destination, identity, replace_slot=replace_slot):
         return ArtifactTransfer(f"already published {str(destination)!r}", identity)
-    if destination.is_relative_to(source):
-        raise TransferError(f"artifact destination is inside source: {str(destination)!r}")
+    if destination.is_relative_to(source) or source.is_relative_to(destination):
+        raise TransferError("artifact source and destination overlap")
     _check_destination(destination)
     if check:
         return ArtifactTransfer(f"would publish {str(destination)!r}", identity)
     transfer_id = _digest(_json_bytes(["local", str(source), str(destination), identity]))
     destination.parent.mkdir(parents=True, exist_ok=True)
     with _destination_lock(destination.parent):
-        if _artifact_exists(destination, identity):
+        if _artifact_exists(destination, identity, replace_slot=replace_slot):
             outcome = "already published"
         else:
-            _probe_publication(destination.parent)
+            if not replace_slot:
+                _probe_publication(destination.parent)
             payload = _stage_payload(destination, transfer_id)
             _run_copy(str(source), str(payload))
-            outcome = _publish_artifact(destination, identity, transfer_id)
+            outcome = _publish_artifact(destination, identity, transfer_id, replace_slot=replace_slot)
     return ArtifactTransfer(f"{outcome} {str(destination)!r}", identity)
 
 
 def stage_artifact(source: Path, shared_root: Path, check: bool) -> ArtifactTransfer:
-    return _local_artifact(source, shared_root, check)
+    return _local_artifact(source, shared_root, check, canonical=True)
 
 
 def _publication_response(value: object, expected_name: str, statuses: tuple[str, ...]) -> tuple[str, Path]:
@@ -617,23 +785,37 @@ def push_artifact(
             raise TransferError(f"mounted disk destination must already exist: {str(disk)!r}")
         return _local_artifact(source, disk, check)
     source = _directory(source)
-    identity = verify_artifact(source)
+    verified = inspect_artifact(source)
+    identity = verified.identity
+    name = ARTIFACT_SLOTS.get(verified.kind, source.name)
     transfer_id = _digest(_json_bytes(["push", socket.gethostname(), ssh_target, head_directory, str(source), identity]))
-    arguments = (head_directory, source.name, identity, transfer_id)
+    arguments = (head_directory, name, identity, transfer_id, verified.kind)
     outcome, destination = _publication_response(
         _request(ssh_target, "check" if check else "prepare", *arguments),
-        source.name, ("already published", "would publish") if check else ("already published", "ready"),
+        name, ("already published", "would publish") if check else ("already published", "ready"),
     )
     if outcome == "ready":
         payload = _staging(destination, transfer_id) / "payload"
         _run_copy(str(source), f"{ssh_target}:{payload}", remote_lock=destination.parent / LOCK_NAME)
         outcome, published = _publication_response(
             _request(ssh_target, "publish", str(destination.parent), *arguments[1:]),
-            source.name, ("published", "already published"),
+            name, ("published", "already published"),
         )
         if published != destination:
             raise TransferError("management head artifact destination changed during transfer")
     return ArtifactTransfer(f"{outcome} {ssh_target}:{str(destination)!r}", identity)
+
+
+def deployed_receipt(ssh_target: str, source_dir: str, inventory_path: str,
+                     *, ray_head_target: str | None = None) -> dict[str, object]:
+    if ray_head_target is not None:
+        program = base64.b64encode(_remote_program("deployment", source_dir, inventory_path)).decode("ascii")
+        receipt = _request(ssh_target, "deployment-relay", ray_head_target, inventory_path, program)
+    else:
+        receipt = _request(ssh_target, "deployment", source_dir, inventory_path)
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("cluster_runtime"), dict):
+        raise TransferError("selected Ray head has no registered cluster runtime")
+    return receipt
 
 
 def _inspect_result(ssh_target: str, results_root: str, head_source: str) -> tuple[Path, Inventory]:

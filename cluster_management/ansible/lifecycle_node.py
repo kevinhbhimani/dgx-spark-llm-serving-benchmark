@@ -453,8 +453,10 @@ def write_settings(request: Request) -> None:
             staged.unlink(missing_ok=True)
 
 
-def require_owned(request: Request, container: Container | None) -> None:
+def require_owned(request: Request, container: Container | None, *, allow_stopped_topology_change: bool = False) -> None:
     if container is None:
+        return
+    if allow_stopped_topology_change and container.is_owned and container.state in {"created", "exited", "dead"}:
         return
     if not container.matches_topology(request) or container.state in {"paused", "restarting", "removing"}:
         raise ValueError(f"container ownership or topology mismatch for {request.container_name}. "
@@ -463,7 +465,7 @@ def require_owned(request: Request, container: Container | None) -> None:
 
 
 def check_start(request: Request, container: Container | None) -> tuple[dict[str, str], dict[str, object], bool]:
-    require_owned(request, container)
+    require_owned(request, container, allow_stopped_topology_change=True)
     require_no_other_ray(request)
     if current_settings(request.root) != requested_settings(request):
         raise ValueError("managed host settings are stale, run configure")
@@ -567,7 +569,7 @@ def execute(request: Request) -> dict[str, object]:
         return {"settings": "drift" if changed else "current"}
     if action not in {"start-check", "restart-check", "stop-check", "start", "stop"}:
         raise ValueError(f"invalid lifecycle action: {action}")
-    require_owned(request, container)
+    require_owned(request, container, allow_stopped_topology_change=action in {"start-check", "restart-check", "start"})
     if action in {"stop-check", "restart-check", "stop"}:
         guard_head_stop(request, container)
     if action in {"start-check", "restart-check", "start"}:

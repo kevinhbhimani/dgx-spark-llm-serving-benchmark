@@ -29,6 +29,12 @@ without installing packages.
 
 ## Build
 
+For cluster-managed deployments, see the
+[cluster management runbook](../docs/cluster-management-runbook.md).
+`cluster.py build bundle`, `cluster.py build patch`, and `cluster.py build config`
+publish their artifacts to `offline/cluster-deploys/` and replace existing
+artifacts after successful verification.
+
 Run the builder on a machine with network access, Docker Buildx, Python 3 with
 pip, `tar`, and `sha256sum`. It pulls the base image and downloads the locked
 client wheels. `zstd` is optional; the builder uses gzip when zstd is absent.
