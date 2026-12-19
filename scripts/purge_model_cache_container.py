@@ -161,6 +161,10 @@ def purge_node(
         if not dry_run:
             delete_strategy.execute()
     if not dry_run:
+        # The Hub deletion API can log a permission error and return normally.
+        for repo in repos:
+            if os.path.lexists(os.path.join(HUB, repo_dir(repo))):
+                return {"error": f"cache entry remains after purge: {repo}"}
         locks_root = os.path.join(HUB, ".locks")
         locks_root_real = os.path.join(hub_real, ".locks")
         if (
@@ -190,7 +194,7 @@ def purge_node(
             for entry in os.listdir(COMPILE_CACHE):
                 path = os.path.join(COMPILE_CACHE, entry)
                 if os.path.isdir(path) and not os.path.islink(path):
-                    shutil.rmtree(path, ignore_errors=True)
+                    shutil.rmtree(path)
                 else:
                     os.unlink(path)
         report["compile_cache_bytes"] = size
@@ -253,7 +257,6 @@ def main(argv: list[str]) -> int:
               + "; ".join(busy[:3]), file=sys.stderr)
         return 1
 
-    ok = True
     if args.worker:
         import ray
 
@@ -265,12 +268,14 @@ def main(argv: list[str]) -> int:
             return 1
         for worker_ip in args.worker:
             task = ray.remote(num_cpus=0, resources={f"node:{worker_ip}": 0.001})(purge_node)
-            ok = show(f"worker {worker_ip}", ray.get(task.remote(
+            report = ray.get(task.remote(
                 args.repos, args.compile_cache, args.dry_run, args.prune_cache_garbage,
-            ), timeout=1800)) and ok
+            ), timeout=1800)
+            if not show(f"worker {worker_ip}", report):
+                return 1
     ok = show("head", purge_node(
         args.repos, args.compile_cache, args.dry_run, args.prune_cache_garbage
-    )) and ok
+    ))
     return 0 if ok else 1
 
 

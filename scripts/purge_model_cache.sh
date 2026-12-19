@@ -14,8 +14,8 @@
 #
 # The deletion runs as root inside the Ray head container (the cache is written
 # by containers); the worker side is a Ray task pinned to the worker node.
-# Without a running Ray cluster only the head cache is purged, through a
-# throwaway container.
+# Standalone cleanup without Ray uses a throwaway container. Distributed
+# campaigns require the original Ray workers.
 #
 # Env: MODEL_LABELS (optional; selects pinned model snapshots), MODELS_YAML, PYTHON,
 #      PURGE_WORKER (1 also purges the worker; default 1 when Ray is up),
@@ -37,21 +37,7 @@ PURGE_COMPILE_CACHE="${PURGE_COMPILE_CACHE:-0}"
 PURGE_WEIGHTS="${PURGE_WEIGHTS:-1}"
 PURGE_CACHE_GARBAGE="${PURGE_CACHE_GARBAGE:-1}"
 
-if [[ -n "${HF_ARCHIVE:-}" ]]; then
-  if [[ "$HF_ARCHIVE" != /* || ! -d "$HF_ARCHIVE" ]]; then
-    echo "[purge] HF_ARCHIVE must be an absolute existing archive directory" >&2
-    exit 2
-  fi
-  hf_archive_path="$(realpath -e -- "$HF_ARCHIVE")" || exit 2
-  hf_cache_path="$(realpath -m -- "$HF_CACHE")" || exit 2
-  if [[ "$hf_archive_path" == "/" || "$hf_cache_path" == "/" \
-      || "$hf_archive_path" == "$hf_cache_path" \
-      || "$hf_archive_path" == "$hf_cache_path/"* \
-      || "$hf_cache_path" == "$hf_archive_path/"* ]]; then
-    echo "[purge] HF_CACHE overlaps HF_ARCHIVE; refusing to remove archive files" >&2
-    exit 2
-  fi
-fi
+check_hf_cache_separation || exit 2
 
 for flag_name in DRY_RUN PURGE_COMPILE_CACHE PURGE_WEIGHTS PURGE_CACHE_GARBAGE; do
   [[ "${!flag_name}" == "0" || "${!flag_name}" == "1" ]] || {
@@ -115,9 +101,16 @@ ray_up=0
 if [[ "$SINGLE_NODE_ONLY" != "1" ]]; then
   if docker exec "$VLLM_CONTAINER" ray status 2>/dev/null | grep -q "Active"; then
     ray_up=1
+    load_ray_hf_cache || exit 1
   fi
 fi
 PURGE_WORKER="${PURGE_WORKER:-$ray_up}"
+if [[ "${RAY_CLUSTER_NODE_COUNT:-0}" != 0 && "${RAY_CLUSTER_NODE_COUNT:-0}" != 1 && "$PURGE_WORKER" != 1 ]]; then
+  echo "[purge] distributed cleanup requires active Ray workers; refusing head-only cleanup" >&2
+  exit 1
+fi
+worker_scope=auto
+[[ "$SINGLE_NODE_ONLY" == "1" ]] && worker_scope=none
 args=()
 [[ "$DRY_RUN" == "1" ]] && args+=(--dry-run)
 [[ "$PURGE_COMPILE_CACHE" == "1" ]] && args+=(--compile-cache)
@@ -128,19 +121,19 @@ if [[ "$PURGE_WORKER" == "1" ]]; then
     exit 1
   fi
   runtime_facts="$(collect_ray_runtime "${RAY_CLUSTER_NODE_COUNT:-0}")" || exit 1
+  if [[ -n "${CAMPAIGN_RAY_RUNTIME_SHA256:-}" ]] &&
+      [[ "$(printf '%s' "$runtime_facts" | sha256sum | awk '{print $1}')" != "$CAMPAIGN_RAY_RUNTIME_SHA256" ]]; then
+    echo "[purge] Ray membership or runtime changed during the campaign" >&2
+    exit 1
+  fi
   load_ray_runtime "$runtime_facts" || exit 1
   for worker_ip in $RAY_WORKER_IPS; do
     args+=(--worker "$worker_ip")
+    worker_scope=required
   done
 fi
 
-worker_scope=auto
-[[ "$SINGLE_NODE_ONLY" == "1" ]] && worker_scope=none
-if [[ "$PURGE_WORKER" == "1" ]]; then
-  wait_for_resources_idle auto || exit 1
-else
-  wait_for_resources_idle "$worker_scope" || exit 1
-fi
+wait_for_resources_idle "$worker_scope" || exit 1
 
 echo "[purge] ${#REPOS[@]} repo(s) for '${MODEL_LABELS:-none}'" \
      "(worker: $([[ "$PURGE_WORKER" == "1" ]] && echo "${RAY_WORKER_IPS:-none}" || echo no))"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -158,6 +159,64 @@ class PurgeModelCacheTests(unittest.TestCase):
                 ["org/gone"], False, False, prune_garbage=False
             )
         self.assertIn("serving processes", report["error"])
+        self.assertTrue((self.hub / "models--org--gone").exists())
+
+    def test_purge_detects_incomplete_deletion(self) -> None:
+        with mock.patch("huggingface_hub.DeleteCacheStrategy.execute"):
+            report = purge_model_cache_container.purge_node(
+                ["org/gone"], False, False, prune_garbage=False
+            )
+        self.assertIn("org/gone", report["error"])
+
+    def test_compile_cache_deletion_failure_propagates(self) -> None:
+        compile_cache = self.hub.parent / "compile"
+        (compile_cache / "kernel").mkdir(parents=True)
+        with (
+            mock.patch.object(purge_model_cache_container, "COMPILE_CACHE", str(compile_cache)),
+            mock.patch.object(os, "rmdir", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            purge_model_cache_container.purge_node([], True, False, prune_garbage=False)
+
+    def test_purge_runs_in_each_pinned_worker_cache_and_then_on_head(self) -> None:
+        workers = ("10.65.0.130", "10.65.0.131")
+        archive = shutil.copytree(self.hub, self.hub.parent / "archive")
+        caches = [shutil.copytree(self.hub, self.hub.parent / address) for address in workers]
+        ray = mock.Mock()
+        ray.nodes.return_value = [{"NodeManagerAddress": address, "Alive": True} for address in workers]
+        task = ray.remote.return_value.return_value
+        worker_caches = iter(caches)
+
+        def run_worker(repos: list[str], compile_cache: bool, dry_run: bool, prune_garbage: bool) -> None:
+            with mock.patch.object(purge_model_cache_container, "HUB", str(next(worker_caches))):
+                ray.get.return_value = purge_model_cache_container.purge_node(
+                    repos, compile_cache, dry_run, prune_garbage
+                )
+
+        task.remote.side_effect = run_worker
+        with mock.patch.dict(sys.modules, {"ray": ray}), mock.patch("sys.stdout", io.StringIO()) as output:
+            status = purge_model_cache_container.main([
+                "--worker", workers[0], "--worker", workers[1], "--no-prune-cache-garbage", "org/gone",
+            ])
+        self.assertEqual(status, 0)
+        self.assertEqual(ray.remote.call_args_list, [
+            mock.call(num_cpus=0, resources={f"node:{address}": 0.001}) for address in workers
+        ])
+        self.assertEqual(output.getvalue().count("deleted org/gone"), 3)
+        for cache in [self.hub, *caches]:
+            self.assertFalse((cache / "models--org--gone").exists())
+            self.assertTrue((cache / "models--org--keep").exists())
+        self.assertEqual((archive / "models--org--gone/blobs/abc").read_bytes(), b"x" * 1000)
+
+    def test_worker_failure_stops_before_head_cleanup(self) -> None:
+        worker = "10.65.0.130"
+        ray = mock.Mock()
+        ray.nodes.return_value = [{"NodeManagerAddress": worker, "Alive": True}]
+        ray.get.return_value = {"error": "serving processes still running"}
+        with mock.patch.dict(sys.modules, {"ray": ray}), mock.patch("sys.stderr", io.StringIO()) as errors:
+            status = purge_model_cache_container.main(["--worker", worker, "--no-prune-cache-garbage", "org/gone"])
+        self.assertEqual(status, 1)
+        self.assertIn("serving processes", errors.getvalue())
         self.assertTrue((self.hub / "models--org--gone").exists())
 
     def test_cache_garbage_pruning_is_enabled_by_default(

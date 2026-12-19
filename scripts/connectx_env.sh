@@ -75,6 +75,28 @@ export HF_CACHE_GID="$(id -g)"
 export HF_HUB_DISABLE_SHARED_BLOBS=1
 export CONTAINER_DNS="${CONTAINER_DNS-}"
 
+check_hf_cache_separation() {
+  local archive_path cache_path hub_path
+  [[ -n "${HF_ARCHIVE:-}" ]] || return 0
+  if [[ "$HF_ARCHIVE" != /* || ! -d "$HF_ARCHIVE" ]]; then
+    echo "[cache] HF_ARCHIVE must be an absolute existing archive directory" >&2
+    return 2
+  fi
+  archive_path="$(realpath -e -- "$HF_ARCHIVE")" || return 2
+  cache_path="$(realpath -m -- "$HF_CACHE")" || return 2
+  hub_path="$(realpath -m -- "$cache_path/hub")" || return 2
+  if [[ "$archive_path" == / || "$cache_path" == / || "$archive_path" -ef "$cache_path" \
+      || "$archive_path" == "$cache_path/"* || "$cache_path" == "$archive_path/"* \
+      || "$cache_path/hub" -ef "$archive_path/hub" ]]; then
+    echo "[cache] HF_CACHE overlaps HF_ARCHIVE; refusing cache access" >&2
+    return 2
+  fi
+  if [[ "$HF_CACHE" != /* || "$HF_CACHE" == *:* || "$hub_path" != "$cache_path/"* ]]; then
+    echo "[cache] HF_CACHE requires an absolute bind path without a colon and a local hub directory" >&2
+    return 2
+  fi
+}
+
 load_ray_hf_cache() {
   local cache_source
   if ! cache_source="$(docker container inspect --format \
@@ -95,11 +117,13 @@ load_ray_hf_cache() {
   fi
   export HF_CACHE="$cache_source"
   set_host_hf_cache_paths "$cache_source"
+  check_hf_cache_separation
 }
 
 check_hf_cache_access() {
   local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   local python="${PYTHON:-python3}"
+  check_hf_cache_separation || return 2
   mkdir -p "$HF_HUB_CACHE" || {
     echo "[cache] cannot create HF_HUB_CACHE=$HF_HUB_CACHE as UID:GID $HF_CACHE_UID:$HF_CACHE_GID" >&2
     return 1

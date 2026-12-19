@@ -343,6 +343,8 @@ function scripts/run_models.sh() {
         source = (ROOT / "scripts/run_job.sh").read_text()
         start = source.index(f"\n{function_name}() {{\n") + 1
         end = source.index("\n}\n", start) + 3
+        purge_start = source.index("\npurge_local_model_group() {\n") + 1
+        purge_end = source.index("\n}\n", purge_start) + 3
         script = (
             "set -uo pipefail\n"
             'log() { echo "[job] $*"; }\n'
@@ -350,14 +352,14 @@ function scripts/run_models.sh() {
             'run_child() { "$@"; }\n'
             "acquire_group() { return 1; }\n"
             "purge_compile_cache_group() { return 1; }\n"
-            'purge_local_model_group() { echo "local model cache purge FAILED"; exit 1; }\n'
+            'purge_model_cache_group() { return 7; }\n'
             "HF_ARCHIVE=/archive\n"
             "group_status() { return 3; }\n"
             "PURGE_WEIGHTS=1\n"
             "SINGLE_NODE_ONLY=0\n"
             "FAILED=()\n"
             "MODEL_GROUPS=('model-a|1|1:tp2:model-a')\n"
-            + source[start:end]
+            + source[purge_start:purge_end] + source[start:end]
             + call + "\n"
         )
         return subprocess.run(
@@ -374,7 +376,7 @@ function scripts/run_models.sh() {
                 result = self._run_with_dead_worker(function_name, call)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("acquire/mirror FAILED for model-a", result.stdout)
-                self.assertIn("local model cache purge FAILED", result.stdout)
+                self.assertIn("local model cache purge FAILED (rc=7)", result.stdout)
                 self.assertLess(result.stdout.index("acquire/mirror FAILED"),
                                 result.stdout.index("local model cache purge FAILED"))
 

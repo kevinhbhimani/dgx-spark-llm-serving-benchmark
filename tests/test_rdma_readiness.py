@@ -530,7 +530,7 @@ class ConnectXPreflightTests(unittest.TestCase):
             api_responses,
         ) = self._configure_launch_fixture()
         for config, tensor, pipeline in (("single", "1", "1"), ("tp2", "2", "1"),
-                                         ("pp3", "1", "3"), ("tp2pp2", "2", "2")):
+                                         ("pp3", "1", "3"), ("tp3", "3", "1"), ("tp2pp2", "2", "2")):
             server_started.unlink(missing_ok=True)
             allow_api_ready.unlink(missing_ok=True)
             api_ready.unlink(missing_ok=True)
@@ -738,12 +738,96 @@ class ConnectXPreflightTests(unittest.TestCase):
         self.assertFalse(api_probed.exists())
         self.assertIn("503 GET /v1/models", api_responses.read_text())
 
+    def _configure_cache_fixture(self: ConnectXPreflightTests) -> None:
+        archive = self.root / "archive"
+        (archive / "hub").mkdir(parents=True)
+        Path(self.env["HF_CACHE"]).mkdir()
+        self.env.update(
+            HF_ARCHIVE=str(archive), MOCK_RAY_CACHE=self.env["HF_CACHE"],
+            CAMPAIGN_LOCK_FILE=str(self.root / "resource.lock"),
+            MODELS_YAML=str(ROOT / "configs/nvfp4/models-nodes3.yaml"),
+            MODEL_LABELS="llama3.1-8b-nvfp4", RESOURCE_WAIT_TIMEOUT_SECONDS="0",
+            SINGLE_NODE_ONLY="0", PURGE_WORKER="", RAY_CLUSTER_NODE_COUNT="0",
+            PURGE_WEIGHTS="1", DRY_RUN="0",
+        )
+        self.command("docker", r'''printf '%s\n' "$@" >> "$CALL_LOG"
+          case "$*" in
+            *'ray status'*) [[ "${MOCK_RAY_DOWN:-0}" == 0 ]] && echo 'Active:';;
+            'container inspect '*) echo "$MOCK_RAY_CACHE";;
+            'inspect -f '*) echo true;;
+            *'--ray'*)
+              if [[ "${MOCK_BUSY:-0}" == 1 ]]; then echo '[resources] BUSY'; exit 1; fi;;
+            'exec -i '*)
+              echo '[{"node_ip":"10.65.0.129"},{"node_ip":"10.65.0.130"},{"node_ip":"10.65.0.131"}]';;
+            'ps '*|'cp '*|'run '*|'exec -e '*) ;;
+            *) exit 99;;
+          esac''')
+
+    def test_archive_is_read_only_for_staging_and_absent_from_purge(self) -> None:
+        self._configure_cache_fixture()
+        archive = self.env["HF_ARCHIVE"]
+        for arguments in (("all", "--archive-only"), ("all",)):
+            self.calls.write_text("")
+            result = self.run_script("predownload.sh", *arguments)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            mounts = self.calls.read_text().splitlines()
+            self.assertEqual([line for line in mounts if archive in line], [f"{archive}:/hf-archive:ro"])
+            self.assertEqual(f"{self.env['HF_CACHE']}:/hf-cache" in mounts, len(arguments) == 1)
+        self.calls.write_text("")
+        result = self.run_script("purge_model_cache.sh", RAY_CLUSTER_NODE_COUNT="3")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        commands = self.calls.read_text()
+        self.assertNotIn(archive, commands)
+        self.assertNotIn("HF_ARCHIVE", commands)
+        self.assertIn("--expected-nodes\n3\n", commands)
+        self.assertIn("HF_HUB_CACHE=/hf-cache/hub", commands)
+        self.assertIn("--worker\n10.65.0.130\n--worker\n10.65.0.131\nnvidia/Llama-3.1-8B-Instruct-NVFP4", commands)
+
+        self.calls.write_text("")
+        result = self.run_script("purge_model_cache.sh", SINGLE_NODE_ONLY="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        commands = self.calls.read_text()
+        self.assertNotIn(archive, commands)
+        self.assertNotIn("HF_ARCHIVE", commands)
+        self.assertIn(f"-v\n{self.env['HF_CACHE']}:/hf-cache\n", commands)
+        self.assertNotIn("--worker", commands)
+
+    def test_purge_refuses_archive_overlap_before_docker(self) -> None:
+        self._configure_cache_fixture()
+        archive = Path(self.env["HF_ARCHIVE"])
+        alias = self.root / "alias"
+        alias.symlink_to(archive)
+        local_cache = Path(self.env["HF_CACHE"])
+        (local_cache / "hub").symlink_to(archive / "hub")
+        for cache in (archive, archive / "hub", archive.parent, alias, alias / "nested", local_cache):
+            with self.subTest(cache=cache):
+                result = self.run_script("purge_model_cache.sh", HF_CACHE=str(cache))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("overlaps HF_ARCHIVE", result.stderr)
+                self.assertFalse(self.calls.exists())
+
+    def test_distributed_purge_requires_safe_mount_and_idle_original_cluster(self) -> None:
+        self._configure_cache_fixture()
+        for overrides, diagnostic in (
+            ({"MOCK_RAY_CACHE": self.env["HF_ARCHIVE"], "HF_CACHE": ""}, "overlaps HF_ARCHIVE"),
+            ({"MOCK_RAY_CACHE": self.env["HF_ARCHIVE"]}, "conflicts"),
+            ({"MOCK_RAY_DOWN": "1"}, "refusing head-only"),
+            ({"PURGE_WORKER": "0"}, "refusing head-only"),
+            ({"MOCK_BUSY": "1"}, "BUSY"),
+            ({"CAMPAIGN_RAY_RUNTIME_SHA256": "0" * 64}, "Ray membership or runtime changed"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.calls.write_text("")
+                result = self.run_script("purge_model_cache.sh", RAY_CLUSTER_NODE_COUNT="3", **overrides)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("purge_model_cache_container.py", self.calls.read_text())
+                self.assertNotIn("run", self.calls.read_text().splitlines())
+
     def test_purge_wrapper_passes_explicit_cache_pruning_opt_out(
         self: ConnectXPreflightTests,
     ) -> None:
-        self.command("docker", '''case "$*" in
-          *'ray status'*) echo Active;;
-          *) printf '%s\\n' "$@" > "$CALL_LOG";; esac''')
+        self._configure_cache_fixture()
         result = self.run_script(
             "purge_model_cache.sh",
             MODEL_LABELS="llama3.1-8b",
@@ -758,11 +842,10 @@ class ConnectXPreflightTests(unittest.TestCase):
     def test_purge_wrapper_prunes_cache_garbage_by_default(
         self: ConnectXPreflightTests,
     ) -> None:
-        self.command("docker", '''case "$*" in
-          *'ray status'*) echo Active;;
-          *) printf '%s\\n' "$@" > "$CALL_LOG";; esac''')
+        self._configure_cache_fixture()
         result = self.run_script(
             "purge_model_cache.sh",
+            MODEL_LABELS="",
             MODELS_YAML=str(ROOT / "configs" / "default" / "models.yaml"),
             PURGE_CACHE_GARBAGE="",
             PURGE_WORKER="0",
@@ -776,9 +859,7 @@ class ConnectXPreflightTests(unittest.TestCase):
     def test_compile_cleanup_retains_weights_and_disables_pruning(
         self: ConnectXPreflightTests,
     ) -> None:
-        self.command("docker", '''case "$*" in
-          *'ray status'*) echo Active;;
-          *) printf '%s\\n' "$@" > "$CALL_LOG";; esac''')
+        self._configure_cache_fixture()
         result = self.run_script(
             "purge_model_cache.sh",
             MODEL_LABELS="llama3.1-8b",
