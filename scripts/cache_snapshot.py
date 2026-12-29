@@ -57,6 +57,8 @@ def snapshot_manifest(
                 )
                 if not is_cache_blob or not resolved_blob.is_file():
                     raise RuntimeError(f"broken or unsafe snapshot link: {path} -> {target}")
+                if resolved_blob.name.endswith(".incomplete"):
+                    raise RuntimeError(f"pinned snapshot references an incomplete cache file: {path} -> {target}")
                 files[str(resolved_blob.relative_to(hub_root))] = resolved_blob.stat().st_size
             elif path.is_file():
                 files[relative_path] = path.stat().st_size
@@ -135,7 +137,12 @@ def validate_snapshot(hub: str, repo: str, revision: str, kind: str) -> Path:
         raise ValueError(f"resolved snapshot is {path.name}, expected {revision}")
     broken = [str(entry.relative_to(path)) for entry in path.rglob("*")
               if entry.is_symlink() and not entry.exists()]
-    partial = list((path.parents[1] / "blobs").glob("*.incomplete"))
+    partial = [
+        str(entry.relative_to(path))
+        for entry in path.rglob("*")
+        if entry.name.endswith(".incomplete")
+        or (entry.is_symlink() and entry.resolve(strict=False).name.endswith(".incomplete"))
+    ]
     missing: list[str] = []
     if kind == "model":
         indexes = list(path.glob("*.safetensors.index.json")) + list(path.glob("*.bin.index.json"))
@@ -156,7 +163,7 @@ def validate_snapshot(hub: str, repo: str, revision: str, kind: str) -> Path:
     if broken:
         problems.append("broken links: " + ", ".join(broken[:3]))
     if partial:
-        problems.append(f"{len(partial)} incomplete blob(s)")
+        problems.append(f"{len(partial)} incomplete snapshot file(s): {', '.join(partial[:3])}")
     if missing:
         problems.append("missing weights: " + ", ".join(missing[:3]))
     if problems:

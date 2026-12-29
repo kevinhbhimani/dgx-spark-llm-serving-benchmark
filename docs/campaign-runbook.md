@@ -210,11 +210,14 @@ verified with the source revision that produced their rows.
 With `HF_ARCHIVE` set, the campaign validates selected snapshots in the archive
 before staging. Each group copies missing snapshot files into the head's
 `HF_CACHE`, then mirrors them to the workers before server startup. The
-default free-space reserve is 10 GiB per destination. With `PURGE_WEIGHTS=1`,
-the canary pass purges each staged model after its canary when `HF_ARCHIVE` is
-set. The measurement pass stages each model again and purges it after all
-selected placements and replicates finish. Select model groups with
-`CAMPAIGN_LABELS` when the serving caches cannot hold the full matrix.
+preflight checks files in the selected pinned snapshot and blobs referenced by
+that snapshot. Incomplete blobs unrelated to the pinned snapshot do not block
+serving. The default free-space reserve is 10 GiB per destination. With
+`PURGE_WEIGHTS=1`, the canary pass purges each staged model after its canary
+when `HF_ARCHIVE` is set. The measurement pass stages each model again and
+purges it after all selected placements and replicates finish. Select model
+groups with `CAMPAIGN_LABELS` when the serving caches cannot hold the full
+matrix.
 If the head's existing Ray container mounts the external archive at
 `/hf-cache`, start the head again with `HF_CACHE` on its local NVMe.
 

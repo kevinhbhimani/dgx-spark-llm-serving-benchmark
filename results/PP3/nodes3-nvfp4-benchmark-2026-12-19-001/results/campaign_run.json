@@ -1,0 +1,39 @@
+{
+  "campaign_date": "2026-12-19",
+  "campaign_directory": "nodes3-nvfp4-benchmark-2026-12-19-001",
+  "campaign_name": "nodes3-nvfp4-benchmark",
+  "created_at_utc": "2026-12-23T11:40:03.764620+00:00",
+  "identity": {
+    "files": {
+      "experiment.yaml": "99beffecffa15012c105e28ffc95cab527958db482d9a8e78254aac68d336805",
+      "models-nodes3.yaml": "7c476122cf1787d17b6ed40a9193d40e6eb3ea2586e2c20175a915524109b119"
+    },
+    "sha256": "a5c7287a9ecf634af07631736087ecf346aa5c5a5ba8eee07e05b89392f46621",
+    "values": {
+      "campaign_configs": "pp3 tp3",
+      "campaign_labels": "",
+      "concurrencies": "1 2 4 8 16 32 64 128",
+      "connectx_iface": "enP7s7",
+      "dtype": "auto",
+      "flashinfer_autotune": "0",
+      "generation_config": "vllm",
+      "gid_index": "",
+      "gpu_util_override": "0.80",
+      "harness_source_sha256": "e0c0820c857429845e8b44c1feb00d1ae515825ca379729453459400f1208aa9",
+      "head_ip": "10.65.0.129",
+      "hf_archive": "/media/dmihovch/MODELS/huggingface-cache",
+      "hf_cache": "/home/dmihovch/.cache/huggingface-nodes3",
+      "ib_hca": "",
+      "image": "sha256:a2db2c3758bf98410e46700096508a8de9cc1d8c306df40785ea6c80a57e5a40",
+      "inductor_cache": "0",
+      "net_plugin": "",
+      "network_policy": "0",
+      "prefix_caching": "0",
+      "ray_runtime_sha256": "976678c841d34fd755898c06556efca1ec73a8d0a166052b7acf0417b32b786e",
+      "ray_version": "2.56.1",
+      "repeats": "3",
+      "single_container": "ray"
+    }
+  },
+  "resolved_out_dir": "/home/dmihovch/dgx-spark-llm-serving-benchmark-nodes3/results/nodes3-nvfp4-benchmark-2026-12-19-001"
+}

@@ -1,0 +1,11 @@
+% Requires \usepackage{booktabs}.
+\begin{tabular}{l r r r r r r r r r r r}
+\toprule
+Config & Load & Win (s) & $n$ & Tok/s & Req/s & TTFT$_{50}$ (ms) & TTFT$_{99}$ (ms) & ITL$_{50}$ (ms) & E2E$_{50}$ (s) & Goodput & GPU J/tok \\
+\midrule
+Single Spark & 1 & 40 & 5\rlap{$^\dagger$} & 37 $\pm$ 1 & 0.12 & 93 & 865 & 26 $\pm$ 1 & 6.6 & 0.12 & 1.024 \\
+Single Spark & 4 & 30 & 14\rlap{$^\dagger$} & 117 $\pm$ 2 & 0.47 & 465 & 1386 & 30 $\pm$ 0 & 8.7 & 0.47 & 0.357 \\
+\bottomrule
+\end{tabular}
+% $^\dagger$ fewer than 100 requests for p99.
+% Means over up to 2 independent launches; $\pm$ is the 95% Student-t half-width.

@@ -112,6 +112,19 @@ class SnapshotStagingTests(unittest.TestCase):
                 cache_snapshot.stage_snapshot(str(archive), str(cache), self.repo, self.revision)
                 copy.assert_not_called()
 
+    def test_snapshot_manifest_rejects_incomplete_blob_used_by_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary)
+            snapshot = hub / self.snapshot
+            blob = hub / self.repository / "blobs" / "weights.incomplete"
+            snapshot.mkdir(parents=True)
+            blob.parent.mkdir(parents=True)
+            blob.write_bytes(b"partial weights")
+            (snapshot / "model.safetensors").symlink_to("../../blobs/weights.incomplete")
+
+            with self.assertRaisesRegex(RuntimeError, "references an incomplete cache file"):
+                cache_snapshot.snapshot_manifest(str(hub), self.repo, self.revision)
+
     def test_insufficient_space_leaves_existing_cache_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             archive = Path(temporary) / "archive"
@@ -130,11 +143,14 @@ class SnapshotStagingTests(unittest.TestCase):
                     cache_snapshot.stage_snapshot(str(archive), str(cache), self.repo, self.revision)
             self.assertEqual((cache / weights).read_bytes(), b"partial")
 
-    def test_archive_only_validates_without_staging(self) -> None:
+    def test_archive_only_ignores_incomplete_blobs_outside_pinned_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             archive = Path(temporary) / "archive"
             (archive / self.snapshot).mkdir(parents=True)
             (archive / self.snapshot / "model.safetensors").write_bytes(b"synthetic weights")
+            unrelated_partial = archive / self.repository / "blobs" / "old.incomplete"
+            unrelated_partial.parent.mkdir(parents=True)
+            unrelated_partial.write_bytes(b"partial older download")
             resolve_snapshot = mock.Mock(return_value=str(archive / self.snapshot))
             hub = SimpleNamespace(snapshot_download=resolve_snapshot)
             with (
@@ -148,6 +164,27 @@ class SnapshotStagingTests(unittest.TestCase):
             resolve_snapshot.assert_called_once_with(
                 self.repo, revision=self.revision, cache_dir=str(archive), local_files_only=True,
             )
+
+    def test_staging_omits_unreferenced_incomplete_blobs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "archive"
+            cache = Path(temporary) / "cache"
+            snapshot = archive / self.snapshot
+            snapshot.mkdir(parents=True)
+            (snapshot / "model.safetensors").write_bytes(b"synthetic weights")
+            partial = archive / self.repository / "blobs" / "old.incomplete"
+            partial.parent.mkdir(parents=True)
+            partial.write_bytes(b"partial older download")
+            cache.mkdir()
+
+            with mock.patch.dict("os.environ", {"MIRROR_MARGIN_GB": "0"}):
+                cache_snapshot.stage_snapshot(str(archive), str(cache), self.repo, self.revision)
+
+            self.assertEqual(
+                (cache / self.snapshot / "model.safetensors").read_bytes(),
+                b"synthetic weights",
+            )
+            self.assertFalse((cache / self.repository / "blobs" / "old.incomplete").exists())
 
 
 if __name__ == "__main__":
